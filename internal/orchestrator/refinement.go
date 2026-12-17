@@ -236,8 +236,9 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 
 // hasCodingRun reports whether the issue has at least one recorded agent
 // session that was not a refinement pass. A ci_failed row records a CI
-// verdict and a usage_limited row a run the provider refused before it
-// produced output; neither is a coding session.
+// verdict, a usage_limited row a run the provider refused before it
+// produced output, and a provider_transient row a run that failed before
+// its first turn; none of them is a coding session.
 func (o *Orchestrator) hasCodingRun(ctx context.Context, issueID string) (bool, error) {
 	const page = 25
 	var before int64
@@ -247,7 +248,7 @@ func (o *Orchestrator) hasCodingRun(ctx context.Context, issueID string) (bool, 
 			return false, err
 		}
 		for _, row := range rows {
-			if row.JobKind == jobKindRefinement || row.Status == "ci_failed" || row.Status == "usage_limited" {
+			if row.JobKind == jobKindRefinement || row.Status == "ci_failed" || row.Status == "usage_limited" || row.Status == "provider_transient" {
 				continue
 			}
 			return true, nil

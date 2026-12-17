@@ -58,6 +58,7 @@ func TestVerifyCredential_Verdict(t *testing.T) {
 		Message:    "weekly allowance exhausted",
 		UsageLimit: &domain.UsageLimit{ResetsAt: time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC)},
 	}
+	providerTransient := &domain.AgentError{Kind: domain.ErrProviderTransient, Message: "session/prompt error 429: too many requests"}
 	startTimeout := &domain.AgentError{Kind: domain.ErrResponseTimeout, Message: "timed out"}
 	connFailed := ConnectionFailedError()
 	portExit := &domain.AgentError{Kind: domain.ErrPortExit, Message: "exited"}
@@ -188,6 +189,13 @@ func TestVerifyCredential_Verdict(t *testing.T) {
 				return domain.TurnResult{}, usageLimit
 			},
 			wantUnchanged: usageLimit,
+		},
+		{
+			name: "provider_transient returned unchanged without a retry",
+			run: func(context.Context, context.CancelFunc) (domain.TurnResult, error) {
+				return domain.TurnResult{}, providerTransient
+			},
+			wantUnchanged: providerTransient,
 		},
 		{
 			name: "credential_unverified from RunTurn returned unchanged",

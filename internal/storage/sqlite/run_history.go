@@ -661,16 +661,16 @@ func (s *Store) RecordRunStageResult(ctx context.Context, runID int64, targetRul
 }
 
 // sessionBudgetRow matches run_history rows that count as agent sessions for
-// agent.max_sessions. Both exclusions are by name so a status added later still
+// agent.max_sessions. Exclusions are by name so a status added later still
 // counts unless it is one of these.
-const sessionBudgetRow = `status NOT IN ('ci_failed', 'usage_limited')`
+const sessionBudgetRow = `status NOT IN ('ci_failed', 'usage_limited', 'provider_transient')`
 
 // sessionBudgetCount sums sessionBudgetRow rows in a grouped or filtered query.
 const sessionBudgetCount = `COALESCE(SUM(CASE WHEN ` + sessionBudgetRow + ` THEN 1 ELSE 0 END), 0)`
 
 // CountRunHistoryByIssue returns the number of agent sessions for the issue, or
-// (0, nil) when none exist. Rows with status "ci_failed" or "usage_limited" are
-// not counted.
+// (0, nil) when none exist. Rows with status "ci_failed", "usage_limited", or
+// "provider_transient" are not counted.
 func (s *Store) CountRunHistoryByIssue(ctx context.Context, issueID string) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx,
@@ -786,8 +786,8 @@ func (s *Store) ResetHandoffAbsenceSequence(ctx context.Context, issueID string)
 
 // QueryBudgetExhaustedIssues returns, for each candidate whose agent-session
 // count meets or exceeds maxSessions, that count keyed by issue ID. Rows with
-// status "ci_failed" or "usage_limited" are not counted. Returns an empty
-// non-nil map when none qualify or candidateIDs is empty.
+// status "ci_failed", "usage_limited", or "provider_transient" are not counted.
+// Returns an empty non-nil map when none qualify or candidateIDs is empty.
 func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []string, maxSessions int) (map[string]int, error) {
 	if len(candidateIDs) == 0 {
 		return map[string]int{}, nil

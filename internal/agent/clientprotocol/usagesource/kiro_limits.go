@@ -85,7 +85,7 @@ func kiroRefusal(message string) *Refusal {
 func kiroPromptError(e jsonrpc.Error) PromptVerdict {
 	members, ok := jsonObject(e.Data)
 	if !ok {
-		return PromptVerdict{}
+		return promptProviderVerdict(e)
 	}
 	errorType, _ := jsonString(members["errorType"])
 	if errorType == kiroUsageLimitError || errorType == kiroOverageError {
@@ -94,7 +94,7 @@ func kiroPromptError(e jsonrpc.Error) PromptVerdict {
 	if retryType, _ := jsonString(members["retryErrorType"]); retryType == kiroThrottlingRetryType {
 		return PromptVerdict{Transient: true}
 	}
-	return PromptVerdict{}
+	return promptProviderVerdict(e)
 }
 
 // kiroTurnNotification reads the default engine's notifications: its credit

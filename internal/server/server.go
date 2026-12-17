@@ -61,7 +61,8 @@ type RunHistoryEntry struct {
 	// Attempt is the one-based retry attempt number.
 	Attempt int
 	// Status is the terminal run outcome: "succeeded", "failed",
-	// "cancelled", "ci_failed", "needs_person", "budget_stopped", or "usage_limited".
+	// "cancelled", "ci_failed", "needs_person", "budget_stopped",
+	// "usage_limited", or "provider_transient".
 	Status string
 	// WorkflowFile is the path to the workflow definition used.
 	WorkflowFile string

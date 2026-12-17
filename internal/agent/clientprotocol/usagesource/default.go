@@ -33,6 +33,7 @@ var Default = Declaration{
 	},
 	PromptSpend:          standardPromptSpend,
 	SessionUpdateAmounts: standardUpdateAmounts,
+	PromptError:          promptProviderVerdict,
 }
 
 // usageUpdateVariant is the sessionUpdate value of a usage_update.

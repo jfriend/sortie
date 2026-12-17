@@ -1333,6 +1333,66 @@ func TestHandleWorkerExit_UsageLimit(t *testing.T) {
 	}
 }
 
+func TestHandleWorkerExit_ProviderTransient(t *testing.T) {
+	t.Parallel()
+
+	const issueID = "PT-1"
+	transient := &domain.AgentError{Kind: domain.ErrProviderTransient, Message: "session/prompt error 429: too many requests"}
+	ordinary := &domain.AgentError{Kind: domain.ErrResponseError, Message: "session/prompt error 400: bad request"}
+	attempt := 5
+
+	tests := []struct {
+		name       string
+		err        error
+		turns      int
+		backoffMS  int
+		wantStatus string
+	}{
+		{name: "zero turns are excluded and capped by max_retry_backoff_ms", err: transient, backoffMS: 15_000, wantStatus: "provider_transient"},
+		{name: "a completed turn still counts", err: transient, turns: 1, backoffMS: 15_000, wantStatus: "failed"},
+		{name: "a non-transient error still counts", err: ordinary, backoffMS: 15_000, wantStatus: "failed"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := &mockExitStore{}
+			state := exitState(t, issueID, &attempt)
+			t.Cleanup(func() { stopRetryTimer(state, issueID) })
+			params := defaultExitParams(t, store)
+			params.MaxRetryBackoffMS = tt.backoffMS
+
+			HandleWorkerExit(state, WorkerResult{
+				IssueID:        issueID,
+				Identifier:     issueID + "-ident",
+				ExitKind:       WorkerExitError,
+				Error:          tt.err,
+				TurnsCompleted: tt.turns,
+				AgentAdapter:   "mock",
+			}, params)
+
+			if got := store.runHistories[0].Status; got != tt.wantStatus {
+				t.Errorf("RunHistory.Status = %q, want %q", got, tt.wantStatus)
+			}
+			if store.runHistories[0].TurnsCompleted != tt.turns {
+				t.Errorf("RunHistory.TurnsCompleted = %d, want %d", store.runHistories[0].TurnsCompleted, tt.turns)
+			}
+			retry, ok := state.RetryAttempts[issueID]
+			if !ok {
+				t.Fatal("retry not scheduled")
+			}
+			wantDelay := computeBackoffDelay(NextAttempt(&attempt), params.MaxRetryBackoffMS)
+			if retry.scheduledDelayMS != wantDelay {
+				t.Errorf("retry delay = %d ms, want %d ms (max_retry_backoff_ms %d)", retry.scheduledDelayMS, wantDelay, params.MaxRetryBackoffMS)
+			}
+			if _, held := state.UsageLimitHolds[UsageLimitHoldKey{AgentKind: "mock"}]; held {
+				t.Error("UsageLimitHolds recorded a hold, want none")
+			}
+		})
+	}
+}
+
 func TestHandleWorkerExit_NonRetryableError(t *testing.T) {
 	t.Parallel()
 

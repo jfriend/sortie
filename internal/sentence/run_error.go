@@ -48,6 +48,7 @@ var agentErrorKinds = []domain.AgentErrorKind{
 	domain.ErrTurnCancelled, domain.ErrTurnInputRequired, domain.ErrTurnIncomplete,
 	domain.ErrTurnRefused, domain.ErrTurnOutcomeUnknown, domain.ErrTurnTokenLimit,
 	domain.ErrTurnRequestLimit, domain.ErrCredentialUnverified, domain.ErrUsageLimit,
+	domain.ErrProviderTransient,
 }
 
 // stagePrefixes maps the stage a worker named in front of an error to what

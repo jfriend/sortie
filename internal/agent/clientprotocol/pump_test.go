@@ -1627,6 +1627,44 @@ func TestPumpPromptErrorKind(t *testing.T) {
 	}
 }
 
+func TestPumpPromptErrorTransient(t *testing.T) {
+	t.Parallel()
+
+	declaration := usagesource.Default
+	declaration.PromptError = func(e jsonrpc.Error) usagesource.PromptVerdict {
+		if e.Code == 429 || e.Code >= 500 && e.Code <= 599 {
+			return usagesource.PromptVerdict{Transient: true}
+		}
+		return usagesource.PromptVerdict{}
+	}
+
+	for _, code := range []int{429, 500, 502, 503, 504} {
+		t.Run(fmt.Sprintf("code %d", code), func(t *testing.T) {
+			t.Parallel()
+
+			state, out, inPw := newDeclaredSession(t, declaration, nil)
+			outcomeCh := runTurnAsync(state, domain.RunTurnParams{Prompt: "go", OnEvent: func(domain.AgentEvent) {}})
+			respondErrorLine(t, inPw, out.awaitMethod(t, methodSessionPrompt), code, "provider failed")
+			agentErr, ok := errors.AsType[*domain.AgentError](waittest.Receive(t, outcomeCh, "turn outcome").err)
+			if !ok || agentErr.Kind != domain.ErrProviderTransient {
+				t.Fatalf("RunTurn(prompt error %d) error = %v, want kind %q", code, agentErr, domain.ErrProviderTransient)
+			}
+		})
+	}
+
+	t.Run("400 stays a response error", func(t *testing.T) {
+		t.Parallel()
+
+		state, out, inPw := newDeclaredSession(t, declaration, nil)
+		outcomeCh := runTurnAsync(state, domain.RunTurnParams{Prompt: "go", OnEvent: func(domain.AgentEvent) {}})
+		respondErrorLine(t, inPw, out.awaitMethod(t, methodSessionPrompt), 400, "bad request")
+		agentErr, ok := errors.AsType[*domain.AgentError](waittest.Receive(t, outcomeCh, "turn outcome").err)
+		if !ok || agentErr.Kind != domain.ErrResponseError {
+			t.Fatalf("RunTurn(prompt error 400) error = %v, want kind %q", agentErr, domain.ErrResponseError)
+		}
+	})
+}
+
 func TestPumpRefusalResetSourcing(t *testing.T) {
 	t.Parallel()
 

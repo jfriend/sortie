@@ -52,13 +52,17 @@ func init() {
 }
 
 // geminiPromptError reads the code the runtime copies from the provider's HTTP
-// status after its own retries. A capacity refusal arrives as 503 and is not a
-// usage limit.
+// status after its own retries. 429 is a usage-limit refusal. A 5xx, including
+// a capacity shortage that arrives as 503, is a transient provider failure
+// and not a usage limit.
 func geminiPromptError(e jsonrpc.Error) PromptVerdict {
-	if e.Code != http.StatusTooManyRequests {
-		return PromptVerdict{}
+	if e.Code == http.StatusTooManyRequests {
+		return PromptVerdict{Refusal: &Refusal{Limit: domain.UsageLimit{ModelOnly: true}, WindowReset: true}}
 	}
-	return PromptVerdict{Refusal: &Refusal{Limit: domain.UsageLimit{ModelOnly: true}, WindowReset: true}}
+	if transientHTTP(e.Code) {
+		return PromptVerdict{Transient: true}
+	}
+	return PromptVerdict{}
 }
 
 // geminiWindowKey builds the key of a quota bucket's window.

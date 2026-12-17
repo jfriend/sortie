@@ -541,6 +541,7 @@ var table = map[string]parts{
 	"run_error_turn_token_limit":      {text: "The agent ended {{.Turn}} because a token limit was reached" + errorDetail},
 	"run_error_turn_request_limit":    {text: "The agent ended {{.Turn}} because it used up its request limit" + errorDetail},
 	"run_error_usage_limit":           {text: "The agent provider refused the run because the account's usage limit is reached" + errorDetail},
+	"run_error_provider_transient":    {text: "The agent provider failed the run with a temporary error" + errorDetail},
 	"run_error_credential_unverified": {text: "The agent's credential was refused or could not be confirmed" + errorDetail},
 	"run_error_agent_other":           {text: "The agent reported an error" + errorDetail},
 	"run_error_turn_ended":            {text: "The agent ended {{.Turn}} early{{if .Detail}} ({{.Detail}}){{end}}."},

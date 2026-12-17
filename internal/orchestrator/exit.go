@@ -436,6 +436,12 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 	if usageWaits && measured && entry.AgentOutputTokens == 0 {
 		status = "usage_limited"
 	}
+	// A transient provider failure that completed no turn did no work, so
+	// the session budget skips it. A run that completed a turn keeps the
+	// failed status and counts. The retry stays on the exponential backoff.
+	if status == "failed" && workerResult.TurnsCompleted == 0 && isProviderTransient(workerResult.Error) {
+		status = "provider_transient"
+	}
 
 	issueIdentity := issueIdentityOf(entry.Issue)
 

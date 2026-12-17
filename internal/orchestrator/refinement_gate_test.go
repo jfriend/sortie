@@ -767,6 +767,7 @@ func TestRefinementGateSkipsAResumedIssueWithACodingRun(t *testing.T) {
 		}
 		env.seedRun(t, "", "ci_failed")
 		env.seedRun(t, "", "usage_limited")
+		env.seedRun(t, "", "provider_transient")
 		env.tick(t)
 		if env.running() != nil || env.scorer.Calls() == 0 {
 			t.Fatalf("running = %+v scorer calls = %d, want the gate to score and park", env.running(), env.scorer.Calls())

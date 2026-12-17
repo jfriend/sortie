@@ -1121,6 +1121,13 @@ on_worker_exit(issue_id, reason, worker_result, state):
   if waits and no_work:
     status = "usage_limited"
 
+  # A transient provider failure that completed no turn. The status is
+  # provider_transient, which agent.max_sessions does not count. The retry
+  # is the ordinary exponential backoff, capped by agent.max_retry_backoff_ms.
+  # A run that completed a turn keeps the status above and counts.
+  if status == "failed" and worker_result.turns_completed == 0 and run_error is a provider_transient error:
+    status = "provider_transient"
+
   handoff_path = false
   evidence_withheld = false
   evidence_work_observed = false

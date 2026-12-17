@@ -167,6 +167,13 @@ const (
 	// because an allowance of the account is exhausted. The error
 	// carries a [UsageLimit].
 	ErrUsageLimit AgentErrorKind = "usage_limit"
+
+	// ErrProviderTransient indicates the provider failed the turn with a
+	// transient HTTP 429 or 5xx, or the runtime classified the prompt
+	// error as a transient provider failure. A run that completed no
+	// turn is recorded apart from a failed run so it does not count
+	// toward the session budget. The retry uses exponential backoff.
+	ErrProviderTransient AgentErrorKind = "provider_transient"
 )
 
 // UsageLimit is a provider usage-limit refusal in runtime-neutral form.
@@ -278,7 +285,7 @@ func (k AgentErrorKind) RetryClassification() RetryClassification {
 		return RetryClassification{Backoff: BackoffNone}
 	case ErrTurnTokenLimit:
 		return RetryClassification{Backoff: BackoffNone}
-	case ErrResponseTimeout, ErrTurnTimeout, ErrPortExit, ErrResponseError, ErrTurnFailed, ErrTurnIncomplete, ErrTurnRequestLimit, ErrCredentialUnverified, ErrUsageLimit:
+	case ErrResponseTimeout, ErrTurnTimeout, ErrPortExit, ErrResponseError, ErrTurnFailed, ErrTurnIncomplete, ErrTurnRequestLimit, ErrCredentialUnverified, ErrUsageLimit, ErrProviderTransient:
 		return RetryClassification{Retryable: true, Backoff: BackoffExponential}
 	default:
 		return RetryClassification{Retryable: true, Backoff: BackoffExponential}

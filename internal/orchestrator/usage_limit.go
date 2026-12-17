@@ -35,6 +35,13 @@ type UsageLimitHold struct {
 	Since    time.Time // UTC; when the hold began
 }
 
+// isProviderTransient reports whether err unwraps to an agent error of kind
+// [domain.ErrProviderTransient].
+func isProviderTransient(err error) bool {
+	agentErr, ok := errors.AsType[*domain.AgentError](err)
+	return ok && agentErr.Kind == domain.ErrProviderTransient
+}
+
 // isUsageLimitRefusal reports whether err unwraps to an agent error of kind
 // [domain.ErrUsageLimit], whatever instant it carries.
 func isUsageLimitRefusal(err error) bool {
