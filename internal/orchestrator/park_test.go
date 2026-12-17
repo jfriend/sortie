@@ -1081,3 +1081,49 @@ func TestRewriteUnconfirmedParkLabel_Gates(t *testing.T) {
 		})
 	}
 }
+
+// TestRefreshParkedIssuesReleasesLabelRemovedBeforeConfirm covers a person
+// removing the park label after a successful write but before any poll read
+// showed it. The direct read finds it absent, so the park releases instead of
+// the label being written back.
+func TestRefreshParkedIssuesReleasesLabelRemovedBeforeConfirm(t *testing.T) {
+	t.Parallel()
+
+	const parkedID = "REMOVED-1"
+	issue := domain.Issue{ID: parkedID, Identifier: "PROJ-REMOVED-1", Title: "T", State: "In Progress"}
+
+	state := NewState(1000, 1, 0, nil, AgentTotals{})
+	entry := &ParkedEntry{
+		Identifier:    issue.Identifier,
+		IssueIdentity: IssueIdentity{Title: issue.Title},
+		Reason:        parkReasonAgentBlocked,
+		ParkedState:   issue.State,
+		Label:         "needs-human",
+	}
+	state.Parked[parkedID] = entry
+	tracker := newRecordingHandoffTracker()
+	o := newParkedOrchestrator(state, tracker)
+
+	// First refresh: no read ever showed the label, so the park writes it.
+	o.refreshParkedIssues(context.Background(), []domain.Issue{issue}, nil)
+	state.TrackerOpsWg.Wait()
+	if calls := tracker.labels(); len(calls) != 1 {
+		t.Fatalf("AddLabel calls = %d, want 1", len(calls))
+	}
+
+	// The write succeeded; a person then removed the label. The next read
+	// shows it absent and the direct read agrees.
+	entry.labelWriteStartedAt = time.Now().Add(-time.Hour)
+	o.refreshParkedIssues(context.Background(), []domain.Issue{issue}, nil)
+	state.TrackerOpsWg.Wait()
+
+	if calls := tracker.labels(); len(calls) != 1 {
+		t.Errorf("AddLabel calls = %d, want 1 (label must not be written back)", len(calls))
+	}
+	if _, parked := state.Parked[parkedID]; parked {
+		t.Error("park held, want released")
+	}
+	if rel, ok := state.ParkReleases[parkedID]; !ok || rel.ReleaseGesture != unparkTriggerLabelRemoved {
+		t.Errorf("ParkReleases[%q] = %+v, want a label_removed release", parkedID, rel)
+	}
+}
