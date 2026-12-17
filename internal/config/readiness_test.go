@@ -234,7 +234,7 @@ func TestRefineAgentPromptAndArgs(t *testing.T) {
 
 	t.Run("prompt file", func(t *testing.T) {
 		t.Parallel()
-		dir := t.TempDir()
+		dir := mkDispatchDir(t)
 		body := "File prompt for {{ .issue.title }} on {{ .base_branch }}\n"
 		if err := os.WriteFile(filepath.Join(dir, "refine.md"), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
@@ -278,7 +278,7 @@ func TestRefineAgentPromptAndKindErrors(t *testing.T) {
 
 	known := func(kind string) bool { return kind == "claude-code" }
 
-	dir := t.TempDir()
+	dir := mkDispatchDir(t)
 	if err := os.WriteFile(filepath.Join(dir, "broken.md"), []byte("Hello {{ .not_a_field }}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

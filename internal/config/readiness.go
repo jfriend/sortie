@@ -364,7 +364,19 @@ func ResolveReadinessGate(gate *ReadinessGate, workflowDir string, kindKnown fun
 	if err := validateRefineKind(gate.RefineAgent.Kind, kindKnown); err != nil {
 		return err
 	}
-	body, err := resolveRefinePrompt(gate.RefineAgent.Prompt, workflowDir)
+	// A prompt path is checked against the canonical workflow directory.
+	// On Windows the caller path can be an 8.3 short name while the file
+	// resolves to the long name, and the containment check would then
+	// reject a file that is inside the tree.
+	dir := workflowDir
+	if gate.RefineAgent.Prompt != "" && isRefinePromptPath(gate.RefineAgent.Prompt) {
+		resolved, err := resolveWorkflowDir(workflowDir)
+		if err != nil {
+			return &ConfigError{Field: refinePromptField, Message: fmt.Sprintf("cannot resolve workflow directory: %v", err)}
+		}
+		dir = resolved
+	}
+	body, err := resolveRefinePrompt(gate.RefineAgent.Prompt, dir)
 	if err != nil {
 		return err
 	}
