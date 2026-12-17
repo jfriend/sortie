@@ -90,9 +90,15 @@ func (a *GitHubSCMAdapter) fetchPullRequest(ctx context.Context, prNumber int, o
 }
 
 // combinedStatusRun is one entry of the GitHub combined commit-status
-// response's statuses array.
+// response's statuses array. Context, id, and the two timestamps let the
+// shared aggregate keep the latest status of one context when a page
+// carries more than one.
 type combinedStatusRun struct {
-	State string `json:"state"`
+	ID        int64  `json:"id"`
+	State     string `json:"state"`
+	Context   string `json:"context"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 // combinedStatusResponse captures the GitHub combined commit-status
@@ -137,15 +143,21 @@ func decodeCheckRunsPage(body []byte) ([]githubCheckRun, error) {
 // different wire vocabularies for the same underlying gate. Any state
 // other than "success", "failure", or "error", including "pending" and an
 // empty value, defers rather than passing.
-func mapCombinedStatusRun(state string) domain.CheckRun {
-	switch strings.ToLower(state) {
+func mapCombinedStatusRun(s combinedStatusRun) domain.CheckRun {
+	var run domain.CheckRun
+	switch strings.ToLower(s.State) {
 	case "success":
-		return domain.CheckRun{Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionSuccess}
+		run = domain.CheckRun{Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionSuccess}
 	case "failure", "error":
-		return domain.CheckRun{Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionFailure}
+		run = domain.CheckRun{Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionFailure}
 	default:
-		return domain.CheckRun{Status: domain.CheckRunStatusInProgress, Conclusion: domain.CheckConclusionPending}
+		run = domain.CheckRun{Status: domain.CheckRunStatusInProgress, Conclusion: domain.CheckConclusionPending}
 	}
+	run.Name = s.Context
+	run.ID = s.ID
+	run.StartedAt = scmcore.ParseTimestampOrZero(s.CreatedAt)
+	run.CompletedAt = scmcore.ParseTimestampOrZero(s.UpdatedAt)
+	return run
 }
 
 // GetCIStatus returns the aggregated CI conclusion string for the PR
@@ -204,13 +216,10 @@ func (a *GitHubSCMAdapter) GetCIStatus(ctx context.Context, prNumber int, owner,
 
 	runs := make([]domain.CheckRun, 0, len(statuses)+len(checkRuns))
 	for _, s := range statuses {
-		runs = append(runs, mapCombinedStatusRun(s.State))
+		runs = append(runs, mapCombinedStatusRun(s))
 	}
 	for _, cr := range checkRuns {
-		runs = append(runs, domain.CheckRun{
-			Status:     mapCheckRunStatus(cr.Status),
-			Conclusion: mapCheckConclusion(cr.Conclusion),
-		})
+		runs = append(runs, normalizeGitHubCheckRun(cr))
 	}
 
 	return string(scmcore.MergeGate(runs)), nil

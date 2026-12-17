@@ -5,6 +5,7 @@ import (
 	"net/url"
 
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/scm/scmcore"
 )
 
 // gitlabCommitStatus is one entry of the commit-status list. The list
@@ -20,6 +21,8 @@ type gitlabCommitStatus struct {
 	AllowFailure bool   `json:"allow_failure"`
 	TargetURL    string `json:"target_url"`
 	PipelineID   int64  `json:"pipeline_id"`
+	StartedAt    string `json:"started_at"`
+	FinishedAt   string `json:"finished_at"`
 }
 
 // mapJobOutcome maps a commit-status entry's status and allow_failure to
@@ -93,10 +96,13 @@ func normalizeCommitStatuses(entries []gitlabCommitStatus) (runs []domain.CheckR
 			}
 		}
 		runs[i] = domain.CheckRun{
-			Name:       entry.Name,
-			Status:     runStatus,
-			Conclusion: conclusion,
-			DetailsURL: entry.TargetURL,
+			Name:        entry.Name,
+			Status:      runStatus,
+			Conclusion:  conclusion,
+			DetailsURL:  entry.TargetURL,
+			ID:          entry.ID,
+			StartedAt:   scmcore.ParseTimestampOrZero(entry.StartedAt),
+			CompletedAt: scmcore.ParseTimestampOrZero(entry.FinishedAt),
 		}
 	}
 	return runs, unrecognizedExample, unrecognizedCount

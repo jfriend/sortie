@@ -78,7 +78,9 @@ The empty string is the gate's "no required checks exist" answer, and the auto-m
 
 The CI status provider reads the same check-runs route through the same normalization helpers but reduces it with the plain aggregate rather than the merge gate, and additionally locates the failing step of the first failing GitHub Actions check and cuts its output out of the job log, falling back to the end of the log when it cannot. That log read works because GitHub Actions creates check runs one-to-one with workflow jobs, so the check run id doubles as the job id. That coupling is a GitHub Actions property, not a check-runs property: a third-party check has no job log behind it.
 
-Neither reader sends the filter parameter on the check-runs route, so GitHub's default decides whether a superseded run still contributes. If you touch that reader, settle what the default is against a commit whose checks were re-run before assuming.
+Neither reader sends the filter parameter on the check-runs route. A re-run of the same check still contributes its older runs to the list GitHub returns, and the shared aggregate, not the filter, decides which of them counts: runs group by name and app slug, and the latest is the one with the later completion time, or the later start time when it has not completed, with the greater run id breaking a tie. A stale failure does not fail the commit once a later run of that check has passed. The readers copy the app slug, the run id, and `started_at` / `completed_at` onto the domain check run so that grouping has something to order. A combined-status context is its own check, ordered by `updated_at`.
+
+The grouping cannot tell two workflows apart. A check run has no stable workflow identity, only its name and its app slug. Two workflows that both run a job named `test` under `github-actions` are one check, and a passing run of one can hide a failing run of the other. Give those jobs different names when each workflow has to count on its own.
 
 ## Locating the failing step in a job log
 

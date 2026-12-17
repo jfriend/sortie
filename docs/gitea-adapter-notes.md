@@ -68,7 +68,7 @@ Comments anchored to neither side, and comments anchored outside the diff entire
 
 **The route paginates, and a single-request read is a correctness bug.** A failing status ordered onto a later page reads as passing to both the CI-failure reaction and the auto-merge CI gate. Both readers walk every page through the shared page-number paginator up to the package's page ceiling and log a warning on reaching it.
 
-**The top-level aggregate state lies about a commit with no CI**, reporting pending where nothing ran. Trusting it would hold auto-merge forever on a repository without CI. Both readers compute the aggregate from the per-status entries instead, and both go through the same shared merge gate so one forge cannot answer "is CI green" two different ways.
+**The top-level aggregate state lies about a commit with no CI**, reporting pending where nothing ran. Trusting it would hold auto-merge forever on a repository without CI. Both readers compute the aggregate from the per-status entries instead, and both go through the same shared merge gate so one forge cannot answer "is CI green" two different ways. The combined-status list is normally one entry per context. When the same context appears more than once, the shared aggregate keeps the latest by `updated_at`, otherwise `created_at`, otherwise the greater id. Both readers copy the context, the id, and those times onto the domain check run.
 
 The per-status field name for a single entry differs from the top-level aggregate field name. Conflating them is easy and silent.
 

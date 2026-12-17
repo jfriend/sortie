@@ -17,6 +17,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/adaptertest"
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/registry"
+	"github.com/sortie-ai/sortie/internal/scm/scmcore"
 )
 
 const (
@@ -1075,5 +1076,38 @@ func TestFetchCIStatus_UnrecognizedStatusWarning(t *testing.T) {
 	}
 	if !strings.Contains(out, "count=1") {
 		t.Errorf("log output = %q, want it to carry the count", out)
+	}
+}
+
+func TestNormalizeCommitStatuses_LatestRunFeedsAggregate(t *testing.T) {
+	t.Parallel()
+
+	entries := []gitlabCommitStatus{
+		{ID: 1, Name: "test", Status: "failed", StartedAt: "2026-08-10T00:00:01Z", FinishedAt: "2026-08-10T00:00:02Z"},
+		{ID: 3, Name: "test", Status: "success", StartedAt: "2026-08-10T00:02:01Z", FinishedAt: "2026-08-10T00:02:02Z"},
+		{ID: 2, Name: "test", Status: "failed", StartedAt: "2026-08-10T00:01:01Z", FinishedAt: "2026-08-10T00:01:02Z"},
+		{ID: 4, Name: "lint", Status: "failed", StartedAt: "2026-08-10T00:00:01Z", FinishedAt: "2026-08-10T00:00:02Z"},
+	}
+	runs, example, n := normalizeCommitStatuses(entries)
+	if n != 0 || example != "" {
+		t.Fatalf("normalizeCommitStatuses unrecognized = %d %q, want none", n, example)
+	}
+	if runs[0].ID != 1 || runs[0].CompletedAt.IsZero() || runs[0].StartedAt.IsZero() {
+		t.Fatalf("CheckRuns[0] = %+v, want the job id and both times", runs[0])
+	}
+	if got := scmcore.AggregateCIStatus(runs); got != domain.CIStatusFailing {
+		t.Errorf("AggregateCIStatus = %q, want %q", got, domain.CIStatusFailing)
+	}
+	if got := scmcore.FailingCount(runs); got != 1 {
+		t.Errorf("FailingCount = %d, want 1", got)
+	}
+
+	entries[3].Status = "success"
+	runs, _, _ = normalizeCommitStatuses(entries)
+	if got := scmcore.AggregateCIStatus(runs); got != domain.CIStatusPassing {
+		t.Errorf("AggregateCIStatus after lint passes = %q, want %q", got, domain.CIStatusPassing)
+	}
+	if got := scmcore.FailingCount(runs); got != 0 {
+		t.Errorf("FailingCount after lint passes = %d, want 0", got)
 	}
 }

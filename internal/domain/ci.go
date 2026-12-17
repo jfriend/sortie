@@ -3,23 +3,24 @@ package domain
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // CIStatus represents the aggregate CI pipeline status for a git ref.
 type CIStatus string
 
 const (
-	// CIStatusPending indicates CI checks are still running, no
-	// checks have been reported yet, or a completed check concluded
-	// cancelled while no check is failing.
+	// CIStatusPending indicates a check's latest run is still running,
+	// no checks have been reported yet, or a check's latest run
+	// concluded cancelled while no check's latest run is failing.
 	CIStatusPending CIStatus = "pending"
 
-	// CIStatusPassing indicates all checks have completed
-	// successfully.
+	// CIStatusPassing indicates every check's latest run completed
+	// without a failing conclusion and none concluded cancelled.
 	CIStatusPassing CIStatus = "passing"
 
-	// CIStatusFailing indicates at least one check completed with a
-	// failure or timed-out conclusion.
+	// CIStatusFailing indicates at least one check's latest run
+	// completed with a failure or timed-out conclusion.
 	CIStatusFailing CIStatus = "failing"
 )
 
@@ -91,6 +92,24 @@ type CheckRun struct {
 	// DetailsURL is the web URL to the check run's detail page on
 	// the CI platform. Empty string when unavailable.
 	DetailsURL string
+
+	// App is the reporter or workflow identity that, with Name,
+	// distinguishes one check from another. A GitHub check run sets
+	// it to the app slug. Empty when the platform identifies a check
+	// by name alone. Zero value for a run that predates check identity.
+	App string
+
+	// ID is the platform's run identifier. Zero when the platform did
+	// not report one. The greater id is the later run when completion
+	// and start times tie or are absent.
+	ID int64
+
+	// StartedAt is when the run started. Zero when unknown.
+	StartedAt time.Time
+
+	// CompletedAt is when the run completed. Zero when the run has not
+	// completed or the platform did not report the time.
+	CompletedAt time.Time
 }
 
 // CIResult is the normalized CI pipeline status for a git ref,
@@ -100,15 +119,18 @@ type CIResult struct {
 	// check runs.
 	Status CIStatus
 
-	// CheckRuns is the list of individual check runs. Non-nil empty
-	// slice when the ref has no check runs (distinct from nil, which
-	// means check runs were not fetched).
+	// CheckRuns is every check run the provider read, including an older
+	// run of a check that a later run replaced. Non-nil empty slice when
+	// the ref has no check runs (distinct from nil, which means check
+	// runs were not fetched). This is the raw read. The CI-fix prompt
+	// and the verdict do not publish it as-is: [ToTemplateMap] and
+	// [LatestCheckRuns] keep only the latest run of each check.
 	CheckRuns []CheckRun
 
 	// LogExcerpt is the output of the failing step of the first failing
-	// check run, or the end of that run's log when the step cannot be
-	// located. A log-derived excerpt opens with a note line that says
-	// which. Empty string when all checks pass, the provider does not
+	// check the verdict counted, or the end of that run's log when the
+	// step cannot be located. A log-derived excerpt opens with a note
+	// line that says which. Empty string when all checks pass, the provider does not
 	// support log fetching, MaxLogLines is zero in config, or the log
 	// could not be retrieved. The orchestrator omits the log section
 	// from the continuation prompt when this field is empty.
@@ -131,9 +153,10 @@ type CIResult struct {
 
 // ToTemplateMap converts the CIResult to a map[string]any with
 // snake_case keys suitable for prompt template rendering as the
-// "ci_failure" variable.
+// "ci_failure" variable. check_runs is [LatestCheckRuns] of
+// [CIResult.CheckRuns], so a superseded run is not shown to the agent.
 func (r *CIResult) ToTemplateMap() map[string]any {
-	runs := r.CheckRuns
+	runs := LatestCheckRuns(r.CheckRuns)
 	if runs == nil {
 		runs = []CheckRun{}
 	}
@@ -154,6 +177,99 @@ func (r *CIResult) ToTemplateMap() map[string]any {
 		"failing_count": r.FailingCount,
 		"ref":           r.Ref,
 	}
+}
+
+// LatestCheckRuns returns the latest run of each distinct check, in the
+// order those runs appear in runs. The CI verdict, [CIResult.ToTemplateMap],
+// and the escalation list all use this set. A check is identified by its
+// name together with its app. A run with an empty name has no identity and
+// is always kept, so a set that does not name its runs keeps every run.
+//
+// The latest run is the one with the later completion time or, when a run
+// has not completed, its start time. A recorded time is later than no
+// time. The greater run id breaks a tie and orders two runs that have no
+// time. A zero id is not later than another zero id, so the earlier run
+// in runs stays.
+func LatestCheckRuns(runs []CheckRun) []CheckRun {
+	if len(runs) < 2 {
+		return runs
+	}
+	indexes := latestCheckRunIndexes(runs)
+	if len(indexes) == len(runs) {
+		return runs
+	}
+	out := make([]CheckRun, len(indexes))
+	for i, idx := range indexes {
+		out[i] = runs[idx]
+	}
+	return out
+}
+
+// latestCheckRunIndexes returns the indexes of the runs [LatestCheckRuns]
+// keeps, in the order those runs appear.
+func latestCheckRunIndexes(runs []CheckRun) []int {
+	type key struct {
+		name string
+		app  string
+	}
+	best := make(map[key]int)
+	winner := make([]bool, len(runs))
+	for i, run := range runs {
+		if run.Name == "" {
+			winner[i] = true
+			continue
+		}
+		k := key{name: run.Name, app: run.App}
+		prev, seen := best[k]
+		if !seen || laterCheckRun(run, runs[prev]) {
+			if seen {
+				winner[prev] = false
+			}
+			best[k] = i
+			winner[i] = true
+		}
+	}
+	indexes := make([]int, 0, len(runs))
+	for i := range runs {
+		if winner[i] {
+			indexes = append(indexes, i)
+		}
+	}
+	return indexes
+}
+
+// laterCheckRun reports whether next is a strictly later run of the same
+// check than prev.
+func laterCheckRun(next, prev CheckRun) bool {
+	nextAt, nextOK := checkRunRecency(next)
+	prevAt, prevOK := checkRunRecency(prev)
+	switch {
+	case nextOK && prevOK:
+		if nextAt.After(prevAt) {
+			return true
+		}
+		if nextAt.Before(prevAt) {
+			return false
+		}
+	case nextOK:
+		return true
+	case prevOK:
+		return false
+	}
+	return next.ID > prev.ID
+}
+
+// checkRunRecency is the time that orders a run against another run of
+// the same check: its completion time, or its start time when it has not
+// completed.
+func checkRunRecency(run CheckRun) (time.Time, bool) {
+	if !run.CompletedAt.IsZero() {
+		return run.CompletedAt, true
+	}
+	if !run.StartedAt.IsZero() {
+		return run.StartedAt, true
+	}
+	return time.Time{}, false
 }
 
 // CIStatusProvider defines the contract that all CI/CD platform

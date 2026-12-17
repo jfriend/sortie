@@ -3112,3 +3112,38 @@ func (s *ciReconcileStore) ListReactionHandedOffComments(_ context.Context, _, _
 }
 
 func (s *ciReconcileStore) DeleteStageHop(context.Context, string) error { return nil }
+
+func TestCIReactionCheck_IgnoresStaleFailure(t *testing.T) {
+	t.Parallel()
+
+	earlier := time.Date(2026, 8, 10, 0, 0, 1, 0, time.UTC)
+	later := earlier.Add(time.Minute)
+	result := domain.CIResult{
+		Status: domain.CIStatusFailing,
+		CheckRuns: []domain.CheckRun{
+			{Name: "test", App: "github-actions", ID: 1, Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionFailure, CompletedAt: earlier},
+			{Name: "test", App: "github-actions", ID: 2, Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionSuccess, CompletedAt: later},
+			{Name: "lint", App: "github-actions", ID: 3, Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionFailure, CompletedAt: later},
+		},
+		FailingCount: 1,
+	}
+
+	got := ciReactionCheck(result, "abc", later)
+	if got.CI.Failing != 1 || got.CI.Pending != 0 || got.CI.Passing != 1 {
+		t.Errorf("counts = failing %d pending %d passing %d, want 1, 0, 1", got.CI.Failing, got.CI.Pending, got.CI.Passing)
+	}
+	if len(got.CI.FailingChecks) != 1 || got.CI.FailingChecks[0] != "lint" {
+		t.Errorf("FailingChecks = %q, want [lint]", got.CI.FailingChecks)
+	}
+
+	facts := ciFailureFacts(result, "abc", 2)
+	var failing []string
+	for _, check := range facts.Checks {
+		if check.Failing {
+			failing = append(failing, check.Name)
+		}
+	}
+	if len(failing) != 1 || failing[0] != "lint" {
+		t.Errorf("failing facts = %q, want [lint]", failing)
+	}
+}

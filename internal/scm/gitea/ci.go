@@ -138,19 +138,14 @@ func (p *GiteaCIProvider) FetchCIStatus(ctx context.Context, owner, repo, ref st
 
 	runs := make([]domain.CheckRun, len(statuses))
 	for i, s := range statuses {
-		runs[i] = domain.CheckRun{
-			Name:       s.Context,
-			Status:     mapRunStatus(s.Status),
-			Conclusion: mapConclusion(s.Status),
-			DetailsURL: s.TargetURL,
-		}
+		runs[i] = normalizeGiteaStatus(s)
 	}
 
 	status := scmcore.AggregateCIStatus(runs)
 
 	var logExcerpt string
 	if status == domain.CIStatusFailing {
-		logExcerpt = buildLogExcerpt(statuses, p.maxLogLines)
+		logExcerpt = buildLogExcerpt(statuses, runs, p.maxLogLines)
 	}
 
 	return domain.CIResult{
@@ -176,6 +171,21 @@ func decodeGiteaCombinedStatusForCI(body []byte) ([]giteaCommitState, error) {
 		}
 	}
 	return combined.Statuses, nil
+}
+
+// normalizeGiteaStatus maps one combined-status entry onto a domain check
+// run. Context is the check name. The id and timestamps are what the
+// shared aggregate orders when the same context appears more than once.
+func normalizeGiteaStatus(s giteaCommitState) domain.CheckRun {
+	return domain.CheckRun{
+		Name:        s.Context,
+		Status:      mapRunStatus(s.Status),
+		Conclusion:  mapConclusion(s.Status),
+		DetailsURL:  s.TargetURL,
+		ID:          s.ID,
+		StartedAt:   scmcore.ParseTimestampOrZero(s.CreatedAt),
+		CompletedAt: scmcore.ParseTimestampOrZero(s.UpdatedAt),
+	}
 }
 
 // mapRunStatus maps a Gitea commit-status value to a [domain.CheckRunStatus],
@@ -207,18 +217,44 @@ func mapConclusion(status string) domain.CheckConclusion {
 	}
 }
 
-// buildLogExcerpt assembles a truncated excerpt from the first failing commit
-// status, drawing only on text already in the authenticated combined-status
-// response. It never fetches TargetURL, so an operator-configured or third-party
-// run URL cannot expand the request beyond the Gitea API. It returns the empty
-// string when log fetching is disabled (maxLogLines is zero or less), no status
-// is failing, or the failing status carries neither a description nor a target.
-func buildLogExcerpt(statuses []giteaCommitState, maxLogLines int) string {
+// buildLogExcerpt assembles a truncated excerpt from the first failing
+// status the verdict counts, drawing only on text already in the
+// authenticated combined-status response. It never fetches TargetURL, so
+// an operator-configured or third-party run URL cannot expand the request
+// beyond the Gitea API. It returns the empty string when log fetching is
+// disabled (maxLogLines is zero or less), no counted status is failing, or
+// the failing status carries neither a description nor a target. statuses
+// and runs are index-aligned.
+func buildLogExcerpt(statuses []giteaCommitState, runs []domain.CheckRun, maxLogLines int) string {
 	if maxLogLines <= 0 {
 		return ""
 	}
 
+	var (
+		failingID   int64
+		failingName string
+		found       bool
+	)
+	for _, run := range scmcore.LatestRuns(runs) {
+		if !scmcore.IsFailingConclusion(run.Conclusion) {
+			continue
+		}
+		failingID = run.ID
+		failingName = run.Name
+		found = true
+		break
+	}
+	if !found {
+		return ""
+	}
+
 	for _, s := range statuses {
+		if failingID != 0 && s.ID != failingID {
+			continue
+		}
+		if failingID == 0 && s.Context != failingName {
+			continue
+		}
 		if mapConclusion(s.Status) != domain.CheckConclusionFailure {
 			continue
 		}

@@ -862,3 +862,40 @@ func TestNewGiteaCIProvider_EmptyEndpointMessageIsPinned(t *testing.T) {
 		t.Errorf("NewGiteaCIProvider(missing endpoint) message = %q, want %q", ce.Message, want)
 	}
 }
+
+func TestFetchCIStatus_DuplicateContextUsesLatest(t *testing.T) {
+	t.Parallel()
+
+	const body = `{
+		"state": "failure",
+		"total_count": 3,
+		"statuses": [
+			{"id": 1, "status": "failure", "context": "ci/test", "description": "stale", "target_url": "https://ci.example/1", "created_at": "2026-08-10T00:00:01Z", "updated_at": "2026-08-10T00:00:02Z"},
+			{"id": 2, "status": "success", "context": "ci/test", "created_at": "2026-08-10T00:01:01Z", "updated_at": "2026-08-10T00:01:02Z"},
+			{"id": 3, "status": "failure", "context": "ci/lint", "description": "lint failed", "target_url": "https://ci.example/3", "created_at": "2026-08-10T00:01:01Z", "updated_at": "2026-08-10T00:01:03Z"}
+		]
+	}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	got, err := mustCIProvider(t, srv.URL, 50).FetchCIStatus(context.Background(), testOwner, testRepo, "abc123")
+	if err != nil {
+		t.Fatalf("FetchCIStatus: unexpected error: %v", err)
+	}
+	if got.Status != domain.CIStatusFailing {
+		t.Errorf("Status = %q, want %q", got.Status, domain.CIStatusFailing)
+	}
+	if got.FailingCount != 1 {
+		t.Errorf("FailingCount = %d, want 1", got.FailingCount)
+	}
+	if len(got.CheckRuns) != 3 || got.CheckRuns[0].ID != 1 || got.CheckRuns[0].CompletedAt.IsZero() {
+		t.Fatalf("CheckRuns = %+v, want three runs with id and completion time populated", got.CheckRuns)
+	}
+	if !strings.Contains(got.LogExcerpt, "lint failed") || strings.Contains(got.LogExcerpt, "stale") {
+		t.Errorf("LogExcerpt = %q, want the latest failing context and not the stale one", got.LogExcerpt)
+	}
+	adaptertest.AssertCIAggregateMatchesCore(t, got)
+}

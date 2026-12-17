@@ -50,10 +50,13 @@ type giteaCombinedStatus struct {
 // are consumed by the CI status provider, which maps each entry to a check run
 // and draws the failing-status log excerpt from Description and TargetURL.
 type giteaCommitState struct {
+	ID          int64  `json:"id"`
 	Status      string `json:"status"`
 	Context     string `json:"context"`
 	TargetURL   string `json:"target_url"`
 	Description string `json:"description"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
 }
 
 // fetchPullRequest issues GET /repos/{owner}/{repo}/pulls/{prNumber} and decodes
@@ -172,10 +175,7 @@ func (a *GiteaSCMAdapter) GetCIStatus(ctx context.Context, prNumber int, owner, 
 
 	runs := make([]domain.CheckRun, len(statuses))
 	for i, s := range statuses {
-		runs[i] = domain.CheckRun{
-			Status:     mapRunStatus(s.Status),
-			Conclusion: mapConclusion(s.Status),
-		}
+		runs[i] = normalizeGiteaStatus(s)
 	}
 
 	return string(scmcore.MergeGate(runs)), nil

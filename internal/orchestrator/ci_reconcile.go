@@ -364,7 +364,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 // check names and outcome counts only, never a log excerpt or a details link.
 func ciReactionCheck(result domain.CIResult, head string, observedAt time.Time) *ReactionCheck {
 	failingChecks := []string{}
-	for _, run := range result.CheckRuns {
+	for _, run := range scmcore.LatestRuns(result.CheckRuns) {
 		if scmcore.IsFailingConclusion(run.Conclusion) {
 			failingChecks = append(failingChecks, run.Name)
 		}
@@ -665,12 +665,14 @@ func applyCIEscalation(
 	})
 }
 
-// ciFailureFacts reports every check run of result in result order, each
-// marked failing by [scmcore.IsFailingConclusion] so the checks a comment
-// names never disagree with the verdict that triggered the escalation.
+// ciFailureFacts reports every check run the verdict counted, in result
+// order, each marked failing by [scmcore.IsFailingConclusion] so the
+// checks a comment names never disagree with the verdict that triggered
+// the escalation. An older run of the same check is omitted.
 func ciFailureFacts(result domain.CIResult, ref string, attempts int) domain.CIFailureFacts {
-	checks := make([]domain.CICheckFacts, 0, len(result.CheckRuns))
-	for _, cr := range result.CheckRuns {
+	counted := scmcore.LatestRuns(result.CheckRuns)
+	checks := make([]domain.CICheckFacts, 0, len(counted))
+	for _, cr := range counted {
 		checks = append(checks, domain.CICheckFacts{
 			Name:       cr.Name,
 			Conclusion: string(cr.Conclusion),

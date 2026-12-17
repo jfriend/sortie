@@ -231,6 +231,8 @@ The pipeline scope on that route is load-bearing rather than defensive: a commit
 
 ### Two more CI rules worth keeping
 
+**A retried job counts once.** The commit-status list keeps a failed attempt beside its retry. The shared aggregate keeps the latest run of each name, by completion time (`finished_at`), otherwise start time, otherwise the greater id. A stale failure does not fail a commit whose retry passed. The normalizer copies the id and those times onto the domain check run so the aggregate can order them. The log excerpt is taken from the failing run that survived that selection, not from an attempt a later run replaced.
+
 **A soft-failing job belongs in the conclusion, not in the aggregate.** Map a job that failed but is allowed to fail to a neutral conclusion, and the shared fold then agrees with the platform for free. A separate "count only hard failures" rule must not be written: it would restate in the count what the conclusion already encodes, and the two would drift. The conformance assertion that recomputes the aggregate from the returned runs exists to catch exactly that drift.
 
 **A commit-status entry is not always a job.** Jobs and external statuses share one identifier space, so the status list mixes entries whose id works on the job-log route with entries whose id does not, and nothing in the entry's own fields separates them. Resolve the real job set from the pipeline's jobs route and select only from entries appearing there, rather than calling the log route speculatively and reading a not-found as a negative. When the first failing entry is an external status, leave the log excerpt empty rather than fabricating one.

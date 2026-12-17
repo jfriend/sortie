@@ -31,12 +31,14 @@ type checkRunsResponse struct {
 }
 
 type githubCheckRun struct {
-	ID         int64        `json:"id"`
-	Name       string       `json:"name"`
-	Status     string       `json:"status"`
-	Conclusion *string      `json:"conclusion"`
-	HTMLURL    string       `json:"html_url"`
-	App        *checkRunApp `json:"app"`
+	ID          int64        `json:"id"`
+	Name        string       `json:"name"`
+	Status      string       `json:"status"`
+	Conclusion  *string      `json:"conclusion"`
+	HTMLURL     string       `json:"html_url"`
+	StartedAt   string       `json:"started_at"`
+	CompletedAt string       `json:"completed_at"`
+	App         *checkRunApp `json:"app"`
 }
 
 type checkRunApp struct {
@@ -112,12 +114,7 @@ func (p *GitHubCIProvider) FetchCIStatus(ctx context.Context, owner, repo, ref s
 
 	runs := make([]domain.CheckRun, len(raw))
 	for i, gh := range raw {
-		runs[i] = domain.CheckRun{
-			Name:       gh.Name,
-			Status:     mapCheckRunStatus(gh.Status),
-			Conclusion: mapCheckConclusion(gh.Conclusion),
-			DetailsURL: gh.HTMLURL,
-		}
+		runs[i] = normalizeGitHubCheckRun(gh)
 	}
 
 	status := scmcore.AggregateCIStatus(runs)
@@ -125,13 +122,12 @@ func (p *GitHubCIProvider) FetchCIStatus(ctx context.Context, owner, repo, ref s
 
 	var logExcerpt string
 	if status == domain.CIStatusFailing && p.maxLogLines > 0 {
-		for _, gh := range raw {
-			if scmcore.IsFailingConclusion(mapCheckConclusion(gh.Conclusion)) {
-				if gh.App != nil && gh.App.Slug == "github-actions" {
-					logExcerpt = p.fetchLogExcerpt(ctx, owner, repo, gh)
-					break
-				}
+		for _, run := range scmcore.LatestRuns(runs) {
+			if !scmcore.IsFailingConclusion(run.Conclusion) || run.App != "github-actions" || run.ID == 0 {
+				continue
 			}
+			logExcerpt = p.fetchLogExcerpt(ctx, owner, repo, githubCheckRun{ID: run.ID, App: &checkRunApp{Slug: run.App}})
+			break
 		}
 	}
 
@@ -243,6 +239,26 @@ func (p *GitHubCIProvider) locateFailingStep(ctx context.Context, owner, repo st
 		return nil, "no_failing_step"
 	}
 	return &step, ""
+}
+
+// normalizeGitHubCheckRun maps one Checks API run onto a domain check
+// run, including the app slug, run id, and start and completion times
+// the shared aggregate uses to keep only the latest run of a check.
+func normalizeGitHubCheckRun(gh githubCheckRun) domain.CheckRun {
+	app := ""
+	if gh.App != nil {
+		app = gh.App.Slug
+	}
+	return domain.CheckRun{
+		Name:        gh.Name,
+		Status:      mapCheckRunStatus(gh.Status),
+		Conclusion:  mapCheckConclusion(gh.Conclusion),
+		DetailsURL:  gh.HTMLURL,
+		App:         app,
+		ID:          gh.ID,
+		StartedAt:   scmcore.ParseTimestampOrZero(gh.StartedAt),
+		CompletedAt: scmcore.ParseTimestampOrZero(gh.CompletedAt),
+	}
 }
 
 func mapCheckRunStatus(s string) domain.CheckRunStatus {
