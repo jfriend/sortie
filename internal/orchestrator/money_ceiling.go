@@ -95,8 +95,7 @@ func moneyCeilingStopError(usedUSD, budgetUSD float64) error {
 // Must run on the single-writer event loop, after [HandleAgentEvent] has
 // applied the event's usage delta.
 func enforceInFlightMoneyCeiling(ctx context.Context, state *State, issueID string, event domain.AgentEvent, store storage.RunHistoryStore, logger *slog.Logger) {
-	ceiling := state.MaxCostUSD
-	if ceiling <= 0 {
+	if state.MaxCostUSD <= 0 {
 		return
 	}
 	if !hasUsage(event.Usage) {
@@ -109,6 +108,7 @@ func enforceInFlightMoneyCeiling(ctx context.Context, state *State, issueID stri
 	if !admitsUsageFigures(entry.UsageArrival) {
 		return
 	}
+	ceiling := state.MaxCostUSD
 	if used, _ := entry.issueCost(state.Rates); !pricing.CeilingReached(used, ceiling) {
 		return
 	}

@@ -233,6 +233,26 @@ func budgetHoldMoneySpend(f domain.BudgetHeldFacts) string {
 	}
 }
 
+// budgetHoldSessionsLine reports sessions against the effective ceiling.
+// A session grant adds the parenthetical "base + approved by ...".
+func budgetHoldSessionsLine(f domain.BudgetHeldFacts) string {
+	if f.GrantedSessions <= 0 {
+		return fmt.Sprintf("Sessions: %d of %d", f.UsedSessions, f.BudgetSessions)
+	}
+	phrase := strings.TrimSpace(f.SessionGrantPhrase)
+	if phrase == "" {
+		phrase = "granted"
+	}
+	limit := f.BudgetSessions + f.GrantedSessions
+	return fmt.Sprintf("Sessions: %d of %d (%d + %d %s)", f.UsedSessions, limit, f.BudgetSessions, f.GrantedSessions, phrase)
+}
+
+// budgetHoldMoneyLine reports estimated cost against agent.max_cost_usd.
+// A session grant does not raise this ceiling.
+func budgetHoldMoneyLine(f domain.BudgetHeldFacts) string {
+	return fmt.Sprintf("Estimated cost: %s of %s", budgetHoldMoneySpend(f), pricing.FormatUSD(f.BudgetUSD))
+}
+
 // budgetHeldBody renders the plain-text notice body from the facts alone.
 // The body is a past-tense event record and MUST NOT assert a present state, use
 // imperative or sufficiency-claiming phrasing, or interpolate the issue's
@@ -251,13 +271,13 @@ func budgetHeldBody(f domain.BudgetHeldFacts) string {
 	}
 
 	if f.BudgetUSD > 0 && f.UsedUSD != nil {
-		lines = append(lines, fmt.Sprintf("Estimated cost: %s of %s", budgetHoldMoneySpend(f), pricing.FormatUSD(f.BudgetUSD)))
+		lines = append(lines, budgetHoldMoneyLine(f))
 	}
 	if f.BudgetTokens > 0 && f.UsedTokens != nil {
 		lines = append(lines, fmt.Sprintf("Tokens: %s of %d", budgetHoldTokenSpend(f), f.BudgetTokens))
 	}
 	if f.BudgetSessions > 0 {
-		lines = append(lines, fmt.Sprintf("Sessions: %d of %d", f.UsedSessions, f.BudgetSessions))
+		lines = append(lines, budgetHoldSessionsLine(f))
 	}
 	if f.StoppedInFlight != nil && *f.StoppedInFlight > 0 {
 		word := "session"
@@ -268,7 +288,11 @@ func budgetHeldBody(f domain.BudgetHeldFacts) string {
 	}
 
 	if hasSetting {
-		lines = append(lines, fmt.Sprintf("Raising %s raises this ceiling.", setting))
+		line := fmt.Sprintf("Raising %s raises this ceiling.", setting)
+		if f.Reason == domain.BudgetHoldReasonSession {
+			line = fmt.Sprintf("Raising %s, or adding a budget grant, raises this ceiling.", setting)
+		}
+		lines = append(lines, line)
 	}
 
 	return strings.Join(lines, "\n")

@@ -1046,6 +1046,13 @@ type BudgetExhaustedEntry struct {
 	BudgetUSD          float64  // configured agent.max_cost_usd; 0 means unlimited
 	ExhaustedAt        time.Time
 
+	// GrantedSessions is the active session grants on top of the configured
+	// base. The phrase names who approved them, for the attention text.
+	// Empty when the issue has no session grant. A grant does not raise
+	// the money ceiling.
+	GrantedSessions    int
+	SessionGrantPhrase string
+
 	// RuleName, StageLineage, AgentKind, and ConfiguredModel describe the
 	// dispatch the hold blocks. The record holds a dispatch context exactly
 	// when AgentKind is non-empty.
@@ -1375,6 +1382,11 @@ type State struct {
 	// tick. 0 means unlimited. Written only on the event-loop goroutine.
 	MaxSessions int
 
+	// IssueGrants is the active budget grants keyed by issue ID. The event
+	// loop replaces it on each tick and on each grant or revoke. Nil before
+	// the first successful read.
+	IssueGrants map[string]storage.IssueGrantView
+
 	// StallTimeoutMS mirrors config.Agent.StallTimeoutMS as of the latest
 	// poll tick. 0 means stall detection is off. Written only on the
 	// event-loop goroutine.
@@ -1663,6 +1675,7 @@ func NewState(pollIntervalMS, maxConcurrentAgents, maxTokens int, maxConcurrentB
 		AutoMergeAuthLogged:       make(map[string]struct{}),
 		TokenBudgetIncomplete:     make(map[string]struct{}),
 		MoneyBudgetIncomplete:     make(map[string]struct{}),
+		IssueGrants:               make(map[string]storage.IssueGrantView),
 	}
 }
 
@@ -1948,6 +1961,8 @@ type SnapshotBudgetEntry struct {
 	UsedUSDComplete    *bool     `json:"used_usd_complete"`
 	BudgetUSD          float64   `json:"budget_usd"`
 	ExhaustedAt        time.Time `json:"exhausted_at"`
+	GrantedSessions    int       `json:"granted_sessions,omitempty"`
+	SessionGrantPhrase string    `json:"-"`
 
 	RuleName        string                 `json:"rule_name,omitempty"`
 	StageLineage    StageLineage           `json:"stage_lineage"`
@@ -2078,6 +2093,10 @@ type RuntimeSnapshotResult struct {
 
 	// SpendCeilings is a copy of State.SpendCeilings.
 	SpendCeilings []SpendCeilingStatus `json:"-"`
+
+	// IssueGrants is a shallow copy of State.IssueGrants. A view's note
+	// slices are not mutated after the copy.
+	IssueGrants map[string]storage.IssueGrantView `json:"-"`
 }
 
 // ActiveElapsedSeconds sums wall-clock elapsed seconds across all running
@@ -2433,6 +2452,7 @@ func captureSnapshot(state *State) *snapshotCapture {
 	snap.Rates = state.Rates
 	snap.AttentionAcknowledgements = maps.Clone(state.AttentionAcknowledgements)
 	snap.SpendCeilings = slices.Clone(state.SpendCeilings)
+	snap.IssueGrants = maps.Clone(state.IssueGrants)
 
 	snap.BudgetExhaustedCount = len(state.BudgetExhausted)
 	budgetExhausted := make([]SnapshotBudgetEntry, 0, len(state.BudgetExhausted))
@@ -2458,6 +2478,8 @@ func captureSnapshot(state *State) *snapshotCapture {
 			UsedUSD:            clonePointer(entry.UsedUSD),
 			UsedUSDComplete:    clonePointer(entry.UsedUSDComplete),
 			BudgetUSD:          entry.BudgetUSD,
+			GrantedSessions:    entry.GrantedSessions,
+			SessionGrantPhrase: entry.SessionGrantPhrase,
 			ExhaustedAt:        entry.ExhaustedAt,
 			RuleName:           entry.RuleName,
 			StageLineage:       entry.StageLineage,

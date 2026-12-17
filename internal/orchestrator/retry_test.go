@@ -34,6 +34,7 @@ type mockRetryStore struct {
 	noopOutcomeRecorder
 	noEscalationRecords
 	unsupportedReactionObservationStore
+	budgetGrantStub
 
 	savedEntries   []storage.RetryEntry
 	deletedIssueID []string
@@ -978,6 +979,39 @@ func TestHandleRetryTimer(t *testing.T) {
 				}
 				if len(store.countedIssueIDs) != 1 || store.countedIssueIDs[0] != id {
 					t.Errorf("CountRunHistoryByIssue calls = %v, want [%s]", store.countedIssueIDs, id)
+				}
+			},
+		},
+		{
+			name:        "session grant raises the ceiling and dispatch proceeds",
+			issueID:     "ISS-GRANT",
+			maxSessions: 3,
+			state: func(t *testing.T, id string) *State {
+				t.Helper()
+				return retryState(t, id, "PROJ-GRANT", 1)
+			},
+			store: func() *mockRetryStore {
+				return &mockRetryStore{
+					runHistoryCount: 3,
+					budgetGrantStub: budgetGrantStub{grantView: storage.IssueGrantView{Sessions: 1}},
+				}
+			},
+			tracker: func(id string) *mockRetryTracker {
+				return &mockRetryTracker{fetchedIssue: candidateIssue(id, "PROJ-GRANT", "To Do")}
+			},
+			workerFn: func(ch chan<- struct{}) WorkerFunc {
+				return func(_ context.Context, _ domain.Issue, _ *int) { ch <- struct{}{} }
+			},
+			check: func(t *testing.T, id string, state *State, _ *mockRetryStore, tracker *mockRetryTracker, workerCalled bool) {
+				t.Helper()
+				if _, exhausted := state.BudgetExhausted[id]; exhausted {
+					t.Errorf("BudgetExhausted[%s] present, want absent once a session grant raises the ceiling", id)
+				}
+				if tracker.fetchCount != 1 {
+					t.Errorf("FetchIssueByID call count = %d, want 1", tracker.fetchCount)
+				}
+				if !workerCalled {
+					t.Error("worker was not called, want the grant to let the retry dispatch")
 				}
 			},
 		},
@@ -4318,7 +4352,7 @@ func TestHandleRetryTimer_BudgetHoldNotice(t *testing.T) {
 			"Recorded: " + entry.ExhaustedAt.Format(time.RFC3339) + "\n" +
 			"Ceiling: session budget (agent.max_sessions)\n" +
 			"Sessions: 3 of 3\n" +
-			"Raising agent.max_sessions raises this ceiling."
+			"Raising agent.max_sessions, or adding a budget grant, raises this ceiling."
 
 		if len(tracker.commentCalls) != 1 {
 			t.Fatalf("commentCalls = %+v, want exactly one comment", tracker.commentCalls)

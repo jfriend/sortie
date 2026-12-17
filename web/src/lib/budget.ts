@@ -18,6 +18,12 @@ export interface BudgetLine {
   limit: number | null;
   /** False only while the limit would come from a `config` that has not loaded. */
   limitKnown: boolean;
+  /** The configured base, set only while a grant raises the limit. */
+  base?: number;
+  /** The active grants, set only while they raise the limit. */
+  granted?: number;
+  /** "approved by alice: reason", set only while a grant raises the limit. */
+  grantPhrase?: string;
 }
 
 export interface BudgetFigures {
@@ -37,14 +43,6 @@ function totalsCost(history: IssueHistoryResponse | null): CostFigure | null {
     : { usd: history.totals.estimated_cost_usd, status: history.totals.cost_status };
 }
 
-function moneyLine(
-  cost: CostFigure | null,
-  limit: number | null,
-  limitKnown: boolean,
-): BudgetFigures["money"] {
-  return { used: cost?.usd ?? null, limit, limitKnown, complete: cost?.status === "estimated" };
-}
-
 function uncachedTotal(history: IssueHistoryResponse | null): number | null {
   return history === null ? 0 : history.totals.uncached_tokens;
 }
@@ -53,12 +51,47 @@ function isHistoryTokensComplete(history: IssueHistoryResponse | null): boolean 
   return history === null ? true : history.totals.tokens_complete;
 }
 
+function sessionLine(
+  used: number | null,
+  base: number | null,
+  granted: number | null | undefined,
+  effective: number | null | undefined,
+  phrase: string | undefined,
+  limitKnown: boolean,
+): BudgetLine {
+  const raised = granted != null && granted > 0 && base != null && base > 0;
+  return {
+    used,
+    limit: raised ? (effective ?? base + granted) : base,
+    limitKnown,
+    base: raised ? base : undefined,
+    granted: raised ? granted : undefined,
+    grantPhrase: raised && phrase ? phrase : undefined,
+  };
+}
+
+function moneyLine(
+  cost: CostFigure | null,
+  base: number | null,
+  limitKnown: boolean,
+): BudgetFigures["money"] {
+  const line = sessionLine(cost?.usd ?? null, base, undefined, undefined, undefined, limitKnown);
+  return { ...line, complete: cost?.status === "estimated" };
+}
+
 function figuresOf(detail: IssueDetailResponse, config: ConfigResponse | undefined): BudgetFigures {
   const { running, budget_exhausted: exhausted, history } = detail;
   if (detail.status === "running" && running !== null) {
     const cost = { usd: running.issue_estimated_cost_usd, status: running.issue_cost_status };
     return {
-      sessions: { used: running.used_sessions, limit: running.budget_sessions, limitKnown: true },
+      sessions: sessionLine(
+        running.used_sessions,
+        running.budget_sessions,
+        running.granted_sessions,
+        running.effective_sessions,
+        running.session_grant_text,
+        true,
+      ),
       tokens: {
         used: running.used_tokens,
         limit: running.budget_tokens,
@@ -73,11 +106,14 @@ function figuresOf(detail: IssueDetailResponse, config: ConfigResponse | undefin
   const totals = totalsCost(history);
   if (detail.status === "budget_exhausted" && exhausted !== null) {
     return {
-      sessions: {
-        used: exhausted.used_sessions,
-        limit: exhausted.budget_sessions,
-        limitKnown: true,
-      },
+      sessions: sessionLine(
+        exhausted.used_sessions,
+        exhausted.budget_sessions,
+        exhausted.granted_sessions,
+        exhausted.effective_sessions,
+        exhausted.session_grant_text,
+        true,
+      ),
       tokens: {
         // A hold by the session budget carries no token figure of its own; History's figure keeps the note honest.
         used: exhausted.budget_tokens === null ? uncachedTotal(history) : exhausted.used_tokens,
@@ -95,11 +131,14 @@ function figuresOf(detail: IssueDetailResponse, config: ConfigResponse | undefin
   }
   const isKnown = config !== undefined;
   return {
-    sessions: {
-      used: history === null ? 0 : history.totals.run_count,
-      limit: config?.agent.max_sessions ?? null,
-      limitKnown: isKnown,
-    },
+    sessions: sessionLine(
+      history === null ? 0 : history.totals.run_count,
+      config?.agent.max_sessions ?? null,
+      detail.granted_sessions,
+      detail.effective_sessions,
+      detail.session_grant_text,
+      isKnown,
+    ),
     tokens: {
       used: uncachedTotal(history),
       limit: config?.agent.max_tokens ?? null,

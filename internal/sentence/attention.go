@@ -2,6 +2,7 @@ package sentence
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -191,24 +192,33 @@ func budgetItem(cause orchestrator.AttentionCause) AttentionItem {
 			used = *e.UsedUSD
 		}
 		complete := e.UsedUSDComplete != nil && *e.UsedUSDComplete
+		budget := e.BudgetUSD
 		template = "attn_budget_money"
 		data = map[string]any{
-			"Used":    used,
-			"AtLeast": !complete,
-			"Budget":  e.BudgetUSD,
-			"Stopped": stopped,
+			"Used":        used,
+			"AtLeast":     !complete,
+			"Budget":      budget,
+			"Stopped":     stopped,
+			"GrantPhrase": "",
 		}
 		evidence.UsedUSD = e.UsedUSD
 		evidence.UsedUSDComplete = e.UsedUSDComplete
-		evidence.BudgetUSD = new(e.BudgetUSD)
+		evidence.BudgetUSD = new(budget)
 	default:
+		budget := e.BudgetSessions
+		phrase := ""
+		if e.GrantedSessions > 0 && e.BudgetSessions > 0 {
+			budget = e.BudgetSessions + e.GrantedSessions
+			phrase = strings.TrimSpace(fmt.Sprintf("%d + %d %s", e.BudgetSessions, e.GrantedSessions, e.SessionGrantPhrase))
+		}
 		template = "attn_budget_sessions"
 		data = map[string]any{
 			"UsedSessions":   e.UsedSessions,
-			"BudgetSessions": e.BudgetSessions,
+			"BudgetSessions": budget,
+			"GrantPhrase":    phrase,
 		}
 		evidence.UsedSessions = new(e.UsedSessions)
-		evidence.BudgetSessions = new(e.BudgetSessions)
+		evidence.BudgetSessions = new(budget)
 	}
 	reason, why, clears := attentionTexts(template, data)
 	return AttentionItem{

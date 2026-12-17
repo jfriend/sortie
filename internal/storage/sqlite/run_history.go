@@ -785,9 +785,11 @@ func (s *Store) ResetHandoffAbsenceSequence(ctx context.Context, issueID string)
 }
 
 // QueryBudgetExhaustedIssues returns, for each candidate whose agent-session
-// count meets or exceeds maxSessions, that count keyed by issue ID. Rows with
-// status "ci_failed" or "usage_limited" are not counted. Returns an empty
-// non-nil map when none qualify or candidateIDs is empty.
+// count meets or exceeds that issue's effective session ceiling, that count
+// keyed by issue ID. The ceiling is maxSessions plus the issue's active
+// session grants, and maxSessions alone when it has none. Rows with status
+// "usage_limited" or "ci_failed" are not counted. Returns an empty non-nil
+// map when none qualify or candidateIDs is empty.
 func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []string, maxSessions int) (map[string]int, error) {
 	if len(candidateIDs) == 0 {
 		return map[string]int{}, nil
@@ -803,7 +805,12 @@ func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []s
 	args = append(args, maxSessions)
 
 	query := fmt.Sprintf( //nolint:gosec // placeholders is "?,?,..." built from len(candidateIDs); no user data in format string
-		`SELECT issue_id, `+sessionBudgetCount+` FROM run_history WHERE issue_id IN (%s) GROUP BY issue_id HAVING `+sessionBudgetCount+` >= ?`,
+		`SELECT run_history.issue_id, `+sessionBudgetCount+`
+		FROM run_history
+		`+sessionGrantJoin+`
+		WHERE run_history.issue_id IN (%s)
+		GROUP BY run_history.issue_id
+		HAVING `+sessionBudgetCount+` >= `+sessionGrantCeiling,
 		placeholders,
 	)
 

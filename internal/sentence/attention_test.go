@@ -320,7 +320,7 @@ func TestAttentionTexts(t *testing.T) {
 		{"session hold", budgetInput(nil), nil, texts{
 			"Session budget reached",
 			"The issue has used 3 sessions of its budget of 3.",
-			"Clears on the next poll tick after `agent.max_sessions` is raised above 3 or is removed, or after the issue leaves the active tracker states.",
+			"Clears on the next poll tick after `agent.max_sessions` is raised above 3 or is removed, or after a budget grant raises the ceiling, or after the issue leaves the active tracker states.",
 		}},
 		{"workflow reload failure", healthInput(failingHealth(attentionAt, time.Time{}, false)), nil, texts{
 			"WORKFLOW.md failed to load",

@@ -131,6 +131,13 @@ type runningEntryResponse struct {
 	IssueEstimatedCostUSD *float64 `json:"issue_estimated_cost_usd"`
 	IssueCostStatus       string   `json:"issue_cost_status"`
 
+	// Grant fields are omitted when the issue has no active grant, so a
+	// deployment that grants nothing keeps the previous JSON.
+	GrantedSessions   *int                      `json:"granted_sessions,omitempty"`
+	EffectiveSessions *int                      `json:"effective_sessions,omitempty"`
+	SessionGrants     []budgetGrantNoteResponse `json:"session_grants,omitempty"`
+	SessionGrantText  string                    `json:"session_grant_text,omitempty"`
+
 	StatusText     string `json:"status_text"`
 	StatusTextFull string `json:"status_text_full"`
 
@@ -506,31 +513,35 @@ func (c reactionCheckResponse) MarshalJSON() ([]byte, error) {
 // of dispatch by a budget ceiling. Used by GET /api/v1/state and
 // GET /api/v1/{identifier}.
 type budgetExhaustedResponse struct {
-	IssueID            string                 `json:"issue_id"`
-	IssueIdentifier    string                 `json:"issue_identifier"`
-	DisplayIdentifier  string                 `json:"display_identifier,omitempty"`
-	IssueTitle         string                 `json:"issue_title,omitempty"`
-	IssueURL           string                 `json:"issue_url,omitempty"`
-	IssueType          string                 `json:"issue_type,omitempty"`
-	IssueLabels        []string               `json:"issue_labels,omitzero"`
-	State              string                 `json:"state,omitempty"`
-	DispatchedAt       *time.Time             `json:"dispatched_at"`
-	Reason             string                 `json:"reason"`
-	UsedSessions       int                    `json:"used_sessions"`
-	BudgetSessions     *int                   `json:"budget_sessions"`
-	UsedTokens         *int64                 `json:"used_tokens"`
-	BudgetTokens       *int64                 `json:"budget_tokens"`
-	UsedUSD            *float64               `json:"used_usd"`
-	UsedUSDComplete    *bool                  `json:"used_usd_complete"`
-	BudgetUSD          *float64               `json:"budget_usd"`
-	UnmeasuredSessions *int                   `json:"unmeasured_sessions"`
-	StoppedInFlight    *int                   `json:"stopped_in_flight"`
-	ExhaustedAt        time.Time              `json:"exhausted_at"`
-	RuleName           string                 `json:"rule_name,omitempty"`
-	StageLineage       *stageLineageResponse  `json:"stage_lineage"`
-	StagePosition      *stagePositionResponse `json:"stage_position"`
-	AgentKind          string                 `json:"agent_kind,omitempty"`
-	ConfiguredModel    string                 `json:"configured_model,omitempty"`
+	IssueID            string                    `json:"issue_id"`
+	IssueIdentifier    string                    `json:"issue_identifier"`
+	DisplayIdentifier  string                    `json:"display_identifier,omitempty"`
+	IssueTitle         string                    `json:"issue_title,omitempty"`
+	IssueURL           string                    `json:"issue_url,omitempty"`
+	IssueType          string                    `json:"issue_type,omitempty"`
+	IssueLabels        []string                  `json:"issue_labels,omitzero"`
+	State              string                    `json:"state,omitempty"`
+	DispatchedAt       *time.Time                `json:"dispatched_at"`
+	Reason             string                    `json:"reason"`
+	UsedSessions       int                       `json:"used_sessions"`
+	BudgetSessions     *int                      `json:"budget_sessions"`
+	UsedTokens         *int64                    `json:"used_tokens"`
+	BudgetTokens       *int64                    `json:"budget_tokens"`
+	UsedUSD            *float64                  `json:"used_usd"`
+	UsedUSDComplete    *bool                     `json:"used_usd_complete"`
+	BudgetUSD          *float64                  `json:"budget_usd"`
+	GrantedSessions    *int                      `json:"granted_sessions,omitempty"`
+	EffectiveSessions  *int                      `json:"effective_sessions,omitempty"`
+	SessionGrants      []budgetGrantNoteResponse `json:"session_grants,omitempty"`
+	SessionGrantText   string                    `json:"session_grant_text,omitempty"`
+	UnmeasuredSessions *int                      `json:"unmeasured_sessions"`
+	StoppedInFlight    *int                      `json:"stopped_in_flight"`
+	ExhaustedAt        time.Time                 `json:"exhausted_at"`
+	RuleName           string                    `json:"rule_name,omitempty"`
+	StageLineage       *stageLineageResponse     `json:"stage_lineage"`
+	StagePosition      *stagePositionResponse    `json:"stage_position"`
+	AgentKind          string                    `json:"agent_kind,omitempty"`
+	ConfiguredModel    string                    `json:"configured_model,omitempty"`
 
 	StatusText     string `json:"status_text"`
 	StatusTextFull string `json:"status_text_full"`
@@ -573,6 +584,11 @@ type issueDetailResponse struct {
 
 	StatusText     string `json:"status_text"`
 	StatusTextFull string `json:"status_text_full"`
+
+	GrantedSessions   *int                      `json:"granted_sessions,omitempty"`
+	EffectiveSessions *int                      `json:"effective_sessions,omitempty"`
+	SessionGrants     []budgetGrantNoteResponse `json:"session_grants,omitempty"`
+	SessionGrantText  string                    `json:"session_grant_text,omitempty"`
 
 	NextOutcomes []nextOutcomeResponse `json:"next_outcomes"`
 	situation    sentence.Situation    // recorded by buildIssueDetail; never serialized
@@ -769,6 +785,7 @@ func toServedRunningEntry(e orchestrator.SnapshotRunningEntry, snap orchestrator
 	if snap.MaxSessions > 0 {
 		resp.BudgetSessions = new(snap.MaxSessions)
 	}
+	resp.applyBudgetGrants(snap.MaxSessions, issueGrantView(snap, e.IssueID))
 
 	resp.EstimatedCostUSD, resp.CostStatus = liveCostOf(e)
 	resp.IssueEstimatedCostUSD, resp.IssueCostStatus = issueCost(e.IssueUsage, resp.UsedTokens, resp.UsedTokensComplete, sessionPartOf(e))
@@ -1185,6 +1202,7 @@ func toStateResponse(snap orchestrator.RuntimeSnapshotResult, words sentence.Con
 	budgetExhausted := make([]budgetExhaustedResponse, 0, len(snap.BudgetExhausted))
 	for _, e := range snap.BudgetExhausted {
 		row := toBudgetExhaustedResponse(e)
+		row.applyBudgetGrants(e.BudgetSessions, issueGrantView(snap, e.IssueID))
 		row.StatusText, row.StatusTextFull = sentencesOf(sentence.Entry{BudgetHold: &e}, words)
 		budgetExhausted = append(budgetExhausted, row)
 	}
@@ -1473,7 +1491,8 @@ func (s *Server) withIssueHistory(w http.ResponseWriter, r *http.Request, identi
 	}
 	if len(page) == 0 {
 		if detail != nil {
-			detail.situation.Spend = &sentence.Spend{CostUSD: issueCostUSD(nil, detail.situation.Running)}
+			detail.situation.Spend = spendOf(0, 0, issueCostUSD(nil, detail.situation.Running), issueGrantView(snap, issueID))
+			detail.applyBudgetGrants(snap.MaxSessions, issueGrantView(snap, issueID))
 			if err := s.attachIssuePRLoop(ctx, detail, snap, words.Shape, nil); err != nil {
 				s.historyReadFailed(w, r, err)
 				return nil, false
@@ -1498,11 +1517,8 @@ func (s *Server) withIssueHistory(w http.ResponseWriter, r *http.Request, identi
 		detail = historyOnlyDetail(issueID, newest)
 		detail.StatusText, detail.StatusTextFull = sentencesOf(sentence.Entry{Finished: finishedOf(newest, outcome, hasOutcome)}, words)
 	}
-	detail.situation.Spend = &sentence.Spend{
-		Sessions: totals.Usage.Sessions,
-		Tokens:   totals.Usage.UncachedTokens,
-		CostUSD:  issueCostUSD(&totals.Usage, detail.situation.Running),
-	}
+	detail.situation.Spend = spendOf(totals.Usage.Sessions, totals.Usage.UncachedTokens, issueCostUSD(&totals.Usage, detail.situation.Running), issueGrantView(snap, issueID))
+	detail.applyBudgetGrants(snap.MaxSessions, issueGrantView(snap, issueID))
 	var chains [][]string
 	if words.Shape != nil {
 		chains = words.Shape.Dispatch.Chains
@@ -1885,6 +1901,7 @@ func buildIssueDetail(identifier, issueID string, snap orchestrator.RuntimeSnaps
 	for _, e := range snap.BudgetExhausted {
 		if matches(e.Identifier, e.IssueID) {
 			budgetEntry = new(toBudgetExhaustedResponse(e))
+			budgetEntry.applyBudgetGrants(e.BudgetSessions, issueGrantView(snap, e.IssueID))
 			budgetEntry.StatusText, budgetEntry.StatusTextFull = sentencesOf(sentence.Entry{BudgetHold: &e}, words)
 			break
 		}
@@ -2031,7 +2048,7 @@ func buildIssueDetail(identifier, issueID string, snap orchestrator.RuntimeSnaps
 		lastError = &retryEntry.Error
 	}
 
-	return &issueDetailResponse{
+	detail := &issueDetailResponse{
 		IssueIdentifier:  entryIdentifier,
 		IssueID:          entryIssueID,
 		Status:           status,
@@ -2052,6 +2069,8 @@ func buildIssueDetail(identifier, issueID string, snap orchestrator.RuntimeSnaps
 		NextOutcomes:     []nextOutcomeResponse{},
 		situation:        situation,
 	}
+	detail.applyBudgetGrants(snap.MaxSessions, issueGrantView(snap, entryIssueID))
+	return detail
 }
 
 // decidingPendingReaction returns the first escalated row of a non-empty

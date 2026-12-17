@@ -8,6 +8,7 @@ Commands:
   validate                  Validate a workflow file without running it
   stats                     Summarize past runs: outcomes, duration, and cost
   mcp-server                Start the MCP stdio server for agent-to-orchestrator communication
+  grant                     Grant extra sessions to one issue
 
 Flags:
   -h, --help                Print this help message and quit
@@ -26,6 +27,8 @@ Run options:
   --log-format FORMAT       Log output format: text, json (default: text)
   --host ADDRESS            HTTP server bind address (default: 127.0.0.1)
   --port PORT               HTTP server port, 0 to disable (default: 7678)
+  --admin-grant-tokens-file PATH
+                            JSON file of admin grant token hashes; replaces SORTIE_ADMIN_GRANT_TOKENS
 
 Examples:
   sortie WORKFLOW.md                     Run orchestrator with a workflow
@@ -35,6 +38,7 @@ Examples:
                                  Run PROJ-1, including review and CI, then exit
   sortie validate --format json w.md     Check workflow syntax, output as JSON
   sortie stats --since 24h               Summarize the last 24 hours of runs
+  sortie grant add --issue PROJ-1 --sessions 2 --reason "one more pass" --approved-by alice
 
 Exit status:
   0   Shut down normally; with --once, each issue's last run succeeded or
