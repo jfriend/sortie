@@ -835,6 +835,20 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		agentKind, templateID, ruleName = selection.AgentKind, selection.TemplateID, selection.RuleName
 	}
 
+	// A CI-fix or review-comment follow-up after a stage run (the on-demand
+	// review stage) runs on the issue's own lane rule, not on the stage rule
+	// the watch was created under.
+	if lane, ok := reactionLaneSelection(params.Dispatch, issue, popped.ReactionKind, ruleName, params.DefaultAgentKind); ok {
+		log.Info("reaction follow-up dispatching on the issue's lane rule instead of the stage rule",
+			slog.String("reaction_kind", popped.ReactionKind),
+			slog.String("rule_name", ruleName),
+			slog.String("dispatch_rule_name", lane.RuleName),
+			slog.String("dispatch_agent_kind", lane.AgentKind),
+		)
+		resumeSessionID = resumeSessionFor(resumeSessionID, DispatchResolution{AgentKind: agentKind, TemplateID: templateID, RuleName: ruleName}, lane)
+		agentKind, templateID, ruleName = lane.AgentKind, lane.TemplateID, lane.RuleName
+	}
+
 	if popped.dueBeforeRequestMS == 0 {
 		configuredModel := popped.ConfiguredModel
 		if params.ConfiguredModelOf != nil {
