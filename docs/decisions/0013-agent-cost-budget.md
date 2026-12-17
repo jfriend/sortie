@@ -85,7 +85,7 @@ The result reports both ceilings so the agent sees its whole budget picture:
 - `used_tokens`: cumulative tokens without cache reads (`total_tokens` minus `cache_read_tokens`) for the issue across completed sessions, plus the session currently running (see Consequences).
 - `budget_tokens`: the configured `agent.max_tokens`, where `0` means unlimited.
 - `remaining_tokens`: `budget_tokens` minus `used_tokens`, floored at zero, or `null` when the budget is unlimited, so the agent can distinguish "no limit" from "nothing left".
-- `used_sessions`: completed sessions for the issue. The running session is not counted, matching how the session limit counts.
+- `used_sessions`: completed agent sessions for the issue: every `run_history` row except `ci_failed` and `usage_limited`. The running session is not counted, matching how the session limit counts.
 - `budget_sessions`: the configured `agent.max_sessions`, where `0` means unlimited.
 
 `used_sessions` excludes the running session while `used_tokens` includes it. The asymmetry is deliberate: a session is a discrete unit that is either finished or not, whereas tokens accrue continuously, and an advisory reading that ignored the running session's spend would be useless exactly when the agent consults it.

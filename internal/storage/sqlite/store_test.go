@@ -1895,6 +1895,50 @@ func TestCountRunHistoryByIssue(t *testing.T) {
 		}
 	})
 
+	t.Run("ci_failed rows are not counted", func(t *testing.T) {
+		t.Parallel()
+		s := openTestStore(t)
+		migrateOrFatal(t, s)
+
+		run := newTestRun(1)
+		run.IssueID = "ISS-CI"
+		run.Status = "succeeded"
+		appendOrFatal(t, s, run)
+		for i := 2; i <= 4; i++ {
+			run := newTestRun(i)
+			run.IssueID = "ISS-CI"
+			run.Status = "ci_failed"
+			run.AgentAdapter = ""
+			appendOrFatal(t, s, run)
+		}
+
+		count, err := s.CountRunHistoryByIssue(context.Background(), "ISS-CI")
+		if err != nil || count != 1 {
+			t.Errorf("CountRunHistoryByIssue(ISS-CI) = %d, %v, want 1 (only succeeded), nil", count, err)
+		}
+	})
+
+	t.Run("real session statuses count beside ci_failed", func(t *testing.T) {
+		t.Parallel()
+		s := openTestStore(t)
+		migrateOrFatal(t, s)
+
+		for i, status := range []string{"succeeded", "failed", "cancelled", "ci_failed", "ci_failed"} {
+			run := newTestRun(i + 1)
+			run.IssueID = "ISS-MIX-CI"
+			run.Status = status
+			if status == "ci_failed" {
+				run.AgentAdapter = ""
+			}
+			appendOrFatal(t, s, run)
+		}
+
+		count, err := s.CountRunHistoryByIssue(context.Background(), "ISS-MIX-CI")
+		if err != nil || count != 3 {
+			t.Errorf("CountRunHistoryByIssue(ISS-MIX-CI) = %d, %v, want 3, nil", count, err)
+		}
+	})
+
 	t.Run("independent counts per issue", func(t *testing.T) {
 		t.Parallel()
 		s := openTestStore(t)
@@ -2137,6 +2181,56 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 		_, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-A"}, 3)
 		if err == nil {
 			t.Fatal("expected error from closed DB, got nil")
+		}
+	})
+
+	t.Run("one session and ci_failed rows not exhausted at maxSessions 3", func(t *testing.T) {
+		t.Parallel()
+		s := openTestStore(t)
+		migrateOrFatal(t, s)
+
+		run := newTestRun(1)
+		run.IssueID = "ISS-CI-BUDGET"
+		run.Status = "succeeded"
+		appendOrFatal(t, s, run)
+		for i := 2; i <= 3; i++ {
+			run := newTestRun(i)
+			run.IssueID = "ISS-CI-BUDGET"
+			run.Status = "ci_failed"
+			run.AgentAdapter = ""
+			appendOrFatal(t, s, run)
+		}
+
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-CI-BUDGET"}, 3)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(result) != 0 {
+			t.Errorf("result = %v, want empty (1 session + 2 ci_failed < 3)", result)
+		}
+	})
+
+	t.Run("three real sessions with ci_failed and usage_limited exhausted at 3", func(t *testing.T) {
+		t.Parallel()
+		s := openTestStore(t)
+		migrateOrFatal(t, s)
+
+		for i, status := range []string{"succeeded", "failed", "cancelled", "ci_failed", "usage_limited"} {
+			run := newTestRun(i + 1)
+			run.IssueID = "ISS-EXHAUST-CI"
+			run.Status = status
+			if status == "ci_failed" {
+				run.AgentAdapter = ""
+			}
+			appendOrFatal(t, s, run)
+		}
+
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-EXHAUST-CI"}, 3)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := result["ISS-EXHAUST-CI"]; got != 3 {
+			t.Errorf("result[ISS-EXHAUST-CI] = %d, want 3 (session count, not row count)", got)
 		}
 	})
 }

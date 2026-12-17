@@ -169,6 +169,7 @@ func TestHistoryTotalsOf(t *testing.T) {
 		{
 			name: "every run measured and priced",
 			in: IssueRunTotals{
+				Runs:   2,
 				Usage:  orchestrator.SnapshotIssueUsage{Sessions: 2, TotalTokens: 1_100_000, UncachedTokens: 850_000, RecordedCostUSD: 27, PricedSessions: 2},
 				Tokens: domain.TokenUsage{InputTokens: 1_000_000, OutputTokens: 100_000, CacheReadTokens: 300_000},
 			},
@@ -187,6 +188,7 @@ func TestHistoryTotalsOf(t *testing.T) {
 		{
 			name: "unmeasured run beside priced spend",
 			in: IssueRunTotals{
+				Runs:   3,
 				Usage:  orchestrator.SnapshotIssueUsage{Sessions: 3, UnmeasuredSessions: 1, TotalTokens: 1_100_000, UncachedTokens: 1_100_000, RecordedCostUSD: 27, PricedSessions: 2},
 				Tokens: spend,
 			},
@@ -201,12 +203,13 @@ func TestHistoryTotalsOf(t *testing.T) {
 		},
 		{
 			name: "unmeasured run and nothing else",
-			in:   IssueRunTotals{Usage: orchestrator.SnapshotIssueUsage{Sessions: 1, UnmeasuredSessions: 1}},
+			in:   IssueRunTotals{Runs: 1, Usage: orchestrator.SnapshotIssueUsage{Sessions: 1, UnmeasuredSessions: 1}},
 			want: withEmptyProvenance(historyTotalsResponse{RunCount: 1, UnmeasuredRuns: 1, CostStatus: costStatusUnmeasured}),
 		},
 		{
 			name: "vendor amounts and an agent-priced share leave the figures unchanged",
 			in: IssueRunTotals{
+				Runs:   2,
 				Usage:  orchestrator.SnapshotIssueUsage{Sessions: 2, TotalTokens: 1_100_000, UncachedTokens: 850_000, RecordedCostUSD: 27, PricedSessions: 2},
 				Tokens: domain.TokenUsage{InputTokens: 1_000_000, OutputTokens: 100_000, CacheReadTokens: 300_000},
 				Provenance: IssueProvenance{
@@ -247,6 +250,19 @@ func TestHistoryTotalsOf(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("run_count from runs not session budget", func(t *testing.T) {
+		t.Parallel()
+
+		in := IssueRunTotals{
+			Runs:  4,
+			Usage: orchestrator.SnapshotIssueUsage{Sessions: 2},
+		}
+		got := historyTotalsOf(in)
+		if got.RunCount != 4 {
+			t.Errorf("RunCount = %d, want 4 from Runs with Sessions = 2", got.RunCount)
+		}
+	})
 }
 
 func TestToRunResponseModelUsage(t *testing.T) {

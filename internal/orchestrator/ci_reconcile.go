@@ -470,8 +470,8 @@ func handleCIFailure(
 	spent := attempts >= maxRetries
 
 	// A standing escalation never reaches this function, so every call
-	// dispatches a fix or begins an escalation, and each row counts against
-	// agent.max_sessions.
+	// dispatches a fix or begins an escalation. The ci_failed row records the
+	// verdict and is not an agent session for agent.max_sessions.
 	ciRunHistory := storage.RunHistory{
 		IssueID:        pending.IssueID,
 		Identifier:     pending.Identifier,

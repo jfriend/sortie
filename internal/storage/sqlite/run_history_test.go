@@ -529,7 +529,7 @@ func TestTokenUsageByIssue(t *testing.T) {
 		}
 
 		wantTotals := storage.IssueTokenUsage{
-			TotalTokens: 215, UncachedTokens: 145, Sessions: 4, UnmeasuredSessions: 1,
+			TotalTokens: 215, UncachedTokens: 145, Sessions: 4, Runs: 4, UnmeasuredSessions: 1,
 			InputTokens: 110, OutputTokens: 15, CacheReadTokens: 70, CacheWriteTokens: 20,
 			UnpricedSessions: 3,
 		}
@@ -782,12 +782,50 @@ func TestTokenUsageByIssue_QueryTokenBudgetUsage_StoppedInFlightParity(t *testin
 		UnpricedSessions:   1,
 	}
 	wantByIssue := want
+	wantByIssue.Runs = 4
 	wantByIssue.CacheReadTokens = 2450
 	if byIssue != wantByIssue {
 		t.Errorf("TokenUsageByIssue(%s) = %+v, want %+v", issueID, byIssue, wantByIssue)
 	}
 	if budgetUsage != want {
 		t.Errorf("QueryTokenBudgetUsage()[%s] = %+v, want %+v", issueID, budgetUsage, want)
+	}
+}
+
+func TestUsedSessionsMatchesSessionBudget(t *testing.T) {
+	t.Parallel()
+	s := openTestStore(t)
+	migrateOrFatal(t, s)
+	ctx := context.Background()
+	const issueID = "ISS-BUDGET-PARITY"
+
+	statuses := []string{"succeeded", "ci_failed", "failed", "usage_limited"}
+	for i, status := range statuses {
+		run := newTestRun(i + 1)
+		run.IssueID = issueID
+		run.Status = status
+		if status == "ci_failed" {
+			run.AgentAdapter = ""
+		}
+		appendOrFatal(t, s, run)
+	}
+
+	count, err := s.CountRunHistoryByIssue(ctx, issueID)
+	if err != nil {
+		t.Fatalf("CountRunHistoryByIssue: %v", err)
+	}
+	usage, err := s.TokenUsageByIssue(ctx, issueID)
+	if err != nil {
+		t.Fatalf("TokenUsageByIssue: %v", err)
+	}
+	if usage.Sessions != count {
+		t.Errorf("TokenUsageByIssue.Sessions = %d, CountRunHistoryByIssue = %d, want equal", usage.Sessions, count)
+	}
+	if usage.Sessions != 2 {
+		t.Errorf("Sessions = %d, want 2 (succeeded and failed only)", usage.Sessions)
+	}
+	if usage.Runs != 4 {
+		t.Errorf("Runs = %d, want 4 (every row)", usage.Runs)
 	}
 }
 
