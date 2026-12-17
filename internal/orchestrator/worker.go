@@ -421,6 +421,10 @@ type WorkerDeps struct {
 	// local execution.
 	SSHHost string
 
+	// RuleName is the dispatch rule this run was dispatched under. When
+	// non-empty, workspace hooks receive it as SORTIE_RULE_NAME.
+	RuleName string
+
 	// SSHStrictHostKeyChecking is the OpenSSH StrictHostKeyChecking value.
 	// Empty means "accept-new".
 	SSHStrictHostKeyChecking string
@@ -952,6 +956,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 					HookTimeoutMS: cfg.Hooks.TimeoutMS,
 					Logger:        logger,
 					SSHHost:       deps.SSHHost,
+					RuleName:      deps.RuleName,
 					RunOutcome:    string(workerRunOutcome(ctx, WorkerExitError, panicErr, "")),
 				})
 			}
@@ -1035,7 +1040,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		// not end the review on turn one.
 		workspace.CleanupStatusFile(ensureResult.Path, logger)
 		if scratchPath != "" {
-			o := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, ensureResult.Path, logger)
+			o := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, deps.RuleName, ensureResult.Path, logger)
 			logger.Info("refinement checkout", slog.String("result", o), slog.String("workspace", ensureResult.Path))
 		}
 		wsResult = workspace.PrepareResult(ensureResult)
@@ -1050,6 +1055,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			HookTimeoutMS: cfg.Hooks.TimeoutMS,
 			Logger:        logger,
 			SSHHost:       deps.SSHHost,
+			RuleName:      deps.RuleName,
 			PreRunFunc: func(wsPath string) {
 				workspace.CleanupStatusFile(wsPath, logger)
 			},
@@ -1096,6 +1102,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			HookTimeoutMS: cfg.Hooks.TimeoutMS,
 			Logger:        logger,
 			SSHHost:       deps.SSHHost,
+			RuleName:      deps.RuleName,
 			RunOutcome:    string(outcome),
 		})
 	}
@@ -1856,6 +1863,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 				HookTimeoutMS:         cfg.Hooks.TimeoutMS,
 				Logger:                logger,
 				SSHHost:               deps.SSHHost,
+				RuleName:              deps.RuleName,
 				SelfReviewStatus:      selfReviewStatus,
 				SelfReviewSummaryPath: selfReviewSummaryPath,
 				RunOutcome:            string(workerRunOutcome(ctx, exitKindAtEnding(ctx, cancelledAtEnding), phaseErr, "")),
@@ -1897,6 +1905,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 				HookTimeoutMS:         cfg.Hooks.TimeoutMS,
 				Logger:                logger,
 				SSHHost:               deps.SSHHost,
+				RuleName:              deps.RuleName,
 				SelfReviewStatus:      selfReviewStatus,
 				SelfReviewSummaryPath: selfReviewSummaryPath,
 				RunOutcome:            string(workerRunOutcome(ctx, WorkerExitCancelled, nil, "")),
@@ -1935,6 +1944,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			HookTimeoutMS:         cfg.Hooks.TimeoutMS,
 			Logger:                logger,
 			SSHHost:               deps.SSHHost,
+			RuleName:              deps.RuleName,
 			SelfReviewStatus:      selfReviewStatus,
 			SelfReviewSummaryPath: selfReviewSummaryPath,
 			RunOutcome:            string(workerRunOutcome(ctx, WorkerExitNormal, nil, declared)),

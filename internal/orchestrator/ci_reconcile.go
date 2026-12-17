@@ -320,6 +320,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 				DisplayID:     pending.DisplayID,
 				Attempt:       pending.Attempt,
 				SSHHost:       pending.LastSSHHost,
+				RuleName:      pending.RuleName,
 				Fingerprint:   status.HeadSHA,
 				AttemptsUsed:  state.ReactionAttempts[rkey],
 				MaxAttempts:   params.CIFeedback.MaxRetries,

@@ -25,6 +25,10 @@ type RefineCheckoutParams struct {
 	// Attempt is the attempt number for SORTIE_ATTEMPT.
 	Attempt int
 
+	// RuleName is the dispatch rule the refinement session runs under.
+	// When non-empty, the hook receives SORTIE_RULE_NAME.
+	RuleName string
+
 	// Script is the checkout script, the workflow's after_create hook.
 	// Empty means there is nothing to run.
 	Script string
@@ -66,7 +70,7 @@ func PopulateRefineScratch(ctx context.Context, p RefineCheckoutParams) error {
 	if timeout <= 0 {
 		timeout = refineHookTimeoutMS
 	}
-	env := HookEnv(p.IssueID, p.Identifier, p.Path, p.Attempt)
+	env := HookEnv(p.IssueID, p.Identifier, p.Path, p.Attempt, "", p.RuleName)
 	env["SORTIE_REFINE"] = "1"
 
 	logger.InfoContext(ctx, "running hook", slog.String("hook", "after_create"), slog.String("purpose", "refinement_checkout"), slog.String("workspace", p.Path))

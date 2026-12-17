@@ -143,6 +143,12 @@ type ReactionTriageRequest struct {
 	// environment, exactly as a workspace hook receives it.
 	SSHHost string
 
+	// RuleName is the dispatch rule of the completed run the reaction
+	// follows, carried through to the command's environment as
+	// SORTIE_RULE_NAME exactly as a workspace hook receives it. Empty
+	// leaves the variable unset.
+	RuleName string
+
 	// Fingerprint is the value the kind stores for the current subject.
 	Fingerprint string
 
@@ -258,7 +264,7 @@ func RunReactionTriage(
 		return finish(triageFallbackOutcome(triageFallbackStartFailed, 0), "")
 	}
 
-	env := workspace.HookEnv(req.IssueID, req.Identifier, pathResult.Path, req.Attempt, req.SSHHost)
+	env := workspace.HookEnv(req.IssueID, req.Identifier, pathResult.Path, req.Attempt, req.SSHHost, req.RuleName)
 	env["SORTIE_REACTION_KIND"] = req.Kind
 	env["SORTIE_REACTION_INPUT"] = inputPath
 	env["SORTIE_REACTION_RESULT"] = resultPath

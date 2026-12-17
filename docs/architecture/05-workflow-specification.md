@@ -170,6 +170,11 @@ Hook environment variables (minimum set available to all hooks):
 - `SORTIE_WORKSPACE`
 - `SORTIE_ATTEMPT`
 
+Optional hook environment variables, present only when the corresponding value is set:
+
+- `SORTIE_SSH_HOST`: target SSH host, when a host preference is set.
+- `SORTIE_RULE_NAME`: dispatch rule the run was dispatched under (the matched rule name, or `default` when the dispatch default block matched). Absent when no dispatch rule applies.
+
 These allow hooks to make decisions without parsing orchestrator internals.
 
 #### 5.3.5 `agent` (object)

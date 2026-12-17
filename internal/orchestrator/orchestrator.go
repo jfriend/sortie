@@ -1507,7 +1507,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 				attemptSettings = plan.Settings
 			}
 		}
-		DispatchIssue(dispatchCtx, o.state, issue, nil, host, o.makeWorkerFn(resumeSessionID, host, resolution.AgentKind, resolution.TemplateID, "", adapter, attemptSettings))
+		DispatchIssue(dispatchCtx, o.state, issue, nil, host, o.makeWorkerFn(resumeSessionID, host, resolution.RuleName, resolution.AgentKind, resolution.TemplateID, "", adapter, attemptSettings))
 		o.once.drop(issue.ID)
 		if entry := o.state.Running[issue.ID]; entry != nil {
 			if plan.Action == refineSession {
@@ -1657,10 +1657,11 @@ func (o *Orchestrator) recordCandidateHold(decision CandidateDecision, pass *Tic
 // adapter carry the rule-resolved selection from the caller;
 // attemptSettings carries the settings resolved for this attempt, whose
 // usage arrival must be the value the caller freezes onto the running
-// entry; reactionKind selects the worker posture. resumeSessionID must be
-// read by the caller on the event loop before the goroutine starts, to
-// avoid a Running-map race.
-func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, agentKind, templateID, reactionKind string, adapter domain.AgentAdapter, attemptSettings AttemptSettings) WorkerFunc {
+// entry; reactionKind selects the worker posture. ruleName is the dispatch
+// rule the run is dispatched under, exported to workspace hooks as
+// SORTIE_RULE_NAME. resumeSessionID must be read by the caller on the
+// event loop before the goroutine starts, to avoid a Running-map race.
+func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKind, templateID, reactionKind string, adapter domain.AgentAdapter, attemptSettings AttemptSettings) WorkerFunc {
 	strictHostKeyChecking := o.sshStrictHostKeyChecking
 	sshPassEnv := o.sshPassEnv
 	sshDisallowPassEnv := o.sshDisallowPassEnv
@@ -1796,6 +1797,7 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, agentKind, templat
 				return meta.MCPDialect.DeliversTools()
 			},
 			SSHHost:                  sshHost,
+			RuleName:                 ruleName,
 			SSHStrictHostKeyChecking: strictHostKeyChecking,
 			SSHEnvNamesFunc: func(kind string) []string {
 				meta, _ := o.preflightParams.AgentRegistry.Meta(kind)

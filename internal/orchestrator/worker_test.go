@@ -9559,7 +9559,7 @@ func TestMakeWorkerFn_OnTurnStartedBlocksThenEscapesOnContextDone(t *testing.T) 
 			},
 		}
 
-		wfn := o.makeWorkerFn("", "", "", "", "", nil, AttemptSettings{})
+		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, AttemptSettings{})
 		ctx := t.Context()
 
 		workerDone := make(chan struct{})
@@ -9602,7 +9602,7 @@ func TestMakeWorkerFn_OnTurnStartedBlocksThenEscapesOnContextDone(t *testing.T) 
 			},
 		}
 
-		wfn := o.makeWorkerFn("", "", "", "", "", nil, AttemptSettings{})
+		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, AttemptSettings{})
 		ctx, cancel := context.WithCancel(context.Background())
 
 		workerDone := make(chan struct{})
