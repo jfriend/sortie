@@ -12,16 +12,17 @@ import (
 
 // runDryRun executes a single poll cycle in read-only mode: fetches
 // candidate issues, computes dispatch eligibility, logs results, and
-// returns an exit code. No database is opened, no agents are spawned,
-// and no state is written. The caller constructs and defers closing
-// the tracker adapter.
+// returns an exit code. It opens no database, spawns no agents, and
+// writes no state. A scoped dry run reads park records before this
+// function, from an existing database only. The caller constructs and
+// defers closing the tracker adapter.
 //
 // resolver may be nil, in which case no candidate's blockers are
 // resolved. A single dry-run cycle spends at most
 // orchestrator's per-pass blocker-read budget, evaluated against one
 // [orchestrator.TickResolution] constructed at offset zero for the
 // whole cycle.
-func runDryRun(ctx context.Context, cfg config.ServiceConfig, logger *slog.Logger, trackerAdapter domain.TrackerAdapter, resolver orchestrator.BlockerResolver) int {
+func runDryRun(ctx context.Context, cfg config.ServiceConfig, logger *slog.Logger, trackerAdapter domain.TrackerAdapter, resolver orchestrator.BlockerResolver, scope *orchestrator.IssueScope) int {
 	wc := orchestrator.ParseWorkerConfig(cfg.ExtensionSection("worker"), cfg.ExtensionEnvRefPaths("worker"))
 	hostPool := orchestrator.NewHostPool(wc.SSHHosts, wc.MaxPerHost)
 
@@ -32,6 +33,7 @@ func runDryRun(ctx context.Context, cfg config.ServiceConfig, logger *slog.Logge
 		logger.Error("dry-run: failed to fetch candidate issues", slog.Any("error", err))
 		return 1
 	}
+	issues = scope.FilterIssues(issues)
 
 	sorted := orchestrator.SortForDispatch(issues)
 

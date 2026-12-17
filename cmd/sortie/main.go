@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -66,11 +67,46 @@ import (
 // can tell the two apart.
 const exitCodeWorkFailed = 2
 
+// rejectScopedParks applies the park rule of the issue scope before a dry
+// run. A dry run never creates a database. When none exists, no issue is
+// parked. An existing database is opened read-only. A failure to open it
+// is returned. A failure to list its parks is logged and treated as no
+// parks, matching a real run whose park load fails. A park that a person
+// has already released does not count.
+func rejectScopedParks(ctx context.Context, br bootResult) error {
+	if br.issueScope.Empty() {
+		return nil
+	}
+	dbPath := resolveDBPath(br.cfg.DBPath, filepath.Dir(br.path))
+	if _, err := os.Stat(dbPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read park records: %w", err)
+	}
+	store, err := openStoreReadOnly(ctx, dbPath)
+	if err != nil {
+		return fmt.Errorf("read park records: %w", err)
+	}
+	defer store.Close() //nolint:errcheck // best-effort cleanup after the park read
+	rows, err := store.ListParkedIssues(ctx)
+	if err != nil {
+		br.logger.Warn("failed to load park records, starting with none", slog.Any("error", err))
+		return nil
+	}
+	state := orchestrator.NewState(br.cfg.Polling.IntervalMS, br.cfg.Agent.MaxConcurrentAgents, 0, nil, orchestrator.AgentTotals{})
+	orchestrator.PopulateParked(state, rows, br.logger)
+	return br.issueScope.RejectParked(state)
+}
+
 // onceExitCode maps the result of a --once run to the process exit status.
 // An interruption outranks a failed poll, which outranks failed work.
+// Escalated work is not a success, so it exits 2.
 func onceExitCode(res orchestrator.OnceResult) int {
 	switch {
 	case res.Interrupted:
+		return exitCodeWorkFailed
+	case res.TimedOut:
 		return exitCodeWorkFailed
 	case res.PollFailed:
 		return 1
@@ -354,9 +390,22 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	if br.effectiveFormat != logging.FormatText {
 		logAttrs = append(logAttrs, slog.String("log_format", string(br.effectiveFormat)))
 	}
+	if idents := br.issueScope.Identifiers(); len(idents) > 0 {
+		logAttrs = append(logAttrs, slog.Any("issues", idents))
+	}
+	if br.issueScope != nil {
+		if err := orchestrator.CheckIssueScope(ctx, br.trackerAdapter, br.issueScope, br.cfg.Tracker.ActiveStates, br.cfg.Tracker.TerminalStates, br.cfg.Tracker.HandoffState); err != nil {
+			br.logger.Error("issue scope rejected", slog.Any("error", err))
+			return 1
+		}
+	}
 	if br.dryRun {
+		if err := rejectScopedParks(ctx, br); err != nil {
+			br.logger.Error("issue scope rejected", slog.Any("error", err))
+			return 1
+		}
 		br.logger.Info("sortie dry-run starting", logAttrs...)
-		return runDryRun(ctx, br.cfg, br.logger, br.trackerAdapter, br.blockerResolver)
+		return runDryRun(ctx, br.cfg, br.logger, br.trackerAdapter, br.blockerResolver, br.issueScope)
 	}
 	br.logger.Info("sortie starting", logAttrs...)
 
@@ -387,6 +436,13 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	if err != nil {
 		br.logger.Error("failed to load retry entries", slog.Any("error", err))
 		return 1
+	}
+	if br.issueScope != nil {
+		before := len(pendingRetries)
+		pendingRetries = br.issueScope.FilterPendingRetries(pendingRetries)
+		if dropped := before - len(pendingRetries); dropped > 0 {
+			br.logger.Info("left retries outside the issue scope for a later run", slog.Int("retries", dropped))
+		}
 	}
 
 	if err := store.DeleteAllLivePasses(ctx); err != nil {
@@ -433,6 +489,10 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		br.logger.Warn("failed to load park records, starting with none", slog.Any("error", err))
 	} else {
 		orchestrator.PopulateParked(state, parkedRows, br.logger)
+	}
+	if err := br.issueScope.RejectParked(state); err != nil {
+		br.logger.Error("issue scope rejected", slog.Any("error", err))
+		return 1
 	}
 
 	stageHopRows, err := store.ListStageHops(ctx)
@@ -798,7 +858,8 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		NowFunc: func() time.Time {
 			return recoveryNow
 		},
-		Logger: br.logger,
+		Logger:      br.logger,
+		Identifiers: br.issueScope.Identifiers(),
 	}
 	runRecovery := func(ctx context.Context, state *orchestrator.State, now time.Time) (orchestrator.PendingReactionRecoveryResult, error) {
 		runs, err := store.LoadLatestSuccessfulRunsForReactionRecovery(ctx, now.Add(-recoveryLookback), orchestrator.PendingReactionRecoveryMaxCandidates)
@@ -964,6 +1025,9 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		AbandonCh:                         abandonCh,
 		Rates:                             startupRates,
 		Once:                              br.once,
+		IssueScope:                        br.issueScope,
+		FollowReactions:                   br.once && br.issueScope != nil,
+		OnceTimeout:                       br.onceTimeout,
 		PendingReactionRecovery:           pendingRecovery,
 	})
 
@@ -1058,6 +1122,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		slog.Int("not_succeeded", len(res.NotSucceeded)),
 		slog.Int("not_run", res.NotRun),
 		slog.Bool("interrupted", res.Interrupted),
+		slog.Bool("timed_out", res.TimedOut),
 		slog.Bool("poll_failed", res.PollFailed),
 		slog.Int("exit_code", exitCode),
 	)

@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
 )
@@ -17,6 +18,10 @@ type OnceResult struct {
 	// PollFailed reports that the single poll's preflight failed or its
 	// candidate fetch errored while the context was live.
 	PollFailed bool
+
+	// TimedOut reports that a once run scoped to named issues reached its
+	// deadline before those issues were stable.
+	TimedOut bool
 
 	// Issues counts the issues with at least one recorded outcome.
 	Issues int
@@ -62,10 +67,29 @@ type onceState struct {
 	polled      bool
 	pollFailed  bool
 	interrupted bool
+	timedOut    bool
 	candidates  map[string]struct{}
 	deferred    map[string]deferKind
 	outcomes    map[string]OnceOutcome
+
+	// followReactions keeps the run alive until the scoped issues are
+	// stable, and lets the reconcile pass run reaction steps. Plain once
+	// mode leaves it false.
+	followReactions bool
+
+	// timeout is the overall deadline measured from the start of the event
+	// loop. Zero selects [DefaultOnceIssueTimeout]. Negative disables it.
+	timeout time.Duration
+
+	// deadline is the instant the scoped once run stops waiting. Zero means
+	// the run waits until the issues are stable.
+	deadline time.Time
 }
+
+// DefaultOnceIssueTimeout is the deadline of a once run scoped to named
+// issues when the operator does not pass a timeout. It bounds a process
+// that would otherwise wait out a reaction watch.
+const DefaultOnceIssueTimeout = 15 * time.Minute
 
 func newOnceState() *onceState {
 	return &onceState{
@@ -195,17 +219,65 @@ func (s *onceState) dispatchInput(sorted []domain.Issue) []domain.Issue {
 	return input
 }
 
-// settled reports whether the single poll ran and no issue is left running,
-// claimed, waiting for a retry, or deferred.
-func (s *onceState) settled(state *State) bool {
-	return s.polled && len(s.deferred) == 0 &&
-		len(state.Running) == 0 && len(state.Claimed) == 0 && len(state.RetryAttempts) == 0
+// settled reports whether the run may exit. Plain once mode exits when the
+// single poll has run and nothing is running, claimed, waiting for a retry,
+// or deferred. A run that follows reactions also waits until every pending
+// reaction has a standing escalation, or until deadline has passed.
+// The event loop calls it after each event, and a true result is the exit.
+func (s *onceState) settled(state *State, now time.Time) bool {
+	if !s.polled {
+		return false
+	}
+	if s.followReactions && s.deadlinePassed(now) {
+		s.timedOut = true
+		return true
+	}
+	if len(s.deferred) != 0 || len(state.Running) != 0 || len(state.Claimed) != 0 || len(state.RetryAttempts) != 0 {
+		return false
+	}
+	if !s.followReactions {
+		return true
+	}
+	for _, entry := range state.PendingReactions {
+		if entry == nil || entry.EscalatedAt.IsZero() {
+			return false
+		}
+	}
+	s.noteEscalations(state)
+	return true
+}
+
+// deadlinePassed reports whether the scoped once run has reached its deadline.
+func (s *onceState) deadlinePassed(now time.Time) bool {
+	return !s.deadline.IsZero() && !now.Before(s.deadline)
+}
+
+// noteEscalations records escalated for a scoped issue whose watches have all
+// escalated, when the issue has no outcome yet or its latest outcome is
+// succeeded. A failed, stopped, or cancelled outcome stays as it is. The run
+// is leaving because a person has to answer.
+func (s *onceState) noteEscalations(state *State) {
+	for _, entry := range state.PendingReactions {
+		if entry == nil || entry.EscalatedAt.IsZero() {
+			continue
+		}
+		current, ok := s.outcomes[entry.IssueID]
+		if ok && current.Outcome != RunOutcomeSucceeded {
+			continue
+		}
+		identifier := entry.Identifier
+		if ok && identifier == "" {
+			identifier = current.Identifier
+		}
+		s.record(entry.IssueID, identifier, RunOutcomeEscalated)
+	}
 }
 
 func (s *onceState) result() OnceResult {
 	result := OnceResult{
 		Interrupted: s.interrupted,
 		PollFailed:  s.pollFailed,
+		TimedOut:    s.timedOut,
 		Issues:      len(s.outcomes),
 	}
 	for issueID, recorded := range s.outcomes {

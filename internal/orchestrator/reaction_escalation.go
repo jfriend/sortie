@@ -443,6 +443,9 @@ func RestoreReactionEscalations(
 			result.Applied++
 		} else {
 			run, hasRun := runs[rec.IssueID]
+			if hasRun && !identifiersAllow(params.Identifiers, run.Identifier) {
+				continue
+			}
 			if !reactionKindConfigured(params, rec.Kind) || !hasRun {
 				endRestoredRecord(ctx, store, rec, log)
 				result.Ended++
