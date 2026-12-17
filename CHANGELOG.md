@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.33.0-jf.2] - 2026-12-18
+
+### Added
+
+- Workspace lifecycle hooks (`after_create`, `before_run`, `after_run`, `before_remove`), the refinement checkout hook, and reaction triage commands receive the dispatch rule of the run as `SORTIE_RULE_NAME`. The value is the matched rule name, or `default` when the dispatch default block matched. The variable is absent when no dispatch rule applies, and for startup and sweep cleanups, which have no run context.
+
 ## [1.33.0-jf.1] - 2026-12-17
 
 ### Added
