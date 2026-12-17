@@ -14,7 +14,7 @@ The gate runs only after the lane's own dispatch checks have passed: the lane ag
 
 ## When it applies
 
-After a dispatch rule has been chosen, and only then, Sortie asks whether the gate applies to that rule. It applies when `readiness.gate.enabled` is true and the rule is one of `readiness.gate.lanes`. A lane string matches the rule's name, or a label in the rule's `match.labels`. `lanes: ["lane:dsh"]` therefore selects the rule that matches the `lane:dsh` label (rule names cannot contain a colon). An empty `lanes` list matches nothing.
+After a dispatch rule has been chosen, and only then, Sortie asks whether the gate applies to that rule. It applies when `readiness.gate.enabled` is true and the rule is one of `readiness.gate.lanes`. A lane string matches the rule's name, or a label in the rule's `match.labels`. `lanes: ["lane:auto"]` therefore selects the rule that matches the `lane:auto` label (rule names cannot contain a colon). An empty `lanes` list matches nothing.
 
 Every other rule, the dispatch default, and the workflow-wide fallback stay report-only.
 
@@ -37,12 +37,16 @@ A triggering issue that has no refinement record is not sent to the lane agent. 
 
 The session uses `readiness.gate.refine_agent`:
 
-- `kind` selects the adapter. The intended kind is `claude-code`.
-- `model`, when set, is that session's model.
+- `kind` selects the adapter. It must name a registered agent kind. An unknown kind fails the workflow load, with the field `readiness.gate.refine_agent.kind`, instead of failing when the session is about to start. A load that has no agent-kind probe accepts any kind, the same rule as dispatch validation; startup wires the probe to the registry.
+- `model`, when set, is that session's model. On `agent-client-protocol` it is the session option the runtime must confirm. A model the runtime lists and does not confirm fails the session start. The value is not copied into `args`.
+- `args`, when set, replaces that kind's launch arguments for this session. The list is not appended to the inherited list. An absent key inherits the kind's arguments. An empty list clears them. On `agent-client-protocol` the elements are the launch arguments, a separate carrier from `model`, so a runtime that takes its model only from the launch writes that model here and leaves `model` empty.
 - `max_turns` is the session's turn limit, in place of `agent.max_turns`.
 - `max_cost_usd` is the session's own money budget. For `claude-code` it is passed as `--max-budget-usd`.
+- `prompt`, when set, is the session's prompt template. It is inline text, or a path relative to the workflow file with the same rules as a dispatch template: no absolute path, no `~`, and the file must stay inside the workflow directory and must not carry front matter. A value with no spaces and no `{{` is a path. Any other value is the template text. Both forms are parsed with the prompt engine, which fails the load on a syntax error or an unknown variable. Absent, the session uses the built-in prompt. The prompt is not the lane's template.
 
-The prompt is the built-in refinement template, not the lane's template. It first asks the session to decide whether the design is settled. An open-ended investigation, or an issue whose fix approach is not decided, gets a concrete, minimal design from the session, so the builder implements it and does not invent architecture. When the design or root cause cannot be settled from code the session can reach, or needs a diagnosis-first pass or a human decision, the session returns an open question and Sortie parks the issue. The session is told its working directory holds a read-only checkout of the repository, to ground every path, invariant, and test entry point in files it read, to spend its turns on targeted searches, and to treat an empty directory as a failed checkout and describe no code it has not read. A refined spec has these sections: acceptance criteria, files and areas, invariants to preserve (existing behaviour that must stay intact), the production test entry point (the public entry point new tests must exercise), non-goals and keep it minimal, and a test plan. The test plan holds only commands that run in the Sortie sandbox. A check that needs a shared runner or production goes under a separate informational post-merge heading and never into the acceptance criteria. The prompt forbids code, pull requests, and pushes. It also forbids telling the builder how to manage branches or history: no rebase, force-push, reset, squash, or history rewriting. When the work needs the latest main, the spec says to merge `origin/main` into the branch.
+`readiness.gate.base_branch` is the branch the prompt names, default `main`. The built-in prompt renders it as `origin/{{ .base_branch }}`.
+
+The built-in prompt first asks the session to decide whether the design is settled. An open-ended investigation, or an issue whose fix approach is not decided, gets a concrete, minimal design from the session, so the builder implements it and does not invent architecture. When the design or root cause cannot be settled from code the session can reach, or needs a diagnosis-first pass or a human decision, the session returns an open question and Sortie parks the issue. The session is told its working directory holds a read-only checkout of the repository, to ground every path, invariant, and test entry point in files it read, to spend its turns on targeted searches with the read-only tools the session provides, and to treat an empty directory as a failed checkout and describe no code it has not read. A refined spec has these sections: acceptance criteria, files and areas, invariants to preserve (existing behaviour that must stay intact), the production test entry point (the public entry point new tests must exercise), non-goals and keep it minimal, and a test plan. The test plan holds only commands that run in a normal local check of the repository. A check that needs a shared runner or production goes under a separate informational post-merge heading and never into the acceptance criteria. The prompt forbids code, pull requests, and pushes. It also forbids telling the builder how to manage branches or history: no rebase, force-push, reset, squash, or history rewriting. When the work needs the latest base, the spec says to merge `origin/<base_branch>` into the branch.
 
 The session runs in the read-only review posture: no setup or teardown hooks on the per-issue workspace, no issue-state transition, no pull-request creation. Its workspace is a scratch directory at `<workspace.root>/.refine/<sanitized identifier>-<dispatch id>`, removed when the session ends, on success and on failure. It never creates the per-issue coding workspace.
 
@@ -124,25 +128,29 @@ The gate off, a lane that is not listed, and a verdict that does not trigger lea
 readiness:
   gate:
     enabled: false          # default; false or lanes: [] keeps the gate off
-    lanes: []               # rule names, or match labels such as lane:dsh
+    lanes: []               # rule names, or match labels such as lane:auto
     trigger: not_ready      # not_ready (default) or borderline
     park_label: needs-input
+    base_branch: main       # rendered as origin/{{ .base_branch }}
     refine_agent:
-      kind: claude-code
-      model: strong-model           # optional; empty uses the kind's own model
+      kind: claude-code     # must be a registered agent kind when the load has a probe
+      model: strong-model   # optional; empty uses the kind's own model
+      args: []              # optional; replaces the kind's launch arguments
       max_turns: 4          # required when enabled is true
       max_cost_usd: 2       # required when enabled is true; the session's own budget
+      prompt: prompts/refine.md  # optional; inline text or a path, else the built-in prompt
 ```
 
-Commented example for the dsh lane, left disabled until an operator arms it:
+Commented example for one lane, left disabled until an operator arms it:
 
 ```yaml
 # readiness:
 #   gate:
 #     enabled: true
-#     lanes: ["lane:dsh"]   # the rule whose match.labels includes lane:dsh
+#     lanes: ["lane:auto"]   # the rule whose match.labels includes lane:auto
 #     trigger: not_ready
 #     park_label: needs-input
+#     base_branch: main
 #     refine_agent:
 #       kind: claude-code
 #       model: strong-model
@@ -150,12 +158,12 @@ Commented example for the dsh lane, left disabled until an operator arms it:
 #       max_cost_usd: 2
 # dispatch:
 #   rules:
-#     - name: dsh
+#     - name: auto
 #       match:
-#         labels: ["lane:dsh"]
+#         labels: ["lane:auto"]
 ```
 
-`enabled: true` requires a non-empty `refine_agent.kind`, `max_turns` greater than 0, and `max_cost_usd` greater than 0. `trigger` must be `not_ready` or `borderline`. `park_label` must be a non-empty string. Unknown keys are errors. An absent `gate` is the default: off, `not_ready`, label `needs-input`.
+`enabled: true` requires a non-empty `refine_agent.kind`, `max_turns` greater than 0, and `max_cost_usd` greater than 0. `trigger` must be `not_ready` or `borderline`. `park_label` must be a non-empty string. `base_branch`, when set, must be a branch name without spaces. `refine_agent.kind`, when non-empty, must be a registered agent kind on a load that has a probe. `refine_agent.args` must be a list of non-empty strings. `refine_agent.prompt`, when set, must be non-empty template text or a readable template file, and it must parse. Unknown keys are errors. An absent `gate` is the default: off, `not_ready`, label `needs-input`, base branch `main`.
 
 ## Persistence
 

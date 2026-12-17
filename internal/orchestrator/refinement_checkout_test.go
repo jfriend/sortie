@@ -76,6 +76,82 @@ func TestOverlayRefineSettingsACPStaysDenyAll(t *testing.T) {
 	}
 }
 
+func TestOverlayRefineSettingsForwardsArgs(t *testing.T) {
+	t.Parallel()
+
+	base := AttemptSettings{Settings: config.AgentSettings{Passthrough: map[string]any{
+		"args": []any{"--from-lane"},
+	}}}
+	replaced := overlayRefineSettings(base, config.RefineAgentConfig{Kind: "claude-code", Args: []string{"--deny-tool", "shell"}}).Settings.Passthrough
+	args, ok := replaced["args"].([]any)
+	if !ok || len(args) != 2 || args[0] != "--deny-tool" || args[1] != "shell" {
+		t.Fatalf("args = %#v, want the configured list as []any", replaced["args"])
+	}
+	if got := base.Settings.Passthrough["args"].([]any); len(got) != 1 || got[0] != "--from-lane" {
+		t.Fatalf("overlay mutated the lane args: %#v", base.Settings.Passthrough["args"])
+	}
+
+	kept := overlayRefineSettings(base, config.RefineAgentConfig{Kind: "claude-code"}).Settings.Passthrough
+	if got := kept["args"].([]any); len(got) != 1 || got[0] != "--from-lane" {
+		t.Fatalf("absent args = %#v, want the inherited list", kept["args"])
+	}
+
+	cleared := overlayRefineSettings(base, config.RefineAgentConfig{Kind: "claude-code", Args: []string{}}).Settings.Passthrough
+	if got, ok := cleared["args"].([]any); !ok || len(got) != 0 {
+		t.Fatalf("empty args = %#v, want an empty []any", cleared["args"])
+	}
+}
+
+func TestOverlayRefineSettingsACPConfirmsModelWithoutRewritingArgs(t *testing.T) {
+	t.Parallel()
+
+	base := AttemptSettings{Settings: config.AgentSettings{
+		Model: "lane-model",
+		Passthrough: map[string]any{
+			"model":       "lane-model",
+			"args":        []any{"--from-lane"},
+			"effort":      "high",
+			"permissions": "approve-all",
+			"mcp_config":  "/etc/sortie/tools.json",
+		},
+	}}
+	gotSettings := overlayRefineSettings(base, config.RefineAgentConfig{
+		Kind:       "agent-client-protocol",
+		Model:      "refine-model",
+		Args:       []string{"--deny-tool", "shell"},
+		MaxTurns:   8,
+		MaxCostUSD: 1,
+	})
+	got := gotSettings.Settings.Passthrough
+	if got["model"] != "refine-model" || gotSettings.Settings.Model != "refine-model" {
+		t.Fatalf("model = passthrough %v settings %q, want refine-model on both", got["model"], gotSettings.Settings.Model)
+	}
+	args, ok := got["args"].([]any)
+	if !ok || len(args) != 2 || args[0] != "--deny-tool" || args[1] != "shell" {
+		t.Fatalf("args = %#v, want the configured launch list and not the model", got["args"])
+	}
+	for _, arg := range args {
+		if arg == "refine-model" {
+			t.Fatal("model was copied into args; the protocol confirms model on its own")
+		}
+	}
+	if got["permissions"] != "deny-all" {
+		t.Errorf("permissions = %v, want deny-all", got["permissions"])
+	}
+	if _, ok := got["mcp_config"]; ok {
+		t.Error("operator mcp_config survived onto the ACP refinement session")
+	}
+	if _, ok := got["tools"]; ok {
+		t.Error("claude tool policy leaked onto the ACP kind")
+	}
+	if got["effort"] != "high" {
+		t.Errorf("effort = %v, want the inherited level", got["effort"])
+	}
+	if base.Settings.Passthrough["model"] != "lane-model" || base.Settings.Model != "lane-model" {
+		t.Fatalf("overlay mutated the lane model: %#v", base.Settings)
+	}
+}
+
 func contains(list []string, s string) bool {
 	return slices.Contains(list, s)
 }

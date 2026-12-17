@@ -262,8 +262,11 @@ This section is intentionally redundant so a coding agent can implement the conf
 - `readiness.gate.lanes`: list of strings, default empty; a lane matches a dispatch rule's name or a label in that rule's `match.labels`
 - `readiness.gate.trigger`: `not_ready` (default) or `borderline`; `borderline` also holds `not_ready`
 - `readiness.gate.park_label`: string, default `needs-input`
-- `readiness.gate.refine_agent.kind`: string, required when `enabled` is true
-- `readiness.gate.refine_agent.model`: string, optional
+- `readiness.gate.base_branch`: string, default `main`; a branch name without spaces; the refinement prompt renders it as `origin/{{ .base_branch }}`
+- `readiness.gate.refine_agent.kind`: string, required when `enabled` is true; when non-empty, must be a registered agent kind on a load that has an agent-kind probe, and an unknown kind fails the load
+- `readiness.gate.refine_agent.model`: string, optional; on `agent-client-protocol` the runtime must confirm this session option, and the value is not copied into `args`
+- `readiness.gate.refine_agent.args`: list of non-empty strings, optional; replaces the kind's launch arguments for the refinement session; an empty list clears them; an absent key inherits them
+- `readiness.gate.refine_agent.prompt`: string, optional; inline template text, or a path relative to the workflow file when the value has no spaces and no `{{`; parsed at load; empty uses the built-in prompt
 - `readiness.gate.refine_agent.max_turns`: integer greater than 0, required when `enabled` is true
 - `readiness.gate.refine_agent.max_cost_usd`: number greater than 0, required when `enabled` is true
 - `server.port` (extension): integer, optional; overrides the default server port (7678); `0` disables the HTTP server; CLI `--port` takes precedence

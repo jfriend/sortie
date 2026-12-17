@@ -1489,19 +1489,21 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		}
 
 		issueMap := issue.ToTemplateMap()
+		refineOpts := refinementRenderOptions(cfg, deps.TemplateID)
 		// Place may call this more than once; it must stay free of effects
 		// beyond its result and presentedComments, assigned on every call.
 		renderTurn := func(sel commentfeed.Selection) (string, bool, error) {
 			feedOption := prompt.WithCommentFeed(commentFeedContextOf(sel))
 			switch {
 			case deps.ReactionKind != "":
-				out, builtin, err := prompt.BuildReactionTurnPrompt(tmpl, issueMap, attemptInt, turnNumber, maxTurns, continuation, stageOption, feedOption)
+				opts := append(append([]prompt.RenderOption{}, refineOpts...), stageOption, feedOption)
+				out, builtin, err := prompt.BuildReactionTurnPrompt(tmpl, issueMap, attemptInt, turnNumber, maxTurns, continuation, opts...)
 				if turnNumber == 1 {
 					presentedComments = carriedCommentIDs(continuation)
 				}
 				return out, builtin, err
 			case turnNumber == 1:
-				options := []prompt.RenderOption{stageOption}
+				options := append([]prompt.RenderOption{stageOption}, refineOpts...)
 				if hasPark {
 					park := parkContext
 					if feed != nil {
@@ -1514,7 +1516,8 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 				presentedComments = presented
 				return out, false, err
 			default:
-				return prompt.BuildTurnPrompt(tmpl, issueMap, attemptInt, turnNumber, maxTurns, stageOption, feedOption)
+				opts := append(append([]prompt.RenderOption{}, refineOpts...), stageOption, feedOption)
+				return prompt.BuildTurnPrompt(tmpl, issueMap, attemptInt, turnNumber, maxTurns, opts...)
 			}
 		}
 		var sel commentfeed.Selection

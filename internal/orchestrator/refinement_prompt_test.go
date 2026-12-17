@@ -12,10 +12,16 @@ import (
 
 func renderRefinementPrompt(t *testing.T, title, body string) string {
 	t.Helper()
-	out, err := refinementTemplate().Render(
+	return renderRefinementPromptBranch(t, "", title, body, "main")
+}
+
+func renderRefinementPromptBranch(t *testing.T, template, title, body, branch string) string {
+	t.Helper()
+	out, err := refinementTemplate(template).Render(
 		map[string]any{"title": title, "description": body},
 		nil,
 		prompt.RunContext{},
+		prompt.WithBaseBranch(branch),
 	)
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -53,12 +59,12 @@ func TestRefinementPromptDescribesTheReadOnlyCheckout(t *testing.T) {
 	out := renderRefinementPrompt(t, "t", "b")
 	for _, want := range []string{
 		"read-only checkout of the repository",
-		"search and read it with Grep, Glob, and Read",
+		"search and read it with the read-only tools this session provides",
 		"cannot edit files, run commands, or reach the network",
 		"turns out to be empty or lacks the files you need, the checkout failed",
 		"do not describe code you have not read",
 		"limited number of turns",
-		"search with Grep and Glob first",
+		"search first, read only the files that matter",
 		"write your answer before you run out",
 		"Verify that every path, function, and type you name exists",
 		"Find the existing behaviour in the touched code that must stay intact",
@@ -69,7 +75,7 @@ func TestRefinementPromptDescribesTheReadOnlyCheckout(t *testing.T) {
 			t.Errorf("prompt missing %q", want)
 		}
 	}
-	for _, stale := range []string{"empty scratch directory", "the repository is not checked out", "Read only code you can actually reach"} {
+	for _, stale := range []string{"empty scratch directory", "the repository is not checked out", "Read only code you can actually reach", "Grep, Glob, and Read", "Sortie sandbox"} {
 		if strings.Contains(out, stale) {
 			t.Errorf("prompt still says %q", stale)
 		}
@@ -118,14 +124,19 @@ func TestRefinementPromptKeepsTheTestPlanInTheSandbox(t *testing.T) {
 
 	out := renderRefinementPrompt(t, "t", "b")
 	for _, want := range []string{
-		"only commands that run inside the Sortie sandbox",
-		"go test, go vet",
+		"only commands that run in a normal local check of this repository",
+		"its test runner, its static checks",
 		"must never depend on a shared runner, a production host",
 		"## Post-merge checks (informational)",
 		"keep it out of the acceptance criteria and the test plan",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("prompt missing %q", want)
+		}
+	}
+	for _, stale := range []string{"go test", "go vet", "Sortie sandbox"} {
+		if strings.Contains(out, stale) {
+			t.Errorf("prompt still says %q", stale)
 		}
 	}
 }
@@ -154,6 +165,27 @@ func TestRefinementPromptKeepsTheExistingContract(t *testing.T) {
 	}
 	if strings.Contains(out, "You do not make design decisions") {
 		t.Error("prompt still forbids design decisions")
+	}
+}
+
+func TestRefinementPromptRendersTheConfiguredBaseBranch(t *testing.T) {
+	t.Parallel()
+
+	out := renderRefinementPromptBranch(t, "", "t", "b", "develop")
+	if !strings.Contains(out, "merge origin/develop into the branch") {
+		t.Fatalf("prompt = %q, want the configured base branch", out)
+	}
+	if strings.Contains(out, "origin/main") {
+		t.Fatalf("prompt still names origin/main: %q", out)
+	}
+}
+
+func TestRefinementPromptUsesACustomBody(t *testing.T) {
+	t.Parallel()
+
+	out := renderRefinementPromptBranch(t, "Custom {{ .issue.title }} on {{ .base_branch }}", "ISSUE-TITLE-MARK", "body", "release/2.0")
+	if out != "Custom ISSUE-TITLE-MARK on release/2.0" {
+		t.Fatalf("rendered custom prompt = %q", out)
 	}
 }
 
