@@ -262,10 +262,23 @@ func (p *GitLabCIProvider) logExcerpt(ctx context.Context, project string, statu
 		return ""
 	}
 
+	counted := make(map[int64]struct{}, len(runs))
+	for _, run := range scmcore.LatestRuns(runs) {
+		if run.ID != 0 {
+			counted[run.ID] = struct{}{}
+		}
+	}
 	idx := -1
 	for i := range statuses {
 		if !scmcore.IsFailingConclusion(runs[i].Conclusion) {
 			continue
+		}
+		// A set with no ids cannot tell a stale run from the current one,
+		// so it keeps the historical first-failing selection.
+		if len(counted) > 0 {
+			if _, ok := counted[statuses[i].ID]; !ok {
+				continue
+			}
 		}
 		if _, ok := jobIDs[statuses[i].ID]; !ok {
 			continue

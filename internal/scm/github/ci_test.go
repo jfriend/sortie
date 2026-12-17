@@ -652,3 +652,108 @@ func TestFetchCIStatus_MixedFirstAndThirdPartyFailing(t *testing.T) {
 		t.Errorf("github-actions log endpoint called %d times, want 1", n)
 	}
 }
+
+func TestFetchCIStatus_RerunKeepsLatest(t *testing.T) {
+	t.Parallel()
+
+	const body = `{
+		"total_count": 3,
+		"check_runs": [
+			{"id": 1, "name": "test", "status": "completed", "conclusion": "failure",
+			 "started_at": "2026-08-10T00:00:01Z", "completed_at": "2026-08-10T00:00:02Z",
+			 "html_url": "https://github.com/owner/repo/runs/1", "app": {"slug": "github-actions"}},
+			{"id": 3, "name": "test", "status": "completed", "conclusion": "success",
+			 "started_at": "2026-08-10T00:02:01Z", "completed_at": "2026-08-10T00:02:02Z",
+			 "html_url": "https://github.com/owner/repo/runs/3", "app": {"slug": "github-actions"}},
+			{"id": 2, "name": "test", "status": "completed", "conclusion": "failure",
+			 "started_at": "2026-08-10T00:01:01Z", "completed_at": "2026-08-10T00:01:02Z",
+			 "html_url": "https://github.com/owner/repo/runs/2", "app": {"slug": "github-actions"}}
+		]
+	}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/check-runs") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	provider := newTestCIProvider(t, srv.URL, 50)
+	result, err := provider.FetchCIStatus(context.Background(), "owner", "repo", "abc123")
+	if err != nil {
+		t.Fatalf("FetchCIStatus: unexpected error: %v", err)
+	}
+	if result.Status != domain.CIStatusPassing {
+		t.Errorf("Status = %q, want %q", result.Status, domain.CIStatusPassing)
+	}
+	if result.FailingCount != 0 {
+		t.Errorf("FailingCount = %d, want 0", result.FailingCount)
+	}
+	if result.LogExcerpt != "" {
+		t.Errorf("LogExcerpt = %q, want empty", result.LogExcerpt)
+	}
+	if len(result.CheckRuns) != 3 {
+		t.Fatalf("len(CheckRuns) = %d, want 3", len(result.CheckRuns))
+	}
+	if result.CheckRuns[1].ID != 3 || result.CheckRuns[1].App != "github-actions" || result.CheckRuns[1].CompletedAt.IsZero() {
+		t.Errorf("CheckRuns[1] = %+v, want id 3, app github-actions, and a completion time", result.CheckRuns[1])
+	}
+	adaptertest.AssertCIAggregateMatchesCore(t, result)
+}
+
+func TestFetchCIStatus_LogExcerptSkipsStaleFailure(t *testing.T) {
+	t.Parallel()
+
+	const body = `{
+		"total_count": 3,
+		"check_runs": [
+			{"id": 1, "name": "test", "status": "completed", "conclusion": "failure",
+			 "started_at": "2026-08-10T00:00:01Z", "completed_at": "2026-08-10T00:00:02Z",
+			 "html_url": "https://github.com/owner/repo/runs/1", "app": {"slug": "github-actions"}},
+			{"id": 2, "name": "test", "status": "completed", "conclusion": "success",
+			 "started_at": "2026-08-10T00:02:01Z", "completed_at": "2026-08-10T00:02:02Z",
+			 "html_url": "https://github.com/owner/repo/runs/2", "app": {"slug": "github-actions"}},
+			{"id": 4, "name": "lint", "status": "completed", "conclusion": "failure",
+			 "started_at": "2026-08-10T00:02:01Z", "completed_at": "2026-08-10T00:02:03Z",
+			 "html_url": "https://github.com/owner/repo/runs/4", "app": {"slug": "github-actions"}}
+		]
+	}`
+	var staleCalled, latestCalled atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		case strings.Contains(r.URL.Path, "/actions/jobs/1/"):
+			staleCalled.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case strings.Contains(r.URL.Path, "/actions/jobs/4/"):
+			latestCalled.Add(1)
+			http.NotFound(w, r)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	provider := newTestCIProvider(t, srv.URL, 50)
+	result, err := provider.FetchCIStatus(context.Background(), "owner", "repo", "abc123")
+	if err != nil {
+		t.Fatalf("FetchCIStatus: unexpected error: %v", err)
+	}
+	if result.Status != domain.CIStatusFailing {
+		t.Errorf("Status = %q, want %q", result.Status, domain.CIStatusFailing)
+	}
+	if result.FailingCount != 1 {
+		t.Errorf("FailingCount = %d, want 1", result.FailingCount)
+	}
+	if n := staleCalled.Load(); n != 0 {
+		t.Errorf("stale failing run's job was read %d times, want 0", n)
+	}
+	if n := latestCalled.Load(); n == 0 {
+		t.Error("latest failing run's job was not read")
+	}
+}

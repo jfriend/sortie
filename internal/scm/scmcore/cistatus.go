@@ -65,12 +65,15 @@ func isInconclusiveConclusion(conclusion domain.CheckConclusion) bool {
 }
 
 // AggregateCIStatus reports the pipeline verdict a normalized check-run
-// set implies, answering in this order: failing when any run's
-// conclusion satisfies [IsFailingConclusion]; otherwise pending when any
-// run has not completed or any completed run's conclusion satisfies
-// isInconclusiveConclusion; otherwise passing. The empty or nil set
-// answers pending. A completed run whose conclusion is cancelled holds
-// the aggregate at pending unless another run forces failing.
+// set implies. Only the latest run of each distinct check counts; an
+// older run of that check is ignored. See [LatestRuns] for which run is
+// latest. Over the counted runs it answers in this order: failing when
+// any run's conclusion satisfies [IsFailingConclusion]; otherwise pending
+// when any run has not completed or any completed run's conclusion
+// satisfies isInconclusiveConclusion; otherwise passing. The empty or nil
+// set answers pending. A completed run whose conclusion is cancelled
+// holds the aggregate at pending unless another counted run forces
+// failing.
 func AggregateCIStatus(runs []domain.CheckRun) domain.CIStatus {
 	tally := TallyCheckRuns(runs)
 	switch {
@@ -84,19 +87,19 @@ func AggregateCIStatus(runs []domain.CheckRun) domain.CIStatus {
 }
 
 // CheckRunTally counts a check-run set by the outcome [AggregateCIStatus]
-// reads from each run; every run is counted once.
+// reads from each run. The latest run of each check is counted once.
 type CheckRunTally struct {
 	Failing int
 	Pending int
 	Passing int
 }
 
-// TallyCheckRuns counts a run as failing when [IsFailingConclusion] holds,
-// otherwise pending when it has not completed or concluded cancelled,
-// otherwise passing.
+// TallyCheckRuns counts the latest run of each check ([LatestRuns]) as
+// failing when [IsFailingConclusion] holds, otherwise pending when it has
+// not completed or concluded cancelled, otherwise passing.
 func TallyCheckRuns(runs []domain.CheckRun) CheckRunTally {
 	var tally CheckRunTally
-	for _, run := range runs {
+	for _, run := range LatestRuns(runs) {
 		switch {
 		case IsFailingConclusion(run.Conclusion):
 			tally.Failing++
@@ -109,7 +112,8 @@ func TallyCheckRuns(runs []domain.CheckRun) CheckRunTally {
 	return tally
 }
 
-// FailingCount counts the runs AggregateCIStatus treats as failing.
+// FailingCount counts the runs AggregateCIStatus treats as failing,
+// which is the latest run of each check whose conclusion fails.
 func FailingCount(runs []domain.CheckRun) int {
 	return TallyCheckRuns(runs).Failing
 }
@@ -131,4 +135,11 @@ func MergeGate(runs []domain.CheckRun) CIGate {
 	default:
 		return CIGatePending
 	}
+}
+
+// LatestRuns returns the runs [AggregateCIStatus] counts. The selection
+// lives on the domain type so the verdict, the CI-fix prompt, and the
+// escalation list share one definition. See [domain.LatestCheckRuns].
+func LatestRuns(runs []domain.CheckRun) []domain.CheckRun {
+	return domain.LatestCheckRuns(runs)
 }

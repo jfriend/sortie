@@ -2,6 +2,7 @@ package scmcore_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/scm/scmcore"
@@ -269,6 +270,179 @@ func TestMergeGate(t *testing.T) {
 			got := scmcore.MergeGate(tt.runs)
 			if got != tt.want {
 				t.Errorf("MergeGate: got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// checkAt builds a completed run. sec is the completion second on a fixed
+// day, and id is independent of that second so a test can pit them against
+// each other.
+func checkAt(name, app string, id int64, sec int, conclusion domain.CheckConclusion) domain.CheckRun {
+	return domain.CheckRun{
+		Name:        name,
+		App:         app,
+		ID:          id,
+		Status:      domain.CheckRunStatusCompleted,
+		Conclusion:  conclusion,
+		StartedAt:   time.Date(2026, 8, 10, 0, 0, sec, 0, time.UTC).Add(-time.Second),
+		CompletedAt: time.Date(2026, 8, 10, 0, 0, sec, 0, time.UTC),
+	}
+}
+
+func TestAggregateCIStatus_LatestRunPerCheck(t *testing.T) {
+	t.Parallel()
+
+	const app = "github-actions"
+
+	tests := []struct {
+		name      string
+		runs      []domain.CheckRun
+		want      domain.CIStatus
+		wantTally scmcore.CheckRunTally
+	}{
+		{
+			name: "stale failure then later success of the same check passes",
+			runs: []domain.CheckRun{
+				checkAt("test", app, 1, 1, domain.CheckConclusionFailure),
+				checkAt("test", app, 3, 3, domain.CheckConclusionSuccess),
+				checkAt("test", app, 2, 2, domain.CheckConclusionFailure),
+			},
+			want:      domain.CIStatusPassing,
+			wantTally: scmcore.CheckRunTally{Passing: 1},
+		},
+		{
+			name: "later success listed before the stale failure still passes",
+			runs: []domain.CheckRun{
+				checkAt("test", app, 2, 2, domain.CheckConclusionSuccess),
+				checkAt("test", app, 1, 1, domain.CheckConclusionFailure),
+			},
+			want:      domain.CIStatusPassing,
+			wantTally: scmcore.CheckRunTally{Passing: 1},
+		},
+		{
+			name: "distinct checks with one failure fail",
+			runs: []domain.CheckRun{
+				checkAt("test", app, 2, 2, domain.CheckConclusionSuccess),
+				checkAt("test", app, 1, 1, domain.CheckConclusionFailure),
+				checkAt("lint", app, 4, 4, domain.CheckConclusionFailure),
+			},
+			want:      domain.CIStatusFailing,
+			wantTally: scmcore.CheckRunTally{Failing: 1, Passing: 1},
+		},
+		{
+			name: "same name from a different app is a different check",
+			runs: []domain.CheckRun{
+				checkAt("test", app, 2, 2, domain.CheckConclusionSuccess),
+				checkAt("test", "jenkins", 3, 3, domain.CheckConclusionFailure),
+			},
+			want:      domain.CIStatusFailing,
+			wantTally: scmcore.CheckRunTally{Failing: 1, Passing: 1},
+		},
+		{
+			name: "in-progress check beside a success stays pending",
+			runs: []domain.CheckRun{
+				checkAt("test", app, 1, 1, domain.CheckConclusionSuccess),
+				{
+					Name:      "lint",
+					App:       app,
+					ID:        2,
+					Status:    domain.CheckRunStatusInProgress,
+					StartedAt: time.Date(2026, 8, 10, 0, 0, 2, 0, time.UTC),
+				},
+			},
+			want:      domain.CIStatusPending,
+			wantTally: scmcore.CheckRunTally{Pending: 1, Passing: 1},
+		},
+		{
+			name: "queued check beside a success stays pending",
+			runs: []domain.CheckRun{
+				checkAt("test", app, 1, 1, domain.CheckConclusionSuccess),
+				{
+					Name:   "lint",
+					App:    app,
+					ID:     2,
+					Status: domain.CheckRunStatusQueued,
+				},
+			},
+			want:      domain.CIStatusPending,
+			wantTally: scmcore.CheckRunTally{Pending: 1, Passing: 1},
+		},
+		{
+			name: "later in-progress run of a failed check is pending",
+			runs: []domain.CheckRun{
+				checkAt("test", app, 1, 1, domain.CheckConclusionFailure),
+				{
+					Name:      "test",
+					App:       app,
+					ID:        2,
+					Status:    domain.CheckRunStatusInProgress,
+					StartedAt: time.Date(2026, 8, 10, 0, 0, 5, 0, time.UTC),
+				},
+			},
+			want:      domain.CIStatusPending,
+			wantTally: scmcore.CheckRunTally{Pending: 1},
+		},
+		{
+			name: "later cancelled run of a failed check is pending",
+			runs: []domain.CheckRun{
+				checkAt("test", app, 1, 1, domain.CheckConclusionFailure),
+				checkAt("test", app, 2, 2, domain.CheckConclusionCancelled),
+			},
+			want:      domain.CIStatusPending,
+			wantTally: scmcore.CheckRunTally{Pending: 1},
+		},
+		{
+			name: "higher id wins when the runs carry no time",
+			runs: []domain.CheckRun{
+				{Name: "test", App: app, ID: 9, Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionSuccess},
+				{Name: "test", App: app, ID: 4, Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionFailure},
+			},
+			want:      domain.CIStatusPassing,
+			wantTally: scmcore.CheckRunTally{Passing: 1},
+		},
+		{
+			name: "completion time beats a higher id",
+			runs: []domain.CheckRun{
+				checkAt("test", app, 1, 5, domain.CheckConclusionSuccess),
+				checkAt("test", app, 9, 1, domain.CheckConclusionFailure),
+			},
+			want:      domain.CIStatusPassing,
+			wantTally: scmcore.CheckRunTally{Passing: 1},
+		},
+		{
+			name: "runs with no name stay distinct",
+			runs: []domain.CheckRun{
+				{ID: 2, Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionSuccess},
+				{ID: 1, Status: domain.CheckRunStatusCompleted, Conclusion: domain.CheckConclusionFailure},
+			},
+			want:      domain.CIStatusFailing,
+			wantTally: scmcore.CheckRunTally{Failing: 1, Passing: 1},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := scmcore.AggregateCIStatus(tt.runs)
+			if got != tt.want {
+				t.Errorf("AggregateCIStatus: got %q, want %q", got, tt.want)
+			}
+			if gotTally := scmcore.TallyCheckRuns(tt.runs); gotTally != tt.wantTally {
+				t.Errorf("TallyCheckRuns(%v) = %+v, want %+v", tt.runs, gotTally, tt.wantTally)
+			}
+			if gotFailing := scmcore.FailingCount(tt.runs); gotFailing != tt.wantTally.Failing {
+				t.Errorf("FailingCount: got %d, want %d", gotFailing, tt.wantTally.Failing)
+			}
+			wantGate := scmcore.CIGatePending
+			switch tt.want {
+			case domain.CIStatusPassing:
+				wantGate = scmcore.CIGateSuccess
+			case domain.CIStatusFailing:
+				wantGate = scmcore.CIGateFailing
+			}
+			if gotGate := scmcore.MergeGate(tt.runs); gotGate != wantGate {
+				t.Errorf("MergeGate: got %q, want %q", gotGate, wantGate)
 			}
 		})
 	}

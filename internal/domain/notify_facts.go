@@ -51,7 +51,8 @@ type CIFailureFacts struct {
 	Attempts     int
 	FailingCount int
 
-	// Checks lists every check run, in result order.
+	// Checks lists every check run the verdict counted, in the order
+	// those runs appear. An older run of the same check is omitted.
 	Checks []CICheckFacts
 }
 

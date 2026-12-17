@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Compile-time interface satisfaction check.
@@ -80,6 +81,56 @@ func TestCIResult_ToTemplateMap_FullyPopulated(t *testing.T) {
 	}
 	if got := runs[1]["conclusion"]; got != "failure" {
 		t.Errorf("check_runs[1][conclusion] = %q, want %q", got, "failure")
+	}
+}
+
+func TestCIResult_ToTemplateMap_OmitsSupersededFailure(t *testing.T) {
+	t.Parallel()
+
+	earlier := time.Date(2026, 8, 10, 0, 0, 1, 0, time.UTC)
+	later := earlier.Add(time.Minute)
+	const staleURL = "https://ci.example.com/runs/1"
+	r := CIResult{
+		Status: CIStatusFailing,
+		CheckRuns: []CheckRun{
+			{
+				Name: "test", App: "github-actions", ID: 1,
+				Status: CheckRunStatusCompleted, Conclusion: CheckConclusionFailure,
+				DetailsURL: staleURL, CompletedAt: earlier,
+			},
+			{
+				Name: "test", App: "github-actions", ID: 2,
+				Status: CheckRunStatusCompleted, Conclusion: CheckConclusionSuccess,
+				DetailsURL: "https://ci.example.com/runs/2", CompletedAt: later,
+			},
+			{
+				Name: "lint", App: "github-actions", ID: 3,
+				Status: CheckRunStatusCompleted, Conclusion: CheckConclusionFailure,
+				DetailsURL: "https://ci.example.com/runs/3", CompletedAt: later,
+			},
+		},
+		FailingCount: 1,
+		Ref:          "abc",
+	}
+
+	got := r.ToTemplateMap()["check_runs"]
+	runs, ok := got.([]map[string]any)
+	if !ok {
+		t.Fatalf("ToTemplateMap()[check_runs] type = %T, want []map[string]any", got)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("ToTemplateMap()[check_runs] len = %d, want 2", len(runs))
+	}
+	if runs[0]["name"] != "test" || runs[0]["conclusion"] != "success" {
+		t.Errorf("check_runs[0] = %v, want the later passing test run", runs[0])
+	}
+	if runs[1]["name"] != "lint" || runs[1]["conclusion"] != "failure" {
+		t.Errorf("check_runs[1] = %v, want the lint failure", runs[1])
+	}
+	for _, run := range runs {
+		if run["details_url"] == staleURL {
+			t.Errorf("prompt list contains the superseded failure: %v", run)
+		}
 	}
 }
 

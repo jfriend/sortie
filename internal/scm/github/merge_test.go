@@ -450,6 +450,35 @@ func TestGraphqlBasePath_RewriteTable(t *testing.T) {
 	}
 }
 
+func TestGetCIStatus_RerunOfSameCheckPasses(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/pulls/"):
+			_, _ = w.Write([]byte(`{"head":{"sha":"abc123","ref":"feature/x"},"draft":false,"mergeable_state":"clean"}`))
+		case strings.Contains(r.URL.Path, "/status"):
+			_, _ = w.Write([]byte(`{"state":"success","statuses":[]}`))
+		case strings.Contains(r.URL.Path, "/check-runs"):
+			_, _ = w.Write([]byte(`{"total_count":2,"check_runs":[
+				{"id":1,"name":"test","status":"completed","conclusion":"failure","started_at":"2026-08-10T00:00:01Z","completed_at":"2026-08-10T00:00:02Z","app":{"slug":"github-actions"}},
+				{"id":2,"name":"test","status":"completed","conclusion":"success","started_at":"2026-08-10T00:01:01Z","completed_at":"2026-08-10T00:01:02Z","app":{"slug":"github-actions"}}
+			]}`))
+		}
+	}))
+	defer srv.Close()
+
+	a := newTestSCMAdapter(t, srv.URL)
+	status, err := a.GetCIStatus(t.Context(), 1, "owner", "repo")
+	if err != nil {
+		t.Fatalf("GetCIStatus: %v", err)
+	}
+	if status != "success" {
+		t.Errorf("GetCIStatus() = %q, want %q", status, "success")
+	}
+}
+
 func TestGetCIStatus_Success(t *testing.T) {
 	t.Parallel()
 
