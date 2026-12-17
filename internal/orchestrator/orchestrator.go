@@ -2014,6 +2014,10 @@ func (o *Orchestrator) refreshParkedIssues(ctx context.Context, candidates []dom
 			continue
 		}
 		observeParkedLabels(ctx, o.state, o.store, o.logger, entry, issue.ID, issue.Labels)
+		if releaseIfLabelRemovedBeforeConfirm(ctx, o.state, o.store, o.trackerAdapter, issue.ID, entry, issue.Labels, logging.WithIssue(o.logger, issue.ID, entry.Identifier)) {
+			o.backfillParkedIdentity(ctx, issue.ID, entry, issue)
+			continue
+		}
 		rewriteUnconfirmedParkLabel(ctx, o.state, o.trackerAdapter, issue.ID, entry, issue.State, issue.Labels, terminalStates, logging.WithIssue(o.logger, issue.ID, entry.Identifier))
 		o.backfillParkedIdentity(ctx, issue.ID, entry, issue)
 	}
@@ -2052,6 +2056,9 @@ func (o *Orchestrator) refreshParkedIssues(ctx context.Context, candidates []dom
 		}
 		observeParkedLabels(ctx, o.state, o.store, o.logger, entry, id, read.Labels)
 		if o.state.Parked[id] != entry {
+			continue
+		}
+		if releaseIfLabelRemovedBeforeConfirm(ctx, o.state, o.store, o.trackerAdapter, id, entry, read.Labels, logging.WithIssue(o.logger, id, entry.Identifier)) {
 			continue
 		}
 		rewriteUnconfirmedParkLabel(ctx, o.state, o.trackerAdapter, id, entry, read.State, read.Labels, terminalStates, logging.WithIssue(o.logger, id, entry.Identifier))

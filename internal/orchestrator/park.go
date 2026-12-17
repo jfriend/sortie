@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -212,13 +213,19 @@ func writeParkLabel(ctx context.Context, state *State, tracker domain.TrackerAda
 	entry.labelWriteStartedAt = time.Now()
 	entry.labelWrites++
 	label := entry.Label
+	if entry.labelWriteOK == nil {
+		entry.labelWriteOK = new(atomic.Bool)
+	}
+	ok := entry.labelWriteOK
 	state.TrackerOpsWg.Go(func() {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), parkLabelWriteTimeout)
 		defer cancel()
 
 		if err := tracker.AddLabel(dctx, issueID, label); err != nil {
 			log.Warn("park label write failed", slog.Any("error", err))
+			return
 		}
+		ok.Store(true)
 	})
 }
 
@@ -275,6 +282,35 @@ func rewriteUnconfirmedParkLabel(ctx context.Context, state *State, tracker doma
 		)
 	}
 	writeParkLabel(ctx, state, tracker, issueID, entry, log)
+}
+
+// releaseIfLabelRemovedBeforeConfirm handles a parked issue whose label
+// write succeeded but that no candidate read ever showed with the label (a
+// poll tick fell between the write and a person's removal, or the search
+// index lagged). A read that shows the label absent is then ambiguous, so it
+// asks the tracker for the issue directly: label present confirms the park;
+// label absent after a write that succeeded is a person's removal and
+// releases the park; a failed write or failed read changes nothing here and
+// the caller's rewrite path runs as before. Reports whether the caller must
+// skip the rewrite. Must run on the event loop.
+func releaseIfLabelRemovedBeforeConfirm(ctx context.Context, state *State, store ParkStore, tracker domain.TrackerAdapter, issueID string, entry *ParkedEntry, labels []string, log *slog.Logger) (handled bool) {
+	if tracker == nil || entry.Label == "" || entry.LabelApplied || state.Parked[issueID] != entry || entry.labelWriteOK == nil || !entry.labelWriteOK.Load() {
+		return false
+	}
+	if slices.ContainsFunc(labels, func(label string) bool { return strings.EqualFold(label, entry.Label) }) {
+		return false
+	}
+	issue, err := tracker.FetchIssueByID(ctx, issueID)
+	if err != nil {
+		log.Warn("park label direct read failed, will retry next tick", slog.Any("error", err))
+		return true
+	}
+	observeParkedLabels(ctx, state, store, log, entry, issueID, issue.Labels)
+	if state.Parked[issueID] == entry && !entry.LabelApplied {
+		// Direct read shows the label absent and our write had succeeded.
+		unparkIssue(ctx, state, issueID, unparkTriggerLabelRemoved, store, log)
+	}
+	return true
 }
 
 // isReleaseGesture reports whether trigger is a person's release, as opposed

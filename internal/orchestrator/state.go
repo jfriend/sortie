@@ -1132,6 +1132,9 @@ type ParkedEntry struct {
 	// Runtime-only, read and written on the event loop.
 	labelWriteStartedAt time.Time
 	labelWrites         int
+	// labelWriteOK is set by a write goroutine when the tracker accepted a
+	// write of Label. It tells a removal by a person from a failed write.
+	labelWriteOK *atomic.Bool
 }
 
 // IssueIdentity names an issue to a person beside its key: the tracker's

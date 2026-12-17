@@ -1122,6 +1122,11 @@ func TestParkRetryLaneBackfillAndRelease(t *testing.T) {
 		fetchStatesFn: func(_ context.Context, _ []string) (map[string]string, error) {
 			return map[string]string{issueID: "In Progress"}, nil
 		},
+		// The direct read that settles an unconfirmed park label sees the
+		// label the park wrote.
+		fetchIssueByIDFn: func(context.Context, string) (domain.Issue, error) {
+			return domain.Issue{ID: issueID, Labels: []string{entry.Label}}, nil
+		},
 	}
 	orchestrator := NewOrchestrator(OrchestratorParams{
 		State:           state,
