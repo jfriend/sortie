@@ -519,6 +519,27 @@ The rows of a run are written once, at worker exit, in the transaction that appe
 
 Every write of `run_events` updates `bytes` in its own transaction, so the figure the 2 GiB bound reads is exact and a write never sums the table, a cost that grows with the stored volume. The migration creates the row at 0 beside the empty table.
 
+**`issue_budget_grants`**: extra sessions granted to one issue
+
+| Column               | Type    | Notes                                                                                       |
+| -------------------- | ------- | ------------------------------------------------------------------------------------------- |
+| `id`                 | INTEGER | Primary key                                                                                 |
+| `issue_id`           | TEXT    | Tracker issue id the grant applies to                                                      |
+| `identifier`         | TEXT    | The identifier Sortie knew for that issue when the grant was written                       |
+| `kind`               | TEXT    | `sessions`                                                                                  |
+| `amount`             | INTEGER | A whole number of sessions, at least 1                                                     |
+| `reason`             | TEXT    | Why the grant was added. Required, and not only whitespace                                 |
+| `approved_by`        | TEXT    | The person who approved the grant. Required, and not only whitespace                       |
+| `granted_by`         | TEXT    | The admin key id that added the grant                                                      |
+| `created_at`         | TEXT    | RFC 3339 timestamp, UTC                                                                     |
+| `source`             | TEXT    | `api` or `cli`                                                                              |
+| `revoked_at`         | TEXT    | Null while the grant is active. A revoke sets it and never deletes the row                 |
+| `revoked_by`         | TEXT    | The admin key id that revoked the grant. Null while active                                 |
+| `revoke_reason`      | TEXT    | Why the grant was revoked. Null while active                                               |
+| `revoke_approved_by` | TEXT    | The person who approved the revocation. Null while active                                  |
+
+The table is append-only. A revoke sets `revoked_at`, `revoked_by`, `revoke_reason`, and `revoke_approved_by` and leaves the row, including the original `approved_by` and `reason`. The effective session ceiling of an issue is `agent.max_sessions` plus the sum of its active grants. A grant does not raise `agent.max_cost_usd`. A non-positive configured session base stays unlimited: grants do not create a finite ceiling from an unlimited one and do not lower a finite one. With no active grant the session ceiling is the configured base. A partial index on (`issue_id`, `kind`) where `revoked_at` is null serves the active sum. The orchestrator writes the table on its event loop. Migration 9002 creates the table.
+
 ### 19.3 Migration Strategy
 
 - Migrations belong to each store. They are written in that store's SQL dialect, ship inside it, are numbered sequentially, and are applied in order at startup by the place that opens the database. Every store carries the same tables. The storage contracts define no table and no migration.

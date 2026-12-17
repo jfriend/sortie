@@ -60,6 +60,7 @@ type OrchestratorStore interface {
 	storage.PostedCommentStore
 	storage.GivenCommentStore
 	storage.RefinementStore
+	storage.BudgetGrantStore
 }
 
 // Observer receives notifications when orchestrator state changes.
@@ -277,6 +278,10 @@ type OrchestratorParams struct {
 	// reconcile pass, until it succeeds. Nil when startup recovery
 	// succeeded or is disabled.
 	PendingReactionRecovery PendingReactionRecoveryFunc
+
+	// GrantBounds caps one budget grant and the active grants of one
+	// issue. The zero value selects [storage.DefaultGrantBounds].
+	GrantBounds storage.GrantBounds
 }
 
 // Orchestrator owns the poll-and-dispatch event loop and all runtime state.
@@ -295,6 +300,7 @@ type Orchestrator struct {
 	agentAdapterByKind func(kind string) (domain.AgentAdapter, error)
 	workflowManager    WorkflowManager
 	store              OrchestratorStore
+	grantBounds        storage.GrantBounds
 	runEventRetry      *RunEventRetry
 	metrics            domain.Metrics
 
@@ -509,6 +515,7 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 		agentAdapterByKind:                agentAdapterByKind,
 		workflowManager:                   params.WorkflowManager,
 		store:                             params.Store,
+		grantBounds:                       params.GrantBounds,
 		runEventRetry:                     NewRunEventRetry(params.Store, logger),
 		metrics:                           metrics,
 		workerExitCh:                      make(chan WorkerResult, exitBuf),
@@ -2277,6 +2284,10 @@ var ceilingSettingByBudgetReason = map[string]string{
 // counter increment; a hold the memory already knows produces neither. Must
 // run on the event loop.
 func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.ServiceConfig, sorted []domain.Issue) {
+	grants, grantErr := o.loadIssueGrants(ctx)
+	if grantErr != nil {
+		o.logger.Warn("budget grant query failed, retaining previous grants", slog.Any("error", grantErr))
+	}
 	if cfg.Agent.MaxSessions == 0 && cfg.Agent.MaxTokens == 0 && cfg.Agent.MaxCostUSD == 0 {
 		prior := o.state.BudgetExhausted
 		o.state.BudgetExhausted = make(map[string]*BudgetExhaustedEntry)
@@ -2331,7 +2342,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 			}
 		} else {
 			for id, count := range counts {
-				fresh[id] = &BudgetExhaustedEntry{
+				entry := &BudgetExhaustedEntry{
 					Identifier:     identifierByID[id],
 					DisplayID:      displayIDByID[id],
 					IssueIdentity:  identityByID[id],
@@ -2341,6 +2352,10 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 					BudgetTokens:   int64(cfg.Agent.MaxTokens),
 					BudgetUSD:      cfg.Agent.MaxCostUSD,
 				}
+				if grantErr == nil {
+					applyGrantFields(entry, grants[id])
+				}
+				fresh[id] = entry
 			}
 		}
 	}
@@ -2386,6 +2401,9 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 							BudgetUSD:      cfg.Agent.MaxCostUSD,
 						}
 						entry.setTokenUsage(usage)
+						if grantErr == nil {
+							applyGrantFields(entry, grants[id])
+						}
 						fresh[id] = entry
 						continue
 					}
@@ -2407,7 +2425,8 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 				for _, id := range candidateIDs {
 					usage := usageByIssue[id]
 					used, status := pricing.IssueCost(recordedOf(usage), pricing.SessionCost{}, !usage.SpendIncomplete())
-					if pricing.CeilingReached(used, cfg.Agent.MaxCostUSD) {
+					ceiling := cfg.Agent.MaxCostUSD
+					if pricing.CeilingReached(used, ceiling) {
 						entry := &BudgetExhaustedEntry{
 							Identifier:     identifierByID[id],
 							DisplayID:      displayIDByID[id],
@@ -2419,6 +2438,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 							BudgetUSD:      cfg.Agent.MaxCostUSD,
 						}
 						entry.setMoneyUsage(usage)
+						applyGrantFields(entry, grants[id])
 						fresh[id] = entry
 						continue
 					}
@@ -2433,7 +2453,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 						continue
 					}
 					issueLog := logging.WithIssue(o.logger, id, identifierByID[id])
-					warnMoneyBudgetIncomplete(issueLog, usage, cfg.Agent.MaxCostUSD)
+					warnMoneyBudgetIncomplete(issueLog, usage, ceiling)
 				}
 			}
 		}

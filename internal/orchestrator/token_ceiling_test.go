@@ -21,6 +21,11 @@ type fakeTokenStore struct {
 	storage.RunHistoryStore
 	responses []tokenStoreResponse
 	calls     []string
+	grantView storage.IssueGrantView
+}
+
+func (f *fakeTokenStore) ActiveIssueGrants(context.Context, string) (storage.IssueGrantView, error) {
+	return f.grantView, nil
 }
 
 func (f *fakeTokenStore) TokenUsageByIssue(_ context.Context, issueID string) (storage.IssueTokenUsage, error) {

@@ -15,9 +15,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/grantauth"
 	"github.com/sortie-ai/sortie/internal/orchestrator"
 	"github.com/sortie-ai/sortie/internal/pricing"
 	"github.com/sortie-ai/sortie/internal/server/ui"
+	"github.com/sortie-ai/sortie/internal/storage"
 )
 
 // SnapshotFunc returns the orchestrator's last published runtime state, with
@@ -42,6 +44,16 @@ type AcknowledgeFunc func(ctx context.Context, itemID string) orchestrator.Ackno
 // CheckNowFunc makes the next check of an issue's pending pull request
 // reaction of the given kind due now; ctx is the request's context.
 type CheckNowFunc func(ctx context.Context, identifier, kind string) orchestrator.CheckNowResult
+
+// GrantFunc records one budget grant on the event loop.
+type GrantFunc func(ctx context.Context, req orchestrator.GrantRequest) orchestrator.GrantResult
+
+// RevokeGrantFunc soft-revokes one budget grant on the event loop.
+type RevokeGrantFunc func(ctx context.Context, req orchestrator.RevokeRequest) orchestrator.GrantResult
+
+// ListGrantsFunc reads the budget-grant history on the event loop. An empty
+// issue returns every row.
+type ListGrantsFunc func(ctx context.Context, issue string) ([]storage.BudgetGrant, error)
 
 // RunEventsFunc returns a copy of a running run's retained events, oldest
 // first, and false when no running run carries dispatchID.
@@ -386,6 +398,22 @@ type Params struct {
 	// answers 503.
 	CheckNowFn CheckNowFunc
 
+	// GrantAuth is the admin-token hashes and the grant bounds. A zero
+	// value disables POST and DELETE /api/v1/budget-grants.
+	GrantAuth grantauth.Config
+
+	// GrantFn records a budget grant. Called on POST /api/v1/budget-grants
+	// after the bearer check; nil answers 503.
+	GrantFn GrantFunc
+
+	// RevokeGrantFn soft-revokes a budget grant. Called on
+	// DELETE /api/v1/budget-grants/{id} after the bearer check; nil answers 503.
+	RevokeGrantFn RevokeGrantFunc
+
+	// ListGrantsFn reads the grant history. Called on GET /api/v1/budget-grants;
+	// nil answers 503.
+	ListGrantsFn ListGrantsFunc
+
 	// Logger is the structured logger for request and error logging.
 	Logger *slog.Logger
 
@@ -482,6 +510,10 @@ type Server struct {
 	retryNowFn      RetryNowFunc
 	acknowledgeFn   AcknowledgeFunc
 	checkNowFn      CheckNowFunc
+	grantAuth       grantauth.Config
+	grantFn         GrantFunc
+	revokeGrantFn   RevokeGrantFunc
+	listGrantsFn    ListGrantsFunc
 	workflowShapeFn func() orchestrator.WorkflowShape
 	healthFn        func() orchestrator.SnapshotHealth
 	version         string
@@ -538,6 +570,10 @@ func New(params Params) *Server {
 		retryNowFn:       params.RetryNowFn,
 		acknowledgeFn:    params.AcknowledgeFn,
 		checkNowFn:       params.CheckNowFn,
+		grantAuth:        params.GrantAuth,
+		grantFn:          params.GrantFn,
+		revokeGrantFn:    params.RevokeGrantFn,
+		listGrantsFn:     params.ListGrantsFn,
 		workflowShapeFn:  params.WorkflowShapeFn,
 		healthFn:         params.HealthFn,
 		version:          params.Version,
@@ -589,6 +625,8 @@ func New(params Params) *Server {
 	mux.HandleFunc("/api/v1/refresh", s.routeRefresh)
 	mux.HandleFunc("/api/v1/retries/{identifier}/run", s.routeRetryNow)
 	mux.HandleFunc("/api/v1/attention/{id}/acknowledge", s.routeAcknowledge)
+	mux.HandleFunc("/api/v1/budget-grants", s.routeBudgetGrants)
+	mux.HandleFunc("/api/v1/budget-grants/{id}", s.routeBudgetGrant)
 	mux.HandleFunc("/api/v1/reactions/{identifier}/{kind}/check", s.routeCheckNow)
 	mux.HandleFunc("/api/v1/events", s.routeEvents)
 	mux.HandleFunc("/api/v1/{identifier}", s.routeIssueDetail)

@@ -339,6 +339,7 @@ type fingerprintModelStore struct {
 	livePassLog
 	noUsageLimitHolds
 	reviewReconcileStore
+	budgetGrantStub
 	fingerprints map[string]*modelFingerprint
 	rows         map[string]map[string]struct{}
 

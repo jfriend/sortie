@@ -363,7 +363,7 @@ func TestBudgetHeldBody(t *testing.T) {
 			want: budgetLines(header,
 				"Ceiling: session budget (agent.max_sessions)",
 				"Sessions: 4 of 3",
-				"Raising agent.max_sessions raises this ceiling."),
+				"Raising agent.max_sessions, or adding a budget grant, raises this ceiling."),
 		},
 		{
 			name: "hold exhausted on both axes places Tokens before Sessions",
@@ -463,7 +463,7 @@ func TestBudgetHeldBody(t *testing.T) {
 				"Ceiling: session budget (agent.max_sessions)",
 				"Sessions: 4 of 3",
 				"Stopped in flight: 1 session",
-				"Raising agent.max_sessions raises this ceiling."),
+				"Raising agent.max_sessions, or adding a budget grant, raises this ceiling."),
 		},
 		{
 			name: "money hold with a complete figure places Estimated cost between Ceiling and Tokens",

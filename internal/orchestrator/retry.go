@@ -35,6 +35,7 @@ type RetryTimerStore interface {
 	storage.BudgetHoldNoticeStore
 	storage.StageHopStore
 	storage.IssueOutcomeStore
+	storage.BudgetGrantStore
 }
 
 // HandleRetryTimerParams holds the dependencies for [HandleRetryTimer]
@@ -393,6 +394,8 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	// axes reports the money budget, then the token budget. ExhaustedAt is taken from the
 	// announcement memory when it already knows this issue under the same
 	// reason, so a hold surviving a gap in candidacy keeps its onset time.
+	// grantView is filled by the gates below before blockBudget runs.
+	var grantView storage.IssueGrantView
 	blocked := false
 	blockBudget := func(reason string, usedSessions int, usage *storage.IssueTokenUsage) {
 		at := time.Now().UTC()
@@ -417,6 +420,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		if usage != nil {
 			entry.setTokenUsage(*usage)
 		}
+		applyGrantFields(entry, grantView)
 		state.BudgetExhausted[issueID] = entry
 		delete(state.Claimed, issueID)
 		recordBudgetPass(ctx, params.Store, issueID, entry, log)
@@ -461,18 +465,32 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	}
 
 	// Effort budget gate: release the claim if completed sessions have
-	// reached max_sessions. Runs before the tracker fetch.
+	// reached the effective session ceiling. Runs before the tracker fetch.
+	// A failed grant read uses the configured ceiling alone, so a missing
+	// read never treats a grant as spent budget.
+	if params.MaxSessions > 0 || params.MaxTokens > 0 || params.MaxCostUSD > 0 {
+		view, viewErr := params.Store.ActiveIssueGrants(ctx, issueID)
+		if viewErr != nil {
+			log.Warn("budget grant check failed, using the configured ceiling",
+				slog.Any("error", viewErr),
+			)
+		} else {
+			grantView = view
+		}
+	}
 	if params.MaxSessions > 0 {
 		count, countErr := params.Store.CountRunHistoryByIssue(ctx, issueID)
+		sessionLimit := storage.EffectiveSessions(params.MaxSessions, grantView.Sessions)
 		if countErr != nil {
 			log.Warn("effort budget check failed, proceeding with dispatch",
 				slog.Any("error", countErr),
 			)
-		} else if count >= params.MaxSessions {
+		} else if count >= sessionLimit {
 			log.Warn("effort budget exhausted, blocking re-dispatch",
 				slog.String("reason", budgetReasonSession),
 				slog.Int("count", count),
-				slog.Int("max_sessions", params.MaxSessions),
+				slog.Int("max_sessions", sessionLimit),
+				slog.Int("granted_sessions", grantView.Sessions),
 			)
 			blockBudget(budgetReasonSession, count, nil)
 		}
@@ -519,11 +537,12 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 			}
 			if params.MaxCostUSD > 0 {
 				used, status := pricing.IssueCost(recordedOf(usage), pricing.SessionCost{}, !usage.SpendIncomplete())
-				if pricing.CeilingReached(used, params.MaxCostUSD) {
+				costLimit := params.MaxCostUSD
+				if pricing.CeilingReached(used, costLimit) {
 					log.Warn("money budget exhausted, blocking re-dispatch",
 						slog.String("reason", budgetReasonMoney),
 						slog.Float64("used_usd", used),
-						slog.Float64("budget_usd", params.MaxCostUSD),
+						slog.Float64("budget_usd", costLimit),
 						slog.Int("used_sessions", usage.Sessions),
 						slog.Int("budget_sessions", params.MaxSessions),
 					)
@@ -534,7 +553,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 						state.BudgetExhausted[issueID].setMoneyUsage(usage)
 					}
 					if status != pricing.CostEstimated {
-						warnMoneyBudgetIncomplete(log, usage, params.MaxCostUSD)
+						warnMoneyBudgetIncomplete(log, usage, costLimit)
 					}
 				}
 			}

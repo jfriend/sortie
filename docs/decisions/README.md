@@ -54,3 +54,4 @@ This directory contains architecturally significant decisions for Sortie, docume
 | [0046](0046-let-operators-replace-notification-text-with-templates-over-a-versioned-variable-set.md) | Let Operators Replace Notification Text with Templates over a Versioned Variable Set | Accepted |
 | [0047](0047-scope-a-run-to-named-issues.md) | Scope a Run to Named Issues | Accepted |
 | [0048](0048-opt-in-issue-refinement-gate.md) | Opt-In Pre-Dispatch Issue Refinement Gate | Accepted |
+| [0049](0049-grant-one-issue-extra-budget.md) | Grant One Issue Extra Sessions | Accepted |

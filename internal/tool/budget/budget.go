@@ -9,6 +9,7 @@ import (
 
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/pricing"
+	"github.com/sortie-ai/sortie/internal/storage"
 	"github.com/sortie-ai/sortie/internal/tool/toolresult"
 )
 
@@ -54,6 +55,11 @@ type BudgetUsage struct {
 	// priced, so false makes UsedUSD a lower bound.
 	UsedUSD         float64
 	UsedUSDComplete bool
+
+	// GrantedSessions is the issue's active session grants. Zero leaves
+	// budget_sessions at the configured base. The money ceiling is never
+	// raised by a grant.
+	GrantedSessions int
 }
 
 // BudgetTool implements [domain.AgentTool] for the cost_budget tool.
@@ -76,6 +82,8 @@ type costBudgetResponse struct {
 	RemainingTokens    *int64 `json:"remaining_tokens"` // null when budget is unlimited.
 	UsedSessions       int    `json:"used_sessions"`
 	BudgetSessions     int    `json:"budget_sessions"`
+	BaseSessions       *int   `json:"base_sessions,omitempty"`
+	GrantedSessions    *int   `json:"granted_sessions,omitempty"`
 	UnmeasuredSessions int    `json:"unmeasured_sessions"`
 	UsedTokensComplete bool   `json:"used_tokens_complete"`
 
@@ -174,14 +182,20 @@ func (t *BudgetTool) Execute(ctx context.Context, _ json.RawMessage) (json.RawMe
 	usedTokensComplete := usage.UnmeasuredSessions == 0 && usage.UnaccountedTurns == 0 &&
 		t.runningDispatchID != "" && usage.RunningMeasured
 
+	sessionBudget := storage.EffectiveSessions(t.budgetSessions, usage.GrantedSessions)
 	response := costBudgetResponse{
 		UsedTokens:         usedTokens,
 		BudgetTokens:       int64(t.budgetTokens),
 		RemainingTokens:    remaining,
 		UsedSessions:       usage.CompletedSessions,
-		BudgetSessions:     t.budgetSessions,
+		BudgetSessions:     sessionBudget,
 		UnmeasuredSessions: usage.UnmeasuredSessions,
 		UsedTokensComplete: usedTokensComplete,
+	}
+	if usage.GrantedSessions > 0 && t.budgetSessions > 0 {
+		base, granted := t.budgetSessions, usage.GrantedSessions
+		response.BaseSessions = &base
+		response.GrantedSessions = &granted
 	}
 	if t.warningTokens > 0 {
 		warningTokens := int64(t.warningTokens)
@@ -190,7 +204,8 @@ func (t *BudgetTool) Execute(ctx context.Context, _ json.RawMessage) (json.RawMe
 		response.WarningReached = &warningReached
 	}
 	if t.budgetUSD > 0 {
-		budgetUSD, remainingUSD := t.budgetUSD, 0.0
+		budgetUSD := t.budgetUSD
+		remainingUSD := 0.0
 		if !pricing.CeilingReached(usage.UsedUSD, budgetUSD) {
 			remainingUSD = budgetUSD - usage.UsedUSD
 		}

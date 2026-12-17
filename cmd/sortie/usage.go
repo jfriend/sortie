@@ -17,6 +17,7 @@ Commands:
   validate                  Validate a workflow file without running it
   stats                     Summarize past runs: outcomes, duration, and cost
   mcp-server                Start the MCP stdio server for agent-to-orchestrator communication
+  grant                     Grant extra sessions to one issue
 
 Flags:
   -h, --help                Print this help message and quit
@@ -35,6 +36,8 @@ Run options:
   --log-format FORMAT       Log output format: text, json (default: text)
   --host ADDRESS            HTTP server bind address (default: 127.0.0.1)
   --port PORT               HTTP server port, 0 to disable (default: 7678)
+  --admin-grant-tokens-file PATH
+                            JSON file of admin grant token hashes; replaces SORTIE_ADMIN_GRANT_TOKENS
 
 Examples:
   sortie WORKFLOW.md                     Run orchestrator with a workflow
@@ -44,6 +47,7 @@ Examples:
                                  Run PROJ-1, including review and CI, then exit
   sortie validate --format json w.md     Check workflow syntax, output as JSON
   sortie stats --since 24h               Summarize the last 24 hours of runs
+  sortie grant add --issue PROJ-1 --sessions 2 --reason "one more pass" --approved-by alice
 
 Exit status:
   0   Shut down normally; with --once, each issue's last run succeeded or
@@ -129,6 +133,44 @@ Examples:
 `)
 }
 
+func printGrantHelp(w io.Writer) {
+	fmt.Fprint(w, //nolint:errcheck // help output write failure is unrecoverable
+		`Grant extra sessions to one issue.
+
+The command talks to a running sortie daemon. It does not open the
+database. Add and revoke send the admin token as a bearer and never
+print it. The daemon stores only the SHA-256 of that token. A grant
+does not raise agent.max_cost_usd. Add and revoke are accepted only
+from a loopback address.
+
+Usage:
+  sortie grant add --issue ID --sessions N --reason TEXT --approved-by NAME
+  sortie grant list [--issue ID]
+  sortie grant revoke GRANT-ID --reason TEXT --approved-by NAME
+
+Flags:
+  --issue ID            Issue id or identifier
+  --sessions N          Extra sessions (add)
+  --reason TEXT         Why the grant is added or revoked (required)
+  --approved-by NAME    Person who approved the grant or the revocation (required)
+  --base-url URL        Daemon base URL (default: http://127.0.0.1:7678, or SORTIE_URL)
+  --token-file PATH     File holding the admin token; overrides SORTIE_GRANT_TOKEN
+  --format FORMAT       Output format: json, text (default: json)
+
+The token is SORTIE_GRANT_TOKEN when --token-file is unset. A reason
+or an approver that is empty or only whitespace is refused before any
+request is sent.
+
+Global flags:
+  -h, --help            Print this help message and quit
+
+Examples:
+  sortie grant add --issue PROJ-1 --sessions 2 --reason "one more pass" --approved-by alice
+  sortie grant list --issue PROJ-1
+  sortie grant revoke 4 --reason "the extra pass landed" --approved-by alice
+`)
+}
+
 func printMCPServerHelp(w io.Writer) {
 	fmt.Fprint(w, //nolint:errcheck // help output write failure is unrecoverable
 		`Start the MCP stdio server for agent-to-orchestrator communication.
@@ -156,7 +198,7 @@ Global flags:
 // tokens and the POSIX "--" terminator stop the scan immediately.
 func interceptShortFlags(args []string) string {
 	for _, arg := range args {
-		if arg == "validate" || arg == "stats" || arg == "mcp-server" {
+		if arg == "validate" || arg == "stats" || arg == "mcp-server" || arg == "grant" {
 			return ""
 		}
 		if arg == "--" {
