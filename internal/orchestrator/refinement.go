@@ -197,6 +197,7 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 		return refinePlan{Action: refineStop}
 	}
 	settings = overlayRefineSettings(settings, gate.RefineAgent)
+	tmpl := refinementTemplate(gate.RefineAgent.Prompt)
 	now := time.Now().UTC().Format(time.RFC3339)
 	if err := o.store.PutRefinement(ctx, storage.RefinementRecord{
 		IssueID:   issue.ID,
@@ -210,7 +211,6 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 		o.metrics.IncRefinement("started")
 	}
 	posture := PostureReview
-	tmpl := refinementTemplate()
 	return refinePlan{
 		Action:     refineSession,
 		AgentKind:  kind,
@@ -598,6 +598,19 @@ func overlayRefineSettings(base AttemptSettings, agent config.RefineAgentConfig)
 	if agent.MaxCostUSD > 0 {
 		pt["max_budget_usd"] = agent.MaxCostUSD
 	}
+	// A non-nil list replaces the kind's launch arguments whole. The
+	// elements stay []any, which is the shape the settings check reads.
+	// The model is not copied into the list: on agent-client-protocol the
+	// model is the session option the runtime must confirm, and args are
+	// only the launch. Writing the model into both would make the two
+	// disagree and fail that confirmation.
+	if agent.Args != nil {
+		args := make([]any, len(agent.Args))
+		for i, arg := range agent.Args {
+			args[i] = arg
+		}
+		pt["args"] = args
+	}
 	switch agent.Kind {
 	case "claude-code":
 		maps.Copy(pt, refineClaudeToolPolicy)
@@ -606,6 +619,7 @@ func overlayRefineSettings(base AttemptSettings, agent config.RefineAgentConfig)
 		delete(pt, "mcp_config")
 	case "agent-client-protocol":
 		pt["permissions"] = "deny-all"
+		delete(pt, "mcp_config")
 	}
 	settings.Passthrough = pt
 	settings.RuleName = ""
@@ -641,13 +655,13 @@ func (o *Orchestrator) sanitizeRefinementOutput(spec string, log *slog.Logger) s
 	return cleaned
 }
 
-const refinementPromptBody = `You turn a tracker issue into a spec a builder can implement without guessing. You do not write code, open pull requests, or push. The refined spec must not tell the builder how to manage branches or history. Do not tell it to rebase, force-push, reset, squash, or rewrite history. When the work needs the latest main, say to merge origin/main into the branch.
+const refinementPromptBody = `You turn a tracker issue into a spec a builder can implement without guessing. You do not write code, open pull requests, or push. The refined spec must not tell the builder how to manage branches or history. Do not tell it to rebase, force-push, reset, squash, or rewrite history. When the work needs the latest base, say to merge origin/{{ .base_branch }} into the branch.
 
 Issue: {{ .issue.title }}
 
 {{ .issue.description }}
 
-Your working directory holds a read-only checkout of the repository, cut from the default branch. You can search and read it with Grep, Glob, and Read. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so, and do not describe code you have not read. You have a limited number of turns, so search with Grep and Glob first, read only the files that matter, and write your answer before you run out.
+Your working directory holds a read-only checkout of the repository, cut from the default branch. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so, and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
 
 Use the checkout to ground the spec. Verify that every path, function, and type you name exists. Find the existing behaviour in the touched code that must stay intact. Find the production entry point that new tests must exercise.
 
@@ -675,8 +689,8 @@ REFINED_SPEC
 - what the builder must not refactor, add, or over-engineer, such as extra retries, wrappers, configuration, or unrelated abstractions
 
 ## Test plan
-- only commands that run inside the Sortie sandbox, such as go test, go vet, or the repository's own make targets, with the package or test name
-- acceptance criteria and this test plan must never depend on a shared runner, a production host, or any environment the sandbox cannot reach
+- only commands that run in a normal local check of this repository, such as its test runner, its static checks, or its own make targets, with the package or test name
+- acceptance criteria and this test plan must never depend on a shared runner, a production host, or any environment the local check cannot reach
 - if a check can only run on a shared runner or in production, list it under a separate heading, ## Post-merge checks (informational), and keep it out of the acceptance criteria and the test plan
 
 OPEN_QUESTION
@@ -684,8 +698,27 @@ OPEN_QUESTION
 
 Write the spec as settled instructions. It is scored again after you answer, and the words TBD, TODO, FIXME, unclear, and decide, or question marks, count as open questions. If the issue text and the code are enough to fill every section, write REFINED_SPEC. Otherwise write OPEN_QUESTION and do not guess.`
 
-func refinementTemplate() *prompt.Template {
-	tmpl, err := prompt.Parse(refinementPromptBody, "refinement", 0)
+// refinementRenderOptions supplies base_branch to the refinement prompt.
+// Other templates do not receive the key.
+func refinementRenderOptions(cfg config.ServiceConfig, templateID string) []prompt.RenderOption {
+	if templateID != refinementTemplateID {
+		return nil
+	}
+	branch := strings.TrimSpace(cfg.Readiness.Gate.BaseBranch)
+	if branch == "" {
+		branch = config.DefaultBaseBranch
+	}
+	return []prompt.RenderOption{prompt.WithBaseBranch(branch)}
+}
+
+func refinementTemplate(body string) *prompt.Template {
+	source := "refinement"
+	if strings.TrimSpace(body) == "" {
+		body = refinementPromptBody
+	} else {
+		source = "readiness.gate.refine_agent.prompt"
+	}
+	tmpl, err := prompt.Parse(body, source, 0)
 	if err != nil {
 		panic("refinement prompt: " + err.Error())
 	}

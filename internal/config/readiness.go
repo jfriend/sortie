@@ -1,11 +1,16 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"math"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/prompt"
 )
 
 // ReadinessConfig is the report-only issue readiness check, plus the
@@ -34,16 +39,26 @@ type ReadinessGate struct {
 	// scratch directory. On by default; it does nothing when the workflow
 	// has no after_create hook.
 	RefineCheckout bool
+
+	// BaseBranch is the branch the refinement prompt tells the builder to
+	// merge, rendered as {{ .base_branch }}. Default is [DefaultBaseBranch].
+	BaseBranch string
 }
 
 // RefineAgentConfig is the agent that runs the one refinement pass.
 // Kind is required when the gate is enabled. Model empty uses the
 // kind's own model. MaxTurns and MaxCostUSD bound that one session.
+// Args, when non-nil, replaces that kind's launch arguments for the
+// one session. Prompt is the template body; empty uses the built-in
+// prompt. Before [ResolveReadinessGate], Prompt holds the configured
+// value, which may still be a file path.
 type RefineAgentConfig struct {
 	Kind       string
 	Model      string
+	Args       []string
 	MaxTurns   int
 	MaxCostUSD float64
+	Prompt     string
 }
 
 // Gate trigger values. TriggerBorderline also holds not_ready.
@@ -54,6 +69,10 @@ const (
 
 // DefaultParkLabel is the label added when a gated issue stays undispatched.
 const DefaultParkLabel = "needs-input"
+
+// DefaultBaseBranch is the branch named by the refinement prompt when
+// readiness.gate.base_branch is absent.
+const DefaultBaseBranch = "main"
 
 // ReadinessThresholds are the score cutoffs. A score at or above Ready
 // is ready. A score at or above Borderline and below Ready is
@@ -125,6 +144,7 @@ func DefaultReadinessGate() ReadinessGate {
 		ParkLabel: DefaultParkLabel,
 
 		RefineCheckout: true,
+		BaseBranch:     DefaultBaseBranch,
 	}
 }
 
@@ -207,7 +227,7 @@ func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
 	if !ok {
 		return &ConfigError{Field: "readiness.gate", Message: fmt.Sprintf("expected map, got %T", v)}
 	}
-	if err := rejectUnknownKeys("readiness.gate", g, "enabled", "lanes", "trigger", "park_label", "refine_checkout", "refine_agent"); err != nil {
+	if err := rejectUnknownKeys("readiness.gate", g, "enabled", "lanes", "trigger", "park_label", "refine_checkout", "base_branch", "refine_agent"); err != nil {
 		return err
 	}
 	enabled, err := boolField(g, "enabled", "readiness.gate.enabled", false)
@@ -246,6 +266,18 @@ func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
 	if err != nil {
 		return err
 	}
+	branch := cfg.Gate.BaseBranch
+	if raw, ok := g["base_branch"]; ok && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return &ConfigError{Field: "readiness.gate.base_branch", Message: fmt.Sprintf("expected string, got %T", raw)}
+		}
+		s = strings.TrimSpace(s)
+		if s == "" || strings.ContainsAny(s, " \t\r\n") {
+			return &ConfigError{Field: "readiness.gate.base_branch", Message: "must be a branch name without spaces"}
+		}
+		branch = s
+	}
 	agent, err := fillRefineAgent(g)
 	if err != nil {
 		return err
@@ -269,6 +301,7 @@ func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
 		RefineAgent: agent,
 
 		RefineCheckout: checkout,
+		BaseBranch:     branch,
 	}
 	return nil
 }
@@ -282,7 +315,7 @@ func fillRefineAgent(parent map[string]any) (RefineAgentConfig, error) {
 	if !ok {
 		return RefineAgentConfig{}, &ConfigError{Field: "readiness.gate.refine_agent", Message: fmt.Sprintf("expected map, got %T", v)}
 	}
-	if err := rejectUnknownKeys("readiness.gate.refine_agent", m, "kind", "model", "max_turns", "max_cost_usd"); err != nil {
+	if err := rejectUnknownKeys("readiness.gate.refine_agent", m, "kind", "model", "args", "max_turns", "max_cost_usd", "prompt"); err != nil {
 		return RefineAgentConfig{}, err
 	}
 	kind, err := optionalString(m, "kind", "readiness.gate.refine_agent.kind")
@@ -290,6 +323,10 @@ func fillRefineAgent(parent map[string]any) (RefineAgentConfig, error) {
 		return RefineAgentConfig{}, err
 	}
 	model, err := optionalString(m, "model", "readiness.gate.refine_agent.model")
+	if err != nil {
+		return RefineAgentConfig{}, err
+	}
+	args, err := stringListField(m, "args", "readiness.gate.refine_agent.args")
 	if err != nil {
 		return RefineAgentConfig{}, err
 	}
@@ -304,7 +341,119 @@ func fillRefineAgent(parent map[string]any) (RefineAgentConfig, error) {
 	if _, set := m["max_cost_usd"]; set && m["max_cost_usd"] != nil && cost == 0 {
 		return RefineAgentConfig{}, &ConfigError{Field: "readiness.gate.refine_agent.max_cost_usd", Message: "must be greater than 0"}
 	}
-	return RefineAgentConfig{Kind: kind, Model: model, MaxTurns: turns, MaxCostUSD: cost}, nil
+	promptText, err := optionalString(m, "prompt", "readiness.gate.refine_agent.prompt")
+	if err != nil {
+		return RefineAgentConfig{}, err
+	}
+	if _, set := m["prompt"]; set && m["prompt"] != nil && promptText == "" {
+		return RefineAgentConfig{}, &ConfigError{Field: "readiness.gate.refine_agent.prompt", Message: "must not be empty"}
+	}
+	return RefineAgentConfig{Kind: kind, Model: model, Args: args, MaxTurns: turns, MaxCostUSD: cost, Prompt: promptText}, nil
+}
+
+// ResolveReadinessGate finishes the gate after the workflow directory
+// and the agent-kind probe are known. A non-empty kind the probe does
+// not recognize is an error. A nil probe accepts every kind, the same
+// rule as dispatch validation. prompt is either template text or a
+// path relative to workflowDir; a path is read and both forms are
+// parsed with the prompt engine. The built-in prompt is left empty.
+func ResolveReadinessGate(gate *ReadinessGate, workflowDir string, kindKnown func(string) bool) error {
+	if gate == nil {
+		return nil
+	}
+	if err := validateRefineKind(gate.RefineAgent.Kind, kindKnown); err != nil {
+		return err
+	}
+	// A prompt path is checked against the canonical workflow directory.
+	// On Windows the caller path can be an 8.3 short name while the file
+	// resolves to the long name, and the containment check would then
+	// reject a file that is inside the tree.
+	dir := workflowDir
+	if gate.RefineAgent.Prompt != "" && isRefinePromptPath(gate.RefineAgent.Prompt) {
+		resolved, err := resolveWorkflowDir(workflowDir)
+		if err != nil {
+			return &ConfigError{Field: refinePromptField, Message: fmt.Sprintf("cannot resolve workflow directory: %v", err)}
+		}
+		dir = resolved
+	}
+	body, err := resolveRefinePrompt(gate.RefineAgent.Prompt, dir)
+	if err != nil {
+		return err
+	}
+	gate.RefineAgent.Prompt = body
+	return nil
+}
+
+func validateRefineKind(kind string, known func(string) bool) error {
+	if strings.TrimSpace(kind) == "" || known == nil {
+		return nil
+	}
+	if known(kind) {
+		return nil
+	}
+	return &ConfigError{
+		Field:   "readiness.gate.refine_agent.kind",
+		Message: fmt.Sprintf("unknown agent kind %q", kind),
+	}
+}
+
+const refinePromptField = "readiness.gate.refine_agent.prompt"
+
+// resolveRefinePrompt returns the template body for a configured prompt.
+// Empty stays empty, which selects the built-in prompt. A value with no
+// spaces, newlines, or template action is a path, resolved like a
+// dispatch template. Anything else is the template text.
+func resolveRefinePrompt(raw, workflowDir string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if !isRefinePromptPath(raw) {
+		if err := compileRefinePrompt(raw, refinePromptField); err != nil {
+			return "", err
+		}
+		return raw, nil
+	}
+	resolved, err := resolveTemplatePath(raw, workflowDir, refinePromptField)
+	if err != nil {
+		return "", err
+	}
+	body, err := os.ReadFile(resolved) //nolint:gosec // path was resolved under the workflow directory
+	if err != nil {
+		return "", &ConfigError{Field: refinePromptField, Message: fmt.Sprintf("cannot read template: %v", err)}
+	}
+	body = bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
+	if refinePromptHasFrontMatter(body) {
+		return "", &ConfigError{Field: refinePromptField, Message: "prompt file must not carry front matter"}
+	}
+	text := string(body)
+	if strings.TrimSpace(text) == "" {
+		return "", &ConfigError{Field: refinePromptField, Message: "must not be empty"}
+	}
+	if err := compileRefinePrompt(text, resolved); err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
+func isRefinePromptPath(raw string) bool {
+	return !strings.ContainsAny(raw, " \t\r\n") && !strings.Contains(raw, "{{")
+}
+
+func refinePromptHasFrontMatter(b []byte) bool {
+	trimmed := bytes.TrimLeft(b, " \t\r\n")
+	return bytes.HasPrefix(trimmed, []byte("---"))
+}
+
+func compileRefinePrompt(body, source string) error {
+	tmpl, err := prompt.Parse(body, source, 0)
+	if err != nil {
+		return &ConfigError{Field: refinePromptField, Message: err.Error()}
+	}
+	issue := domain.Issue{Title: "t", Description: "d"}
+	if _, err := tmpl.Render(issue.ToTemplateMap(), nil, prompt.RunContext{TurnNumber: 1, MaxTurns: 1}, prompt.WithBaseBranch(DefaultBaseBranch)); err != nil {
+		return &ConfigError{Field: refinePromptField, Message: err.Error()}
+	}
+	return nil
 }
 
 func optionalString(m map[string]any, key, field string) (string, error) {

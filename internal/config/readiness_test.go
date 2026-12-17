@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -194,5 +196,133 @@ func TestReadinessGateRefineCheckout(t *testing.T) {
 	}
 	if _, err := build(map[string]any{"refine_checkout": "yes"}); err == nil || !strings.Contains(err.Error(), "readiness.gate.refine_checkout") {
 		t.Errorf("a non-bool refine_checkout error = %v", err)
+	}
+}
+
+func TestRefineAgentPromptAndArgs(t *testing.T) {
+	t.Parallel()
+
+	known := func(kind string) bool { return kind == "claude-code" || kind == "agent-client-protocol" }
+
+	t.Run("inline prompt and args", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := NewServiceConfig(map[string]any{"readiness": map[string]any{"gate": map[string]any{
+			"base_branch": "release/2.0",
+			"refine_agent": map[string]any{
+				"kind":   "claude-code",
+				"args":   []any{"--deny-tool", "shell"},
+				"prompt": "Refine {{ .issue.title }} on {{ .base_branch }}\n",
+			},
+		}}})
+		if err != nil {
+			t.Fatalf("NewServiceConfig: %v", err)
+		}
+		if cfg.Readiness.Gate.BaseBranch != "release/2.0" {
+			t.Fatalf("base branch = %q", cfg.Readiness.Gate.BaseBranch)
+		}
+		gate := cfg.Readiness.Gate
+		if err := ResolveReadinessGate(&gate, t.TempDir(), known); err != nil {
+			t.Fatalf("ResolveReadinessGate: %v", err)
+		}
+		if gate.RefineAgent.Prompt != "Refine {{ .issue.title }} on {{ .base_branch }}" {
+			t.Fatalf("prompt = %q", gate.RefineAgent.Prompt)
+		}
+		if len(gate.RefineAgent.Args) != 2 || gate.RefineAgent.Args[0] != "--deny-tool" || gate.RefineAgent.Args[1] != "shell" {
+			t.Fatalf("args = %#v", gate.RefineAgent.Args)
+		}
+	})
+
+	t.Run("prompt file", func(t *testing.T) {
+		t.Parallel()
+		dir := mkDispatchDir(t)
+		body := "File prompt for {{ .issue.title }} on {{ .base_branch }}\n"
+		if err := os.WriteFile(filepath.Join(dir, "refine.md"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := NewServiceConfig(map[string]any{"readiness": map[string]any{"gate": map[string]any{
+			"refine_agent": map[string]any{"prompt": "refine.md"},
+		}}})
+		if err != nil {
+			t.Fatalf("NewServiceConfig: %v", err)
+		}
+		gate := cfg.Readiness.Gate
+		if err := ResolveReadinessGate(&gate, dir, known); err != nil {
+			t.Fatalf("ResolveReadinessGate: %v", err)
+		}
+		if gate.RefineAgent.Prompt != body {
+			t.Fatalf("prompt = %q, want the file body", gate.RefineAgent.Prompt)
+		}
+		if gate.BaseBranch != DefaultBaseBranch {
+			t.Fatalf("base branch = %q, want %q", gate.BaseBranch, DefaultBaseBranch)
+		}
+	})
+
+	t.Run("default prompt stays empty", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := NewServiceConfig(map[string]any{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gate := cfg.Readiness.Gate
+		if err := ResolveReadinessGate(&gate, t.TempDir(), known); err != nil {
+			t.Fatal(err)
+		}
+		if gate.RefineAgent.Prompt != "" || gate.BaseBranch != DefaultBaseBranch {
+			t.Fatalf("gate = %+v, want the built-in prompt and the default branch", gate)
+		}
+	})
+}
+
+func TestRefineAgentPromptAndKindErrors(t *testing.T) {
+	t.Parallel()
+
+	known := func(kind string) bool { return kind == "claude-code" }
+
+	dir := mkDispatchDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "broken.md"), []byte("Hello {{ .not_a_field }}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "front.md"), []byte("---\ntitle: x\n---\nHi {{ .issue.title }}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name      string
+		raw       map[string]any
+		wantField string
+		resolve   bool
+	}{
+		{name: "prompt not a string", raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"prompt": 1}}}}, wantField: "readiness.gate.refine_agent.prompt"},
+		{name: "empty prompt", raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"prompt": "  "}}}}, wantField: "readiness.gate.refine_agent.prompt"},
+		{name: "args not a list", raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"args": "--x"}}}}, wantField: "readiness.gate.refine_agent.args"},
+		{name: "empty arg", raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"args": []any{"--x", ""}}}}}, wantField: "readiness.gate.refine_agent.args[1]"},
+		{name: "base branch blank", raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"base_branch": "  "}}}, wantField: "readiness.gate.base_branch"},
+		{name: "base branch has a space", raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"base_branch": "release 2"}}}, wantField: "readiness.gate.base_branch"},
+		{name: "unknown prompt key", raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"system": "x"}}}}, wantField: "readiness.gate.refine_agent.system"},
+		{name: "inline prompt does not parse", resolve: true, raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"prompt": "Hello {{ .not_a_field }}"}}}}, wantField: "readiness.gate.refine_agent.prompt"},
+		{name: "prompt file missing", resolve: true, raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"prompt": "missing.md"}}}}, wantField: "readiness.gate.refine_agent.prompt"},
+		{name: "prompt path is absolute", resolve: true, raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"prompt": "/tmp/refine.md"}}}}, wantField: "readiness.gate.refine_agent.prompt"},
+		{name: "prompt file has an unknown field", resolve: true, raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"prompt": "broken.md"}}}}, wantField: "readiness.gate.refine_agent.prompt"},
+		{name: "prompt file has front matter", resolve: true, raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"prompt": "front.md"}}}}, wantField: "readiness.gate.refine_agent.prompt"},
+		{name: "unknown kind", resolve: true, raw: map[string]any{"readiness": map[string]any{"gate": map[string]any{"refine_agent": map[string]any{"kind": "not-an-agent"}}}}, wantField: "readiness.gate.refine_agent.kind"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := NewServiceConfig(tt.raw)
+			if !tt.resolve {
+				assertConfigErrorField(t, err, tt.wantField)
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewServiceConfig: %v", err)
+			}
+			gate := cfg.Readiness.Gate
+			err = ResolveReadinessGate(&gate, dir, known)
+			assertConfigErrorField(t, err, tt.wantField)
+			if tt.name == "unknown kind" && (err == nil || !strings.Contains(err.Error(), `unknown agent kind "not-an-agent"`)) {
+				t.Errorf("error = %v, want the unknown kind named", err)
+			}
+		})
 	}
 }

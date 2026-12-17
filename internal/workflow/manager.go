@@ -558,6 +558,9 @@ func (m *Manager) loadPipeline(wf Workflow) (config.ServiceConfig, *prompt.Templ
 	if err != nil {
 		return config.ServiceConfig{}, nil, nil, nil, err
 	}
+	if err := config.ResolveReadinessGate(&cfg.Readiness.Gate, filepath.Dir(m.path), probe); err != nil {
+		return config.ServiceConfig{}, nil, nil, nil, err
+	}
 	cfg.SetDispatch(dispatchCfg)
 	if err := config.ValidateNextRequiresHandoff(dispatchCfg, cfg.Tracker.HandoffState); err != nil {
 		return config.ServiceConfig{}, nil, nil, nil, err

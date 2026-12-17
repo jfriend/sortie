@@ -2047,30 +2047,34 @@ readiness: # optional; every key is optional
       patterns: []
   # gate:                     # off unless enabled and lanes is non-empty
   #   enabled: false
-  #   lanes: []               # rule names, or match labels such as lane:dsh
+  #   lanes: []               # rule names, or match labels such as lane:auto
   #   trigger: not_ready      # or borderline, which also holds not_ready
   #   park_label: needs-input
+  #   base_branch: main       # rendered in the prompt as origin/{{ .base_branch }}
   #   refine_agent:
-  #     kind: claude-code
+  #     kind: claude-code     # a registered agent kind
   #     model: strong-model
+  #     args: []              # replaces the kind's launch arguments
   #     max_turns: 4
   #     max_cost_usd: 2
+  #     prompt: prompts/refine.md  # inline text or a path; absent uses the built-in prompt
 ```
 
-Rule names cannot contain a colon. To arm the gate for the issues a `lane:dsh` label selects, name the rule `dsh`, match that label, and list the label in `lanes`:
+Rule names cannot contain a colon. To arm the gate for the issues a `lane:auto` label selects, name the rule `auto`, match that label, and list the label in `lanes`:
 
 ```yaml
 # dispatch:
 #   rules:
-#     - name: dsh
+#     - name: auto
 #       match:
-#         labels: ["lane:dsh"]
+#         labels: ["lane:auto"]
 # readiness:
 #   gate:
 #     enabled: true
-#     lanes: ["lane:dsh"]
+#     lanes: ["lane:auto"]
 #     trigger: not_ready
 #     park_label: needs-input
+#     base_branch: main
 #     refine_agent:
 #       kind: claude-code
 #       model: strong-model
@@ -2110,7 +2114,9 @@ The session's tokens and cost count toward the issue and global caps, and the ru
 
 The session returns either a refined spec or an open question. The spec is one comment. It starts with `<!-- sortie:refined-spec -->` and the heading `Refined spec (added by Sortie refinement, original issue unchanged)`. The issue title and body are not edited. The comment feed keeps that comment, and a later prompt includes it. The score on the next dispatch reads the body plus the spec, and it skips the readiness comment and the park comment.
 
-The prompt forbids telling the builder how to manage branches or history. It says to merge `origin/main` into the branch when the work needs the latest main. Before the spec is posted, stored, re-scored, or placed in a prompt, a line that says to rebase (`rebase`, `rebasing`, or `git rebase`), force-push (`push --force`, `push -f`, `--force-with-lease`, `force-push`, or `force push`), `reset --hard`, or squash history is removed, including inside a code fence, and replaced with a note to merge `origin/main` instead. Past-tense prose such as "rebased" stays, and a word such as `database` stays. The removal is an info log, `refinement output sanitized`, with a count, and a `sortie_refinement_sanitized_total` sample. No configuration key and no migration. See `docs/decisions/0048-opt-in-issue-refinement-gate.md`.
+`refine_agent.prompt` replaces the built-in prompt. A value with no spaces and no `{{` is a path relative to the workflow file, with the same rules as a dispatch template: it must be a regular file inside the workflow directory, and it must not carry front matter. Any other value is the template text. Both forms are parsed when the workflow loads, and a syntax error or an unknown variable fails the load. The template receives the same variables as any other prompt, plus `base_branch`. Absent, the session uses the built-in prompt, which names no language and no particular tools. `refine_agent.args`, when set, replaces the kind's launch arguments for the session. An absent key inherits them. An empty list clears them. On `agent-client-protocol`, `model` is the session option the runtime must confirm and is not copied into `args`. A model that runtime lists and does not confirm fails the session start. A runtime that lists no model option takes its model from `args`. `refine_agent.kind` must name a registered agent kind. An unknown kind fails the load on the field `readiness.gate.refine_agent.kind`. A load with no agent-kind probe accepts any kind, and startup wires the probe to the registry.
+
+The prompt forbids telling the builder how to manage branches or history. It says to merge `origin/<base_branch>` into the branch when the work needs the latest base. `readiness.gate.base_branch` is that branch, default `main`. Before the spec is posted, stored, re-scored, or placed in a prompt, a line that says to rebase (`rebase`, `rebasing`, or `git rebase`), force-push (`push --force`, `push -f`, `--force-with-lease`, `force-push`, or `force push`), `reset --hard`, or squash history is removed, including inside a code fence, and replaced with a note to merge `origin/main` instead. Past-tense prose such as "rebased" stays, and a word such as `database` stays. The removal is an info log, `refinement output sanitized`, with a count, and a `sortie_refinement_sanitized_total` sample. No configuration key and no migration. See `docs/decisions/0048-opt-in-issue-refinement-gate.md`.
 
 An open question, a failed session, or a spec that is still triggering adds `park_label` (default `needs-input`) and one comment that says what is missing. Sortie does not dispatch that issue while it carries the label. When a person removes the label, the gate is released: the row status becomes `released`, the counter records `released` once, and later dispatches score and comment as report-only and go to the lane agent. The score does not park the issue again, and Sortie does not run a second refinement. One issue is refined at most once. The row survives a restart. A pass that did not finish is parked and is not started again. A refined spec that has not been parked yet is still parked on the next poll when the score still triggers.
 
@@ -2136,6 +2142,10 @@ GitHub and the file tracker edit the comment in place. A tracker that cannot edi
 - `readiness.gate.lanes` is not a list of non-empty strings.
 - `readiness.gate.trigger` is not `not_ready` or `borderline`.
 - `readiness.gate.park_label` is empty.
+- `readiness.gate.base_branch` is empty or contains spaces.
+- `readiness.gate.refine_agent.kind` is not a registered agent kind. A load with no agent-kind probe does not apply this check.
+- `readiness.gate.refine_agent.args` is not a list of non-empty strings.
+- `readiness.gate.refine_agent.prompt` is empty, is not template text or a readable template file, carries front matter, leaves the workflow directory, or does not parse.
 - `readiness.gate.enabled` is true and `refine_agent.kind` is empty, or `max_turns` or `max_cost_usd` is not greater than 0.
 
 An absent, null, or empty `readiness` takes every default. A reload applies at the next dispatch (see [per-field reload behavior](#72-per-field-reload-behavior)).
@@ -6570,12 +6580,15 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `readiness.thresholds.borderline`       | number           | `2.5`                        | _(none)_                                        | Score at or above this and below ready is borderline |
 | `readiness.criteria.*`                  | see [§2.13](#213-readiness-report-only-issue-readiness) | built-in checks | _(none)_                         | Extra headings, patterns, markers, and scope limits; additions, not replacements |
 | `readiness.gate.enabled`                | boolean          | `false`                      | _(none)_                                        | Arms the refinement gate; `false` or an empty `lanes` leaves every lane report-only |
-| `readiness.gate.lanes`                  | `[string]`       | `[]` (empty)                 | _(none)_                                        | Rule names or match labels the gate holds, such as `lane:dsh` |
+| `readiness.gate.lanes`                  | `[string]`       | `[]` (empty)                 | _(none)_                                        | Rule names or match labels the gate holds, such as `lane:auto` |
 | `readiness.gate.trigger`                | string           | `not_ready`                  | _(none)_                                        | `not_ready`, or `borderline` (which also holds `not_ready`) |
 | `readiness.gate.park_label`             | string           | `needs-input`                | _(none)_                                        | Label added when the one pass does not leave the issue dispatchable |
+| `readiness.gate.base_branch`            | string           | `main`                       | _(none)_                                        | Branch the refinement prompt names as `origin/{{ .base_branch }}`; no spaces |
 | `readiness.gate.refine_checkout` | boolean | `true` | _(none)_ | Run `hooks.after_create` in the refinement scratch directory so the session has a read-only checkout; `false` leaves it empty |
-| `readiness.gate.refine_agent.kind`      | string           | _(empty)_                    | _(none)_                                        | Agent kind of the one refinement session; required when the gate is enabled |
-| `readiness.gate.refine_agent.model`     | string           | _(empty)_                    | _(none)_                                        | Model for that session; empty uses the kind's own model |
+| `readiness.gate.refine_agent.kind`      | string           | _(empty)_                    | _(none)_                                        | Agent kind of the one refinement session; required when the gate is enabled; must be a registered kind when the load has a probe |
+| `readiness.gate.refine_agent.model`     | string           | _(empty)_                    | _(none)_                                        | Model for that session; empty uses the kind's own model. On `agent-client-protocol` the runtime must confirm it, and it is not copied into `args` |
+| `readiness.gate.refine_agent.args`      | `[string]`       | _(absent)_                   | _(none)_                                        | Launch arguments for that session; replaces the kind's list; an empty list clears it; elements must be non-empty |
+| `readiness.gate.refine_agent.prompt`    | string           | _(empty)_                    | _(none)_                                        | Inline template text, or a path relative to the workflow file; empty uses the built-in prompt |
 | `readiness.gate.refine_agent.max_turns` | integer          | _(empty)_                    | _(none)_                                        | Turn limit of that session; required and greater than 0 when the gate is enabled |
 | `readiness.gate.refine_agent.max_cost_usd` | number        | _(empty)_                    | _(none)_                                        | Money budget of that session; required and greater than 0 when the gate is enabled |
 | **Extensions**                          |                  |                              |                                          |                                                                                        |

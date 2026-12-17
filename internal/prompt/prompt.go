@@ -270,6 +270,15 @@ func WithCommentFeed(cf CommentFeedContext) RenderOption {
 	}
 }
 
+// WithBaseBranch returns a [RenderOption] that sets the "base_branch"
+// template variable. The refinement prompt uses it; other templates do
+// not receive the key unless a caller passes this option.
+func WithBaseBranch(branch string) RenderOption {
+	return func(m map[string]any) {
+		m["base_branch"] = branch
+	}
+}
+
 // Render executes the template with the given inputs and returns the
 // rendered prompt string. The data map contains the top-level keys
 // "issue", "attempt", "run", "stage", "park", and "comment_feed", plus every key in [continuationKeys]
