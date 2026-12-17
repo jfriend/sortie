@@ -143,7 +143,7 @@ func TestRunReactionTriage_RuleName(t *testing.T) {
 		}
 		var found string
 		seen := false
-		for _, line := range strings.Split(strings.ReplaceAll(string(envRaw), "\r\n", "\n"), "\n") {
+		for line := range strings.SplitSeq(strings.ReplaceAll(string(envRaw), "\r\n", "\n"), "\n") {
 			if v, ok := strings.CutPrefix(line, "SORTIE_RULE_NAME="); ok {
 				found, seen = v, true
 			}
