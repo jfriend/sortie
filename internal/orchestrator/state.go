@@ -581,6 +581,7 @@ var reactionKinds = map[string]reactionKindSpec{
 	ReactionKindLabelReview:     {"label_commands", false, countsNoAttempts, neverEscalates},
 	ReactionKindLabelFix:        {"label_commands", false, countsNoAttempts, neverEscalates},
 	ReactionKindMergeCompletion: {"merge_completion", false, countsAttempts, escalates},
+	ReactionKindPRRepair:        {PRRepairConfigKey, false, countsNoAttempts, neverEscalates},
 }
 
 // EscalatingReactionKinds returns the registered reaction kinds whose pass

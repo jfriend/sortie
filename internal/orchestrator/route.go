@@ -255,7 +255,7 @@ func retrySelection(cfg config.ServiceConfig, templateHeld func(id string) bool,
 // review, or bot-review follow-up or ruleName is not a stage rule.
 func reactionLaneSelection(dispatch config.DispatchConfig, issue domain.Issue, reactionKind, ruleName, defaultAgentKind string) (DispatchResolution, bool) {
 	switch reactionKind {
-	case ReactionKindCI, ReactionKindReview, ReactionKindBotReview:
+	case ReactionKindCI, ReactionKindReview, ReactionKindBotReview, ReactionKindPRRepair:
 	default:
 		return DispatchResolution{}, false
 	}

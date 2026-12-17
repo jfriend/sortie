@@ -25,6 +25,7 @@ var continuationKeys = []continuationKey{
 	{name: "merge_conflict", builtin: builtinPrompt("resolving the merge conflicts", mergeConflictFirstTurn)},
 	{name: "label_review", builtin: builtinPrompt("reviewing the pull request", labelReviewFirstTurn)},
 	{name: "label_fix", builtin: builtinPrompt("fixing the pull request", labelFixFirstTurn)},
+	{name: "pr_repair", builtin: builtinPrompt("repairing the pull request", prRepairFirstTurn)},
 }
 
 // builtinTemplates holds the parsed built-in prompt of every continuation
@@ -116,6 +117,29 @@ Do not start other work.`
 4. Signal the outcome as described below.
 
 This workspace holds no checkout of the repository. Do not modify the branch and do not push.`
+
+	prRepairFirstTurn = `## Repair the stalled pull request
+
+This is automatic repair round {{ .pr_repair.round }} of {{ .pr_repair.max_rounds }} for pull request {{ .pr_repair.pr_number }} of {{ .issue.identifier }} ({{ .issue.title }}), on branch {{ .pr_repair.branch }} (head {{ .pr_repair.head_sha }}). It was handed off, then stalled: {{ .pr_repair.reasons }}.
+{{ if .pr_repair.failing_checks }}
+Failing checks:
+{{ range .pr_repair.failing_checks }}
+- {{ .name }}: {{ .conclusion }}
+{{- end }}
+{{ end }}
+These steps override any earlier instruction to stop or ask when a merge conflicts:
+
+- Fetch origin and merge origin/{{ .pr_repair.base }} into {{ .pr_repair.branch }} with git merge. Never rebase and never force-push.
+- Resolve every conflict, keeping both the intent of the pull request and the changes on {{ .pr_repair.base }}.
+{{- if .pr_repair.migration_dirs }}
+- Migrations live in {{ .pr_repair.migration_dirs }}. If a migration this pull request adds shares its number with one on origin/{{ .pr_repair.base }}, or its number is not above the highest one there in the same directory, renumber it to the next free number above the highest on origin/{{ .pr_repair.base }} in that directory and update every reference to the old name.
+{{- end }}
+- Find the cause of each failing check, then rerun the failing tests and the tests for what you touched until they pass.
+- Commit and push new commits to {{ .pr_repair.branch }}. Do not open another pull request, do not arm auto-merge, and do not merge.
+{{ if .pr_repair.instructions }}
+{{ .pr_repair.instructions }}
+{{ end }}
+Do not start other work. When you are done, signal the outcome as described below.`
 
 	labelFixFirstTurn = `## Fix this pull request
 

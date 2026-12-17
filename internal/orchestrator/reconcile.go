@@ -147,6 +147,9 @@ type ReconcileParams struct {
 	// reactions.merge_conflicts.watch_window_ms.
 	MergeConflictPendingTTL time.Duration
 
+	// PRRepair is the automatic PR repair pass. Nil leaves it off.
+	PRRepair *PRRepairRuntime
+
 	// MergeConflictReactionConfigured marks whether the merge-conflict
 	// feature is active for the current process. Reconcile, enqueue, and
 	// recovery paths gate on this flag.
@@ -271,6 +274,11 @@ func ReconcileRunningIssues(state *State, params ReconcileParams) {
 	// scheduled) before auto-merge re-confirms its existing dirty
 	// deferral on the same tick.
 	reconcileMergeConflicts(state, params, log, ctx, metrics)
+
+	// Repair handed-off pull requests that stalled: conflicting, dropped
+	// from the merge queue, or failing a required check. Runs after the
+	// sibling passes so a stall one of them watches is left to it.
+	reconcilePRRepair(state, params, log, ctx)
 
 	// Poll auto-merge preconditions for issues with pending merge
 	// reactions. Runs LAST so the CI and review reconcile passes have
