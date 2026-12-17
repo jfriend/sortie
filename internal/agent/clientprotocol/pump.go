@@ -276,6 +276,9 @@ type pumpState struct {
 	// pendingReplayQuery and replayDeadlineC are set and cleared together.
 	pendingReplayQuery *replayQuery
 	replayDeadlineC    <-chan time.Time
+
+	// flushedRecords latches the post-exit records read so stop settles it once.
+	flushedRecords bool
 }
 
 // runPump is the sole goroutine that consumes routed messages and control
@@ -381,13 +384,47 @@ func runPump(state *sessionState) {
 // measurement short.
 func (p *pumpState) settleForStop() bool {
 	turn := p.activeTurn
-	if turn == nil {
-		return true
+	if turn != nil {
+		if !turn.awaitsBackgroundResult() {
+			p.recoverThenFinalize(streamEndedEvidence(p.state, p.state.release.TurnEndMessage(streamEndedMessage), nil))
+		}
+		if p.activeTurn != nil {
+			return false
+		}
 	}
-	if !turn.awaitsBackgroundResult() {
-		p.recoverThenFinalize(streamEndedEvidence(p.state, p.state.release.TurnEndMessage(streamEndedMessage), nil))
+	p.settleFlushedRecords()
+	return true
+}
+
+// settleFlushedRecords re-reads the records after the process has been reaped,
+// once the last turn has settled. A record flushed only as the process exits
+// still counts. The usage event is stored for stopPump, which delivers it on
+// the teardown goroutine; the pump does not call the turn callback itself.
+func (p *pumpState) settleFlushedRecords() {
+	if p.flushedRecords || !p.declaration.RereadAfterExit || p.declaration.ReadRecords == nil || p.ledger == nil || p.state.usage == nil {
+		return
 	}
-	return p.activeTurn == nil
+	p.flushedRecords = true
+	read, _ := readTurnRecords(context.Background(), p.state, p.declaration, nil)
+	settlement := p.ledger.Settle(usage.TurnEnd{Replied: true, ModelReached: true}, nil, read)
+	if !settlement.Figure {
+		return
+	}
+	var event domain.AgentEvent
+	var set bool
+	p.state.usage.Settle(func(ev domain.AgentEvent) {
+		event = ev
+		set = true
+	}, &agentcore.RecoveredUsage{
+		Run:     settlement.Run,
+		ByModel: settlement.ByModel,
+		Model:   settlement.Model,
+		Amounts: settlement.Amounts,
+	})
+	if set {
+		p.state.flushedUsage = event
+		p.state.flushedUsageSet = true
+	}
 }
 
 func (t *activeTurn) awaitsBackgroundResult() bool {

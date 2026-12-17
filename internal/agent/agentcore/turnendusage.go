@@ -23,6 +23,10 @@ type RecoveredUsage struct {
 	// recovery's source names none. Finalize trims surrounding
 	// whitespace before reporting it.
 	Model string
+
+	// Amounts is the run-cumulative amounts the recovery counted. Settle
+	// reports them on the usage event. Nil when the recovery counted none.
+	Amounts []domain.ReportedAmount
 }
 
 // TurnEndUsage is the usage state of one session of a kind whose figure
@@ -70,11 +74,12 @@ func (u *TurnEndUsage) Settle(emit func(domain.AgentEvent), recovered *Recovered
 	snapshot := u.acc.SetRunCumulative(recovered.Run, recovered.ByModel)
 	u.measured = true
 	emit(domain.AgentEvent{
-		Type:         domain.EventTokenUsage,
-		Timestamp:    time.Now().UTC(),
-		Usage:        snapshot,
-		UsageByModel: u.acc.ByModel(),
-		Model:        strings.TrimSpace(recovered.Model),
+		Type:            domain.EventTokenUsage,
+		Timestamp:       time.Now().UTC(),
+		Usage:           snapshot,
+		UsageByModel:    u.acc.ByModel(),
+		Model:           strings.TrimSpace(recovered.Model),
+		ReportedAmounts: recovered.Amounts,
 	})
 }
 

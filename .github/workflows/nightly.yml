@@ -184,6 +184,25 @@ jobs:
             clientprotocol_profile: tools/qualify/profiles/kiro-cli.json
             clientprotocol_spend_declaration: Kiro CLI Agent
 
+          - name: DeepSeek Harness - ACP
+            adapter: acp-dsh
+            kind: agent
+            guard: SORTIE_CLIENTPROTOCOL_TEST
+            credential_env: DEEPSEEK_API_KEY
+            run_filter: ^TestIntegration_ScriptedModel$
+            test_path: ./internal/agent/clientprotocol/...
+            timeout: 900s
+            node: true
+            install: npm install -g @deepseek-ai/dsh@0.2.2-rc.5
+            version_cmd: dsh --version
+            source: "npm: @deepseek-ai/dsh@0.2.2-rc.5. The scripted-model cases skip: the ACP profile speaks the provider's Messages API, which the loopback fixture does not. The row names the spend declaration. There is no qualify profile until a measurement is tracked; the notes file only satisfies the row's existing-file check, and the skip lands before that file is decoded."
+            clientprotocol_command: "dsh --profile acp"
+            clientprotocol_ssh_command: "dsh --profile acp"
+            clientprotocol_ssh_install: npm install -g @deepseek-ai/dsh@0.2.2-rc.5
+            clientprotocol_profile: docs/dsh-adapter-notes.md
+            clientprotocol_spend_declaration: deepseek-harness-acp
+            runtime_env: DSH_TELEMETRY_DISABLED=1
+
           - name: Jira
             adapter: jira
             kind: tracker

@@ -996,6 +996,74 @@ func TestPumpSpendLedgerSettlesTurn(t *testing.T) {
 	}
 }
 
+func TestFlushedRereadCountsTheFinalRecord(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+	one := spendReading(10, 4, 0, "m", "1")
+	oneCost := 0.25
+	one.Amounts = []usage.AmountReading{{Amount: &oneCost}}
+	two := spendReading(3, 1, 0, "m", "2")
+	twoCost := 0.50
+	two.Amounts = []usage.AmountReading{{Amount: &twoCost}}
+	declaration := usagesource.Declaration{
+		RereadAfterExit: true,
+		Live: usage.Source{
+			Strategy: usage.StrategyLive,
+			Spend:    usage.SpendDeclaration{Shape: usage.SpendPerTurn, ReasoningInOutput: true},
+		},
+		PromptSpend: func(json.RawMessage) *usage.SpendReading { return nil },
+		Records: usage.Source{
+			Strategy:         usage.StrategyRecords,
+			WrittenAtTurnEnd: true,
+			Spend: usage.SpendDeclaration{
+				Shape:             usage.SpendPerRequest,
+				CacheInInput:      false,
+				ReasoningInOutput: true,
+				ServedModel:       true,
+				Amounts:           []usage.AmountDeclaration{{Unit: domain.UnitUSD, Shape: usage.AmountPerRequest}},
+			},
+		},
+		ReadRecords: func(context.Context, usagesource.PullRuntime) (usagesource.Records, error) {
+			if calls.Add(1) == 1 {
+				return usagesource.Records{Spend: []usage.SpendReading{one}}, nil
+			}
+			return usagesource.Records{Spend: []usage.SpendReading{one, two}}, nil
+		},
+	}
+	state, out, inPw := newDeclaredSession(t, declaration, mustLedger(t, declaration, usage.RecordsRead{OK: true}))
+	var events []domain.AgentEvent
+	outcomeCh := runTurnAsync(state, domain.RunTurnParams{Prompt: "go", OnEvent: collectEvents(&events)})
+	promptID := out.awaitMethod(t, methodSessionPrompt)
+	sendLine(t, inPw, pulledUsageChunkLine)
+	respondLine(t, inPw, promptID, promptResponse{StopReason: stopReasonEndTurn})
+	waittest.Receive(t, outcomeCh, "turn outcome")
+
+	// The reader has to end before stop reaches the pump, as close_stdout does
+	// during teardown. The re-read then runs once the process would have exited.
+	_ = inPw.Close()
+	stopPump(state)
+
+	var usageEvents []domain.AgentEvent
+	for _, ev := range events {
+		if ev.Type == domain.EventTokenUsage {
+			usageEvents = append(usageEvents, ev)
+		}
+	}
+	if len(usageEvents) != 2 {
+		t.Fatalf("token_usage events = %d, want 2 (the turn, then the record flushed at exit)", len(usageEvents))
+	}
+	if got, want := usageEvents[0].Usage, (domain.TokenUsage{InputTokens: 10, OutputTokens: 4, TotalTokens: 14}); got != want {
+		t.Errorf("turn usage = %+v, want %+v", got, want)
+	}
+	if got, want := usageEvents[1].Usage, (domain.TokenUsage{InputTokens: 13, OutputTokens: 5, TotalTokens: 18}); got != want {
+		t.Errorf("exit usage = %+v, want %+v", got, want)
+	}
+	if len(usageEvents[1].ReportedAmounts) != 1 || usageEvents[1].ReportedAmounts[0].Amount != 0.75 || usageEvents[1].ReportedAmounts[0].Unit != domain.UnitUSD || usageEvents[1].ReportedAmounts[0].LowerBound {
+		t.Errorf("exit amounts = %+v, want 0.75 USD", usageEvents[1].ReportedAmounts)
+	}
+}
+
 func TestEndUnrepliedSettlesARemoteTurnThroughItsRecordsRead(t *testing.T) {
 	t.Parallel()
 

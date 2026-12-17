@@ -39,8 +39,9 @@ const (
 	// SourceEmbedded is the price table compiled into the binary.
 	SourceEmbedded PriceSource = "embedded"
 
-	// SourceAgent is the US-dollar amount the agent reported for the part,
-	// used for a model no rate layer prices.
+	// SourceAgent is the US-dollar amount the agent reported for the part.
+	// A complete amount prices the part in place of a rate. A lower-bound
+	// amount prices it only when no rate layer does.
 	SourceAgent PriceSource = "agent"
 )
 
@@ -282,16 +283,17 @@ func incompleteEntry(entry TokenRateConfig) partRater {
 	}
 }
 
-// priceParts prices every part with rate and sums their costs. A part that
-// spent and that rate leaves unpriced is priced from the amount in reported
-// instead. priced is false when no part that spent in a class got a price, and
-// degraded is true when such a part is partial or unpriced.
+// priceParts prices every part and sums their costs. A complete US-dollar
+// amount reported for a part replaces the rate price. A lower-bound amount
+// prices a part only when the rate leaves it unpriced. priced is false when
+// no part that spent in a class got a price, and degraded is true when such
+// a part is partial or unpriced.
 func priceParts(parts map[string]domain.TokenUsage, reported []domain.ReportedAmount, rate partRater) (prices map[string]PartPrice, cost float64, priced, degraded bool) {
 	prices = make(map[string]PartPrice, len(parts))
 	for model, usage := range parts {
 		part := rate(model, usage)
-		if part.Status == CostUnpriced && hasSpent(usage) {
-			if fromAgent, ok := reportedPart(reported, model, len(parts)); ok {
+		if hasSpent(usage) {
+			if fromAgent, ok := reportedPart(reported, model, len(parts)); ok && (fromAgent.Status != CostPartial || part.Status == CostUnpriced) {
 				part = fromAgent
 			}
 		}
