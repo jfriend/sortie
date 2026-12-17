@@ -62,6 +62,11 @@ type Declaration struct {
 	// records. Nil exactly when Records.Spend.Shape is usage.SpendUndeclared.
 	ReadRecords func(ctx context.Context, rt PullRuntime) (Records, error)
 
+	// RereadAfterExit reads the records once more after the runtime process
+	// has been reaped and the session's last turn has settled, so a record
+	// flushed only as the process exits still counts.
+	RereadAfterExit bool
+
 	// Launches reports whether target starts this runtime, local or remote. It
 	// selects the declaration for a launch whose handshake reports no name, and
 	// identifies the configured runtime a handshake name is compared against.

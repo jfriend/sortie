@@ -119,6 +119,15 @@ type sessionState struct {
 	// once it starts.
 	usage *agentcore.TurnEndUsage
 
+	// exitSpend is the last turn's event callback. stopPump reports a figure
+	// recovered after the process exits through it, on the teardown goroutine.
+	exitSpend func(domain.AgentEvent)
+
+	// flushedUsage is the usage event the pump recovered after the process
+	// exited. The pump writes it before it returns; stopPump reads it after.
+	flushedUsage    domain.AgentEvent
+	flushedUsageSet bool
+
 	// verification is nil when no addition claimed the launch; teardown closes it.
 	verification usagesource.VerificationAddition
 
@@ -828,6 +837,7 @@ func runTurn(ctx context.Context, session domain.Session, params domain.RunTurnP
 			Message: fmt.Sprintf("unexpected session internal type %T", session.Internal),
 		}
 	}
+	state.exitSpend = params.OnEvent
 
 	ts := &turnStart{
 		prompt:   params.Prompt,
@@ -1159,6 +1169,12 @@ func stopPump(state *sessionState) {
 	state.stopOnce.Do(func() { close(state.stopCh) })
 	if state.pumpDone != nil {
 		<-state.pumpDone
+	}
+	// The pump stored this before it returned, which happened before the wait
+	// above. The callback runs here, on the teardown goroutine, so a worker
+	// waiting in StopSession folds the figure before it records the run.
+	if state.flushedUsageSet && state.exitSpend != nil {
+		state.exitSpend(state.flushedUsage)
 	}
 }
 

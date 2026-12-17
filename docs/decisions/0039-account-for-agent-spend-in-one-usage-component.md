@@ -126,7 +126,7 @@ A source may report the share of a window left rather than used, and declares wh
 
 The money figure comes from Sortie's own price tables, the layered rates of ADR-0038, the same for every kind, so operator rates and negotiated discounts apply and ceilings compare across agents.
 
-When no table layer can price a model, the amount the runtime reported for that model's spend is used instead and marked agent-reported, and only when the amount is in US dollars. A reported amount belongs to a model when its source attributes it to that model, or when the run used that model alone; an amount that cannot be attributed leaves the share unpriced. A reported amount of zero for spend that carried tokens is no amount. A cumulative reported amount becomes a delta per source under the reset rule above. A child session's amount MUST NOT be added to its parent's, because a parent's cumulative amount may already include its children's work. A share the tables price only in part stays `partial`: the fallback covers only a model the tables cannot price at all.
+A complete reported amount in US dollars for a model's spend replaces the rate price of that share and is marked agent-reported. A lower-bound reported amount prices a share only when no table layer prices that model at all, and the share stays `partial`. An amount in any other unit prices nothing. A reported amount belongs to a model when its source attributes it to that model, or when the run used that model alone; an amount that cannot be attributed leaves the share unpriced. A reported amount of zero for spend that carried tokens is no amount. A cumulative reported amount becomes a delta per source under the reset rule above. A child session's amount MUST NOT be added to its parent's, because a parent's cumulative amount may already include its children's work. A complete per-kind `token_rates` entry prices the run as one figure and does not consult reported amounts.
 
 The run record keeps both figures side by side: Sortie's figure and, whenever the runtime reported one, the reported amount in its unit.
 
@@ -177,7 +177,7 @@ One conformance contract runs for every kind that launches a runtime, on the fak
   - for fields a declared source reads, the requirement that treating a later protocol addition as a source of truth moves the schema pin.
 
   Where ADR-0029 says the adapter computes the total, the usage component now does. ADR-0029 left open whether the adapter contract keeps an unproduced rate-limit field; it does not, and provider usage windows take its place. A pull declaration and a launch addition for working sessions at the per-runtime seam, each selected like any runtime declaration, supersede the limit ADR-0029 puts on per-runtime exceptions at that seam: the measurement reader and the credential-verification addition are no longer the only exceptions admitted there, and a launch addition no longer applies only to the verification session. The rest of ADR-0029 stands.
-- From ADR-0038, the rejection of the runtime's own cost figure, and the rule that a share no layer prices contributes nothing, both of which now give way to an attributable reported amount in US dollars for a model the tables cannot price. The layered tables, the price fixed when a run is written, and the window rules stand.
+- From ADR-0038, the rejection of the runtime's own cost figure, and the rule that a share no layer prices contributes nothing. A complete reported amount in US dollars replaces the rate price of the share it covers. A lower-bound amount prices a share only when no table layer prices that model. The layered tables, the price fixed when a run is written, and the window rules stand.
 - ADR-0013's budget unit and ADR-0036's attribution of spend to models are unchanged.
 
 ### Considered Options in Detail
@@ -190,7 +190,7 @@ One conformance contract runs for every kind that launches a runtime, on the fak
 
 **Telemetry for every kind.** It needs Sortie to switch on a launched agent's telemetry, which ADR-0019 rules out. Over SSH it needs a collector the remote runtime can reach outside the session's standard streams, and a killed process loses its unflushed records. Copilot CLI writes no telemetry in its protocol mode, and Codex reports a dollar cost only through its telemetry exporter, after a poll that runs every 150 seconds.
 
-**The reported amount as the primary money figure.** It follows each runtime's own price list rather than the operator's rates, Gemini CLI and Codex report no amount on their live channels, and Copilot CLI and Kiro CLI report units that are not dollars. It survives as the fallback for a model the tables cannot price.
+**The reported amount as the only money figure.** It follows each runtime's own price list rather than the operator's rates, Gemini CLI and Codex report no amount on their live channels, and Copilot CLI and Kiro CLI report units that are not dollars. Making every reported amount the only money figure was rejected. A complete reported amount in US dollars does replace the rate for the share it covers. A lower-bound amount prices a share only when no table layer prices that model.
 
 ## Consequences
 
@@ -210,7 +210,7 @@ One conformance contract runs for every kind that launches a runtime, on the fak
 - **A turn killed before the runtime wrote its record stays a lower bound.** A Claude Code process killed immediately after a request can leave no journal entry for it, and Copilot CLI can lose the record of a request in flight at a kill or completed just before it.
 - **Declarations for the generic kind are manual work.** Each runtime's semantics are measured and declared by hand. A runtime without a declaration of its own is measured under the default declaration, whose figure is only a lower bound, and undercounts a runtime that reports per-turn counts.
 - **A kind without a live source cannot be added.** A runtime whose spend reaches Sortie only through records on disk, or only on its local host, is refused at registration until it has a live source.
-- **A reported amount follows the runtime's price list.** A money total that includes one mixes Sortie's rates with that runtime's prices for the models Sortie cannot price, and provenance names every such share.
+- **A reported amount follows the runtime's price list.** A complete reported US-dollar amount replaces Sortie's rate for that share, so a money total mixes the runtime's price with Sortie's rates for the shares that stay on the tables. A lower-bound amount is used only for a model no layer prices. Provenance names every such share.
 - **Vendor units stay outside every token and money ceiling.** Only the session, turn, time, and absence ceilings bound a run that spends only in credits.
 - **Long-lived cache writes are understated.** They are priced at the cache-write rate for as long as no table carries a rate for them.
 - **A remote read of records costs an SSH connection.** Each unsettled turn of a remote session and every turn end of a remote session whose source names the served model only in its records opens a connection with its own handshake. Sortie never reuses a connection the operator's SSH configuration keeps open.
@@ -228,7 +228,7 @@ The decision is satisfied when all of the following hold:
 4. A remote session of every kind reads its records through the shared remote-read operation over its own SSH launch, and no code path exempts a kind or a runtime from measurement because its session is remote.
 5. No code path sets a variable that enables a launched agent's telemetry, and no source reads telemetry.
 6. A cumulative series that falls is never recorded as negative spend, and the spend counted before the fall stays counted.
-7. A run on a model no table layer prices records the runtime's attributable US-dollar amount as that share's cost, marked agent-reported; an amount in any other unit leaves the share unpriced and is recorded in its own unit; a child session's amount is never added to its parent's.
+7. A complete reported US-dollar amount replaces the rate price of the share it covers and is marked agent-reported. A lower-bound amount prices a share only when no table layer prices that model, and the share stays partial. An amount in any other unit leaves the share unpriced and is recorded in its own unit. A child session's amount is never added to its parent's. A complete per-kind `token_rates` entry prices the run and does not consult reported amounts.
 8. A run whose spend is only in vendor units, and a run with no figure, add nothing to the totals `agent.max_tokens` and the money ceilings compare, make those totals lower bounds, and remain bounded by `agent.max_sessions`, `agent.max_turns`, `agent.turn_timeout_ms`, `agent.stall_timeout_ms`, and `agent.max_consecutive_absences`.
 9. A long-lived cache write is priced at the cache-write rate and does not mark its share `partial`.
 10. Every run record carries its token figure's sources, strategies, and completeness, and every priced share carries whether the price table or a reported amount priced it.
@@ -239,3 +239,9 @@ The decision is satisfied when all of the following hold:
 15. A turn the live source settled reads records only for a source that declares its live reports name no served model, or only the requested selector, and whose records name the served model. That read splits the live amount by served model and changes no amount, the records' figure is never added to the live one, and a failed or missing read leaves the turn's amount settled and unsplit, never unknown.
 16. A runtime on the generic protocol kind with no declaration of its own reads the protocol's standard usage fields under the default declaration as cumulative values under the reset rule, and its figure is marked a lower bound, never complete. A runtime that reports no usage fields leaves its turns with an unknown amount, never zero.
 17. A declaration is selected from the runtime's handshake name. An identity resolved before the handshake comes from the configured agent command, never from the SSH executable, or from an earlier handshake of the same launch setup; when the handshake names a different runtime, the handshake's declaration is selected and the mismatch is reported for that session.
+
+## Amendment
+
+### Reported US-dollar amounts
+
+A complete reported amount in US dollars replaces the per-model rate price of the share it covers and is marked agent-reported. A lower-bound amount prices a share only when no table layer prices that model, and that share stays `partial`. The Money section, the rejection of a reported amount as the only money figure, confirmation item 7, and the consequence that a reported amount follows the runtime's price list state this precedence. A complete per-kind `token_rates` entry still prices the run as one figure and does not consult reported amounts.

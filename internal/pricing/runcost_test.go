@@ -362,9 +362,13 @@ func TestPricingWithoutRates(t *testing.T) {
 func TestPriceReportedAmounts(t *testing.T) {
 	t.Parallel()
 
-	tableEntries := map[string]any{"half-priced": map[string]any{"input_per_mtok": 3.0}}
+	tableEntries := map[string]any{
+		"half-priced": map[string]any{"input_per_mtok": 3.0},
+		"priced":      map[string]any{"input_per_mtok": 2.0, "output_per_mtok": 4.0},
+	}
 	rates := mustLoadRates(t, map[string]any{"price_table": noTables(), "token_rates": tableEntries})
 	halfPriced := PartPrice{CostUSD: new(3.0), Status: CostPartial, Source: SourceOperator, TableVersion: versionOf(t, tableEntries), Unrated: []TokenClass{ClassOutput}}
+	priced := PartPrice{CostUSD: new(6.0), Status: CostEstimated, Source: SourceOperator, TableVersion: versionOf(t, tableEntries)}
 	unpriced := PartPrice{Status: CostUnpriced, Unrated: []TokenClass{ClassInput}}
 
 	incompleteKind := mustLoadRates(t, map[string]any{"token_rates": map[string]any{"k": map[string]any{"input_per_mtok": 2.0}}}, "k")
@@ -386,9 +390,24 @@ func TestPriceReportedAmounts(t *testing.T) {
 			want:  pricedOnce("m1", 4.5, CostPartial, SourceAgent, ""),
 		},
 		{
-			name:  "partial table price is kept",
+			name:  "complete reported amount replaces a partial table price",
 			spend: spendOfParts(map[string]domain.TokenUsage{"half-priced": usageS}, usd("half-priced", 9, false)),
+			want:  pricedOnce("half-priced", 9, CostEstimated, SourceAgent, ""),
+		},
+		{
+			name:  "lower-bound amount keeps a partial table price",
+			spend: spendOfParts(map[string]domain.TokenUsage{"half-priced": usageS}, usd("half-priced", 9, true)),
 			want:  Price{CostUSD: new(3.0), Status: CostPartial, Parts: map[string]PartPrice{"half-priced": halfPriced}},
+		},
+		{
+			name:  "complete reported amount replaces an estimated table price",
+			spend: spendOfParts(map[string]domain.TokenUsage{"priced": usageS}, usd("priced", 9, false)),
+			want:  pricedOnce("priced", 9, CostEstimated, SourceAgent, ""),
+		},
+		{
+			name:  "lower-bound amount keeps an estimated table price",
+			spend: spendOfParts(map[string]domain.TokenUsage{"priced": usageS}, usd("priced", 9, true)),
+			want:  Price{CostUSD: new(6.0), Status: CostEstimated, Parts: map[string]PartPrice{"priced": priced}},
 		},
 		{
 			name: "vendor-unit amount leaves the part unpriced",

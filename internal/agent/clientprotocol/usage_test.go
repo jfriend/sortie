@@ -455,3 +455,19 @@ func TestAmountsOnlyDeclarationReportsAmountsAndNoTokenFigure(t *testing.T) {
 		t.Errorf("second turn ReportedAmounts = %+v, want %+v", second.ReportedAmounts, want)
 	}
 }
+
+func TestChooseDeclarationSelectsHarness(t *testing.T) {
+	t.Parallel()
+
+	dsh := agentcore.LaunchTarget{Command: "dsh", Args: []string{"--profile", "acp"}}
+	name := usagesource.DeepSeekHarnessName
+	got := chooseDeclaration(usagesource.Declarations, &implementation{Name: name}, dsh)
+	if got.key != name || got.mismatch {
+		t.Fatalf("chooseDeclaration() = {key %q, mismatch %v}, want the registered declaration", got.key, got.mismatch)
+	}
+
+	fallback := chooseDeclaration(usagesource.Declarations, &implementation{Name: "not-a-runtime"}, dsh)
+	if fallback.key != usagesource.DefaultName {
+		t.Fatalf("chooseDeclaration(not-a-runtime) key = %q, want %q", fallback.key, usagesource.DefaultName)
+	}
+}

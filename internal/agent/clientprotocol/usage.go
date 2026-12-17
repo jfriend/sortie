@@ -3,6 +3,7 @@ package clientprotocol
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -201,7 +202,11 @@ func readTurnRecords(ctx context.Context, state *sessionState, decl usagesource.
 func readRecordsOf(ctx context.Context, state *sessionState, decl usagesource.Declaration, child string) (usagesource.Records, bool) {
 	records, err := decl.ReadRecords(ctx, pullRuntime{state: state, session: child})
 	if err != nil {
-		state.logger.Debug("usage records read failed", slog.Any("error", err))
+		if errors.Is(err, usagesource.ErrUnknownSessionFormat) {
+			state.logger.Warn("usage records schema unrecognized", slog.Any("error", err))
+		} else {
+			state.logger.Debug("usage records read failed", slog.Any("error", err))
+		}
 	}
 	return records, err == nil
 }
