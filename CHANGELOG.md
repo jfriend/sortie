@@ -6,9 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.33.0-jf.1] - 2026-12-17
+
+### Added
+
+- `sortie --issue <identifier>` (repeatable) scopes a run to the named issues: dispatch, retries, and reaction recovery ignore every other issue. Combined with `--once`, review and CI reactions keep running until the named issues are stable or `--timeout` elapses. An unknown or ineligible identifier fails startup, and `--dry-run` applies the same check without creating a database. A scoped once run that settles on a standing escalation exits with status 2.
+- Readiness report: each issue is scored with deterministic text checks (acceptance criteria, named files or areas, a test plan, bounded scope, and no open questions) immediately before dispatch, and one tracker comment with the result is posted or edited. The score never blocks, delays, or changes dispatch. Configured by the top-level `readiness` key, on by default.
+- Opt-in pre-dispatch issue refinement gate (`readiness.gate`) for named dispatch lanes. An issue whose readiness score triggers the gate, or that has unresolved design decisions, goes through a single-turn refinement session in an isolated read-only scratch checkout before implementation dispatch. A refined specification that passes the checks is stored (fork-only SQLite migration `9001`) and supplied to the implementation run; otherwise the issue parks on the configured park label until a person updates it and removes the label.
+- The refinement gate prompt and agent settings are configurable: `readiness.gate.refine_agent.prompt` accepts inline template text or a workflow-relative file, and the built-in prompt names no language or tool. `readiness.gate.base_branch` (default `main`) is rendered into the prompt. `readiness.gate.refine_agent.args`, when set, replaces the kind's launch arguments, and an unknown `refine_agent.kind` fails workflow load.
+- DeepSeek Harness spend accounting on the Agent Client Protocol: usage is read from the harness session log (format version 4, plain or zstd), including sub-agent logs and the assistant message flushed at process exit. A complete US-dollar cost reported in a usage record replaces the token-rate price of its share. Prices otherwise come from the price table in force or from `token_rates`.
+- Per-issue session budget grants: an append-only ledger lets an operator grant one issue extra sessions without raising `agent.max_sessions` for every issue. Grants are revoked by marking the row rather than deleting it, and each row records who approved it, why, and when. `POST` and `DELETE /api/v1/budget-grants` require a loopback client and a configured bearer token and are off until one is set; `sortie grant` is a client of those routes. The state API, attention text, and dashboard report the effective session ceiling (fork-only SQLite migration `9002`).
+- Opt-in `reactions.pr_repair` pass that watches open pull requests whose issues sit in the handoff state and dispatches bounded repair rounds when a pull request stalls on merge conflicts, merge-queue removal or auto-merge disarm, or failing required checks. It skips issues already handled by the `merge_conflicts` or `ci_failure` reactions and issues carrying a skip label, respects per-issue budget grants, and records round counts and escalation state (fork-only SQLite migration `9003`).
+- Fork release workflow (`.github/workflows/fork-release.yml`) that builds the `linux/arm64` binary on a `v*-jf.*` tag push or on manual dispatch, and publishes `sortie_<version>_linux_arm64.tar.gz`, `SHA256SUMS.txt`, and a per-archive `.sha256` file to the GitHub Release for that tag.
+- Fork conventions document at `docs/fork/CONVENTIONS.md`.
+
+### Changed
+
+- CI runs on Linux and Windows only: the `Test (macOS)` job and the `darwin` matrix entries of the lint jobs are removed. The 11 remaining required checks keep their names.
+
 ### Fixed
 
 - Per-issue session budget (`agent.max_sessions`) and the `used_sessions` figure no longer count `ci_failed` run-history rows; those rows record a CI verdict, not an agent session. History `run_count` still counts every row.
+- A run that completed no turn and failed with a transient provider error (HTTP 429 or 5xx) is recorded as `provider_transient` and no longer counts toward `agent.max_sessions`. The retry stays on exponential backoff capped by `agent.max_retry_backoff_ms`.
+- CI status uses only the latest run of each check, so a stale failure no longer fails a commit after a later run of the same check passed. The CI-fix prompt and the escalation list show the same latest run of each check.
+- CI, review, and bot-review follow-ups that were created under a stage rule (for example a read-only review stage) now dispatch on the first matching non-stage rule for the issue's lane, then the dispatch default, then the workflow-wide agent kind, instead of repeating a no-op stage run.
+- Removing a park label before any candidate read confirmed it now releases the park: the ambiguous read asks the tracker for the issue directly, and a label absent after a successful write is treated as a person's removal.
 
 ## [1.33.0] - 2026-12-17
 
