@@ -246,6 +246,38 @@ func retrySelection(cfg config.ServiceConfig, templateHeld func(id string) bool,
 	return ResolveRule(issue, cfg.Dispatch, hop, cfg.Agent.Kind, ""), true
 }
 
+// reactionLaneSelection returns the selection a CI-fix or review-comment
+// follow-up dispatches on when the run it follows ran on a stage rule (for
+// example an on-demand review stage). Such a follow-up belongs to the
+// issue's own lane: the rules without a stage label, tried in order, then
+// the dispatch default, then the workflow-wide kind. The second result is
+// false, leaving the selection as it is, when reactionKind is not a CI,
+// review, or bot-review follow-up or ruleName is not a stage rule.
+func reactionLaneSelection(dispatch config.DispatchConfig, issue domain.Issue, reactionKind, ruleName, defaultAgentKind string) (DispatchResolution, bool) {
+	switch reactionKind {
+	case ReactionKindCI, ReactionKindReview, ReactionKindBotReview:
+	default:
+		return DispatchResolution{}, false
+	}
+	rule, ok := dispatch.RuleByName(ruleName)
+	if !ok || rule.Stage == "" {
+		return DispatchResolution{}, false
+	}
+	for _, candidate := range dispatch.Rules {
+		if candidate.Stage != "" {
+			continue
+		}
+		if !candidate.IsCatchAll && !matchRule(candidate.Match, issue) {
+			continue
+		}
+		return ruleResolution(candidate, dispatch, defaultAgentKind, ""), true
+	}
+	if resolution, ok := defaultSelection(dispatch, defaultAgentKind, ""); ok {
+		return resolution, true
+	}
+	return DispatchResolution{AgentKind: defaultAgentKind, MatchedAt: ResolvedFromFallback}, true
+}
+
 // coalesce returns the first non-empty string from the arguments. An
 // all-empty call returns the empty string.
 func coalesce(values ...string) string {
