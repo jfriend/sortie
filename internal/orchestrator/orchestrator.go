@@ -59,6 +59,7 @@ type OrchestratorStore interface {
 	storage.AttentionAcknowledgementStore
 	storage.PostedCommentStore
 	storage.GivenCommentStore
+	storage.RefinementStore
 }
 
 // Observer receives notifications when orchestrator state changes.
@@ -762,6 +763,7 @@ func (o *Orchestrator) handleWorkerExit(ctx context.Context, workerExit WorkerRe
 			ActiveStates:                      cfg.Tracker.ActiveStates,
 			TerminalStates:                    cfg.Tracker.TerminalStates,
 			Metrics:                           o.metrics,
+			OnRefinement:                      func(done refinementExit) { o.finishRefinement(ctx, done) },
 			HostPool:                          o.hostPool,
 			Router:                            o.router,
 			CIProvider:                        o.ciProvider,
@@ -891,9 +893,12 @@ func (o *Orchestrator) Run(ctx context.Context) {
 				Readiness:              cfg.Readiness,
 				ReadinessPosted:        o.readinessPosted,
 				ReadinessScorer:        o.readinessScorer,
-				HostPool:               o.hostPool,
-				WorkflowFile:           o.workflowFile(),
-				ReleaseHeld:            o.once != nil,
+				Refine: func(issue domain.Issue, resolution DispatchResolution) refinePlan {
+					return o.planRefinement(ctx, issue, resolution, cfg, logging.WithIssue(o.logger, issue.ID, issue.Identifier))
+				},
+				HostPool:     o.hostPool,
+				WorkflowFile: o.workflowFile(),
+				ReleaseHeld:  o.once != nil,
 				ConfiguredModelOf: func(selection DispatchResolution) string {
 					return o.configuredModelOf(cfg, selection)
 				},
@@ -1459,19 +1464,42 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		// in between, so a person's answer to a standing escalation is
 		// recognized here, before the claim makes the issue Sortie's own.
 		endOutsideHandoff(ctx, o.state, o.store, o.trackerAdapter, issue.ID, issue.State, cfg.Tracker.HandoffState, cfg.Tracker.TerminalStates, o.logger)
-		noteIssueReadiness(dispatchCtx, readinessNote{
-			Issue:   issue,
-			Config:  cfg.Readiness,
-			Tracker: o.trackerAdapter,
-			Logger:  issueLog,
-			Metrics: o.metrics,
-			WG:      &o.state.TrackerOpsWg,
-			Posted:  o.readinessPosted,
-			Scorer:  o.readinessScorer,
-		})
+		plan := o.planRefinement(dispatchCtx, issue, resolution, cfg, issueLog)
+		switch plan.Action {
+		case refineHold:
+			o.hostPool.ReleaseHost(issue.ID)
+			o.once.deferFor(issue.ID, deferTick)
+			continue
+		case refineStop:
+			o.hostPool.ReleaseHost(issue.ID)
+			o.once.drop(issue.ID)
+			continue
+		case refineNone:
+			noteIssueReadiness(dispatchCtx, readinessNote{
+				Issue:   issue,
+				Config:  cfg.Readiness,
+				Tracker: o.trackerAdapter,
+				Logger:  issueLog,
+				Metrics: o.metrics,
+				WG:      &o.state.TrackerOpsWg,
+				Posted:  o.readinessPosted,
+				Scorer:  o.readinessScorer,
+			})
+		default:
+			dispatchCtx = plan.wrap(dispatchCtx)
+			if plan.Action == refineSession {
+				resolution.AgentKind = plan.AgentKind
+				resolution.TemplateID = plan.TemplateID
+				adapter = plan.Adapter
+				attemptSettings = plan.Settings
+			}
+		}
 		DispatchIssue(dispatchCtx, o.state, issue, nil, host, o.makeWorkerFn(resumeSessionID, host, resolution.AgentKind, resolution.TemplateID, "", adapter, attemptSettings))
 		o.once.drop(issue.ID)
 		if entry := o.state.Running[issue.ID]; entry != nil {
+			if plan.Action == refineSession {
+				entry.JobKind = jobKindRefinement
+			}
 			entry.ContinuationContext = seed
 			entry.WorkflowFile = o.workflowFile()
 			entry.AgentKind = resolution.AgentKind
@@ -1501,12 +1529,16 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 				)
 			}
 		}
-		logging.WithIssue(o.logger, issue.ID, issue.Identifier).Info("issue dispatched",
+		dispatchLog := []any{
 			slog.String("agent_kind", resolution.AgentKind),
 			slog.String("rule_name", resolution.RuleName),
 			slog.String("model", attemptSettings.Settings.Model),
 			slog.String("effort", attemptSettings.Settings.Effort),
-		)
+		}
+		if plan.Action == refineSession {
+			dispatchLog = append(dispatchLog, slog.String("kind", jobKindRefinement))
+		}
+		logging.WithIssue(o.logger, issue.ID, issue.Identifier).Info("issue dispatched", dispatchLog...)
 		o.metrics.IncDispatches(outcomeSuccess)
 		o.metrics.IncDispatchRuleMatch(resolution.MatchedAt.String(), normalizeDispatchRuleName(resolution.RuleName))
 		switch resolution.MatchedAt {
@@ -1631,6 +1663,29 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, agentKind, templat
 
 		logger := logging.WithIssue(o.logger, issue.ID, issue.Identifier)
 		relayed := relayedInstantFrom(ctx)
+		promptByID := o.workflowManager.PromptTemplateByID
+		var maxTurns int
+		var spec string
+		ephemeral := false
+		if ov, ok := dispatchOverrideFrom(ctx); ok {
+			if ov.HasPosture {
+				posture = ov.Posture
+			}
+			ephemeral = ov.EphemeralWorkspace
+			if ov.Template != nil {
+				held, heldID := ov.Template, ov.TemplateID
+				base := promptByID
+				promptByID = func(id string) *prompt.Template {
+					if id == heldID {
+						return held
+					}
+					return base(id)
+				}
+				templateID = heldID
+			}
+			maxTurns = ov.MaxTurns
+			spec = ov.Spec
+		}
 
 		deps := WorkerDeps{
 			TrackerAdapter:         o.trackerAdapter,
@@ -1638,7 +1693,9 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, agentKind, templat
 			TrackerOpsWg:           &o.state.TrackerOpsWg,
 			AgentAdapter:           adapter,
 			ConfigFunc:             o.workflowManager.Config,
-			PromptTemplateByIDFunc: o.workflowManager.PromptTemplateByID,
+			PromptTemplateByIDFunc: promptByID,
+			MaxTurnsOverride:       maxTurns,
+			SpecAppend:             spec,
 			TemplateID:             templateID,
 			AgentKind:              agentKind,
 			UsageArrival:           attemptSettings.UsageArrival,
@@ -1732,12 +1789,13 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, agentKind, templat
 				declared := append(meta.CredentialEnv.Names(), convertedCredentialEnv...)
 				return carriedEnvNames(declared, sshPassEnv, sshDisallowPassEnv)
 			},
-			Metrics:         o.metrics,
-			WorkflowPath:    o.workflowManager.WorkflowAbsPath(),
-			DBPath:          o.dbPath,
-			MCPServerBinary: o.mcpServerBinary,
-			ReactionKind:    reactionKind,
-			Posture:         posture,
+			Metrics:            o.metrics,
+			WorkflowPath:       o.workflowManager.WorkflowAbsPath(),
+			DBPath:             o.dbPath,
+			MCPServerBinary:    o.mcpServerBinary,
+			ReactionKind:       reactionKind,
+			Posture:            posture,
+			EphemeralWorkspace: ephemeral,
 
 			VerificationCache: o.verificationCache,
 		}
@@ -2699,6 +2757,7 @@ func (o *Orchestrator) drainRunningWorkers() {
 				ActiveStates:                      cfg.Tracker.ActiveStates,
 				TerminalStates:                    cfg.Tracker.TerminalStates,
 				Metrics:                           o.metrics,
+				OnRefinement:                      func(done refinementExit) { o.finishRefinement(drainCtx, done) },
 				HostPool:                          o.hostPool,
 				Router:                            o.router,
 				CIProvider:                        o.ciProvider,

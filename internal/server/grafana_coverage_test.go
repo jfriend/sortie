@@ -43,6 +43,8 @@ var knownSortieMetrics = []string{
 	"sortie_dispatch_rule_match_total",
 	"sortie_candidate_holds_total",
 	"sortie_issue_readiness_total",
+	"sortie_refinement_total",
+	"sortie_refinement_sanitized_total",
 	"sortie_budget_exhaustions_total",
 	"sortie_runs_stopped_by_budget_total",
 	"sortie_budget_exhausted_issues",

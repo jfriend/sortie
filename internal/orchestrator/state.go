@@ -248,6 +248,10 @@ type RunningEntry struct {
 	// for first dispatches and non-reaction retries. Runtime-only.
 	ReactionKind string
 
+	// JobKind is "refinement" for a refinement session and empty for every
+	// other run. Runtime-only until the exit copies it onto the run row.
+	JobKind string
+
 	// Trigger is the OriginTrigger of the retry whose fire dispatched the
 	// entry; empty for a poll-tick dispatch. Runtime-only.
 	Trigger string

@@ -4008,6 +4008,64 @@ func TestHandleWorkerExit_HandoffEvidenceNonGitPolicies(t *testing.T) {
 	})
 }
 
+func TestHandleWorkerExit_RefinementSkipsHandoffEvidence(t *testing.T) {
+	const issueID = "HE-REFINE"
+	dir := t.TempDir()
+	_, baselineErr := workspace.CaptureHandoffEvidenceBaseline(context.Background(), dir)
+	if !errors.Is(baselineErr, workspace.ErrNotGitWorkspace) {
+		t.Fatalf("baseline error = %v, want ErrNotGitWorkspace", baselineErr)
+	}
+
+	store := &mockExitStore{}
+	tracker := &mockTrackerAdapter{}
+	spy := &spyMetrics{}
+	state := exitStateWithIssue(t, issueID, "In Progress")
+	state.Running[issueID].JobKind = jobKindRefinement
+	params := handoffEvidenceExitParams(t, store, tracker, spy)
+	params.MaxConsecutiveAbsences = 3
+	var logs bytes.Buffer
+	params.Logger = debugLogger(t, &logs)
+
+	HandleWorkerExit(state, WorkerResult{
+		IssueID:                      issueID,
+		Identifier:                   issueID + "-ident",
+		ExitKind:                     WorkerExitNormal,
+		TurnsCompleted:               1,
+		WorkspacePath:                dir,
+		HandoffEvidencePolicy:        config.HandoffEvidenceStrict,
+		HandoffEvidenceBaselineError: baselineErr,
+		AgentAdapter:                 "refine",
+	}, params)
+
+	if len(store.runHistories) != 1 {
+		t.Fatalf("AppendRunHistory calls = %d, want 1", len(store.runHistories))
+	}
+	if got := store.runHistories[0].Status; got != "succeeded" {
+		t.Errorf("RunHistory.Status = %q, want succeeded", got)
+	}
+	if store.runHistories[0].Error != nil {
+		t.Errorf("RunHistory.Error = %q, want nil", *store.runHistories[0].Error)
+	}
+	if store.runHistories[0].JobKind != jobKindRefinement {
+		t.Errorf("RunHistory.JobKind = %q, want %q", store.runHistories[0].JobKind, jobKindRefinement)
+	}
+	if len(store.absenceCountedIssueIDs) != 0 {
+		t.Errorf("QueryConsecutiveHandoffAbsenceCounts issue IDs = %v, want none", store.absenceCountedIssueIDs)
+	}
+	if len(store.absenceResetOf) != 0 {
+		t.Errorf("ResetHandoffAbsenceSequence calls = %v, want none", store.absenceResetOf)
+	}
+	if strings.Contains(logs.String(), "handoff withheld by evidence policy") || strings.Contains(logs.String(), "handoff evidence") {
+		t.Errorf("refinement exit evaluated handoff evidence\nlogs: %s", logs.String())
+	}
+	if len(spy.handoffTransitions) != 0 {
+		t.Errorf("handoffTransitions = %v, want none", spy.handoffTransitions)
+	}
+	if _, ok := state.RetryAttempts[issueID]; ok {
+		t.Error("retry scheduled after a refinement session")
+	}
+}
+
 func TestHandleWorkerExit_HandoffEvidenceOffPreservesOldBehavior(t *testing.T) {
 	const issueID = "HE-OFF"
 	store := &mockExitStore{}

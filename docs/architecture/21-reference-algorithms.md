@@ -585,8 +585,11 @@ function dispatch_issue(issue, state, attempt, release, posted, dispatch_read):
     resume_session_id = resume_session_for(release.session_id,
       (release.agent_kind, release.template_id), (agent_kind, template_id))
 
-  // Report only. The score never changes this function's result, the
-  // prompt, or the issue. A failure is logged and the dispatch continues.
+  // Report only, except on a lane readiness.gate names. There, a
+  // triggering verdict with no refinement row starts one refinement
+  // session instead of the lane agent; a pass already used either
+  // dispatches the lane agent or parks. A scoring failure holds the
+  // issue and does not consume the pass. Every other lane dispatches.
   note_issue_readiness(issue)
 
   worker = spawn_worker(

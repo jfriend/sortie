@@ -254,6 +254,17 @@ func TestMigrate_ColumnCorrectness(t *testing.T) {
 				{"usage_provenance", "TEXT", false, 0},
 				{"usage_completeness", "TEXT", false, 0},
 				{"last_prompt_at", "TEXT", true, 0},
+				{"job_kind", "TEXT", true, 0},
+			},
+		},
+		{
+			table: "issue_refinements",
+			cols: []colSpec{
+				{"issue_id", "TEXT", true, 1},
+				{"status", "TEXT", true, 0},
+				{"detail", "TEXT", true, 0},
+				{"spec", "TEXT", true, 0},
+				{"updated_at", "TEXT", true, 0},
 			},
 		},
 		{

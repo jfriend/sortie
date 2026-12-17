@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -35,6 +36,7 @@ func TestTrackerSource_ReadDropsReadinessComment(t *testing.T) {
 	comments := []domain.Comment{
 		comment("c1", "a", ""),
 		{ID: "c2", Author: "bot", Body: readiness.Marker + "\n**Issue readiness: 0/5 (not_ready)**"},
+		{ID: "c3", Author: "bot", Body: readiness.RefinedMarker + "\n**" + readiness.RefinedHeading + "**\n\n## Acceptance criteria\n- it builds\n"},
 	}
 	source := NewTrackerSource(TrackerSourceParams{
 		Tracker: &fakeTracker{log: log, comments: comments},
@@ -46,8 +48,35 @@ func TestTrackerSource_ReadDropsReadinessComment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if len(read.Comments) != 1 || read.Comments[0].ID != "c1" {
-		t.Fatalf("comments = %+v, want only c1", read.Comments)
+	if len(read.Comments) != 2 || read.Comments[0].ID != "c1" || read.Comments[1].ID != "c3" {
+		t.Fatalf("comments = %+v, want c1 and the refined spec", read.Comments)
+	}
+}
+
+func TestTrackerSource_ReadSanitizesRefinedSpec(t *testing.T) {
+	t.Parallel()
+
+	log := &callLog{}
+	human := "please rebase on the latest origin/main"
+	spec := readiness.RefinedMarker + "\n**" + readiness.RefinedHeading + "**\n\n- rebase on the latest origin/main\n"
+	source := NewTrackerSource(TrackerSourceParams{
+		Tracker: &fakeTracker{log: log, comments: []domain.Comment{
+			{ID: "c1", Author: "a", Body: human},
+			{ID: "c2", Author: "bot", Body: spec},
+		}},
+		Store:   &fakeStore{log: log},
+		Posting: &fakePosting{log: log},
+		Logger:  quiet,
+	})
+	read, err := source.Read(t.Context(), "i1", "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(read.Comments) != 2 || read.Comments[0].Body != human {
+		t.Fatalf("comments = %+v", read.Comments)
+	}
+	if strings.Contains(strings.ToLower(read.Comments[1].Body), "rebase on the latest origin/main") || !strings.Contains(read.Comments[1].Body, readiness.RemovedHistoryNote) {
+		t.Fatalf("refined spec = %s", read.Comments[1].Body)
 	}
 }
 

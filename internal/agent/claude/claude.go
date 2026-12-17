@@ -459,7 +459,11 @@ func (a *ClaudeCodeAdapter) StartSession(ctx context.Context, params domain.Star
 				APIDurationMS: turnAPIDuration,
 			}
 
-			return finalize(ev, meta)
+			result, agentErr := finalize(ev, meta)
+			if lastResult != nil {
+				result.Output = lastResult.Result
+			}
+			return result, agentErr
 		},
 	}
 

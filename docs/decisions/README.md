@@ -53,3 +53,4 @@ This directory contains architecturally significant decisions for Sortie, docume
 | [0045](0045-run-one-coordinator-over-one-store-per-trust-boundary.md) | Run One Coordinator Over One Store per Trust Boundary | Accepted |
 | [0046](0046-let-operators-replace-notification-text-with-templates-over-a-versioned-variable-set.md) | Let Operators Replace Notification Text with Templates over a Versioned Variable Set | Accepted |
 | [0047](0047-scope-a-run-to-named-issues.md) | Scope a Run to Named Issues | Accepted |
+| [0048](0048-opt-in-issue-refinement-gate.md) | Opt-In Pre-Dispatch Issue Refinement Gate | Accepted |

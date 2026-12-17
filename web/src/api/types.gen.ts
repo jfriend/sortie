@@ -676,6 +676,7 @@ export interface RunResponse {
   agent_text: string | null;
   rule_name?: string;
   agent_kind?: string;
+  kind?: string;
   configured_model?: string;
   configured_effort?: string;
   model_name?: string;

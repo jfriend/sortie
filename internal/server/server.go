@@ -146,6 +146,8 @@ type RunHistoryEntry struct {
 	Trigger *string
 	// ReactionKind is the dispatching retry's reaction kind; empty for none.
 	ReactionKind string
+	// JobKind is "refinement" for a refinement session and empty otherwise.
+	JobKind string
 	// SessionID is the agent session the run used; empty when it started none.
 	SessionID string
 	// SSHHost is the SSH worker the run executed on; empty for a local run.

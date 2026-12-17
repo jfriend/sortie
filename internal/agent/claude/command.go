@@ -20,6 +20,8 @@ type passthroughConfig struct {
 	Effort             string
 	AllowedTools       string
 	DisallowedTools    string
+	Tools              string
+	StrictMCPConfig    bool
 	SystemPrompt       string
 	MCPConfig          string
 	SessionPersistence bool
@@ -54,6 +56,10 @@ func parsePassthroughConfig(config map[string]any) (passthroughConfig, *typeutil
 	if fault != nil {
 		return passthroughConfig{}, fault
 	}
+	tools, fault := typeutil.StringField(config, "tools")
+	if fault != nil {
+		return passthroughConfig{}, fault
+	}
 	systemPrompt, fault := typeutil.StringField(config, "system_prompt")
 	if fault != nil {
 		return passthroughConfig{}, fault
@@ -72,6 +78,8 @@ func parsePassthroughConfig(config map[string]any) (passthroughConfig, *typeutil
 		Effort:             effort,
 		AllowedTools:       allowedTools,
 		DisallowedTools:    disallowedTools,
+		Tools:              tools,
+		StrictMCPConfig:    typeutil.BoolFrom(config, "strict_mcp_config", false),
 		SystemPrompt:       systemPrompt,
 		MCPConfig:          mcpConfig,
 		SessionPersistence: typeutil.BoolFrom(config, "session_persistence", true),
@@ -138,6 +146,12 @@ func buildArgs(state *sessionState, turn int, prompt string, pt passthroughConfi
 			args = append(args, "--mcp-config", state.mcpConfigPath)
 		} else if pt.MCPConfig != "" && state.target.RemoteCommand == "" {
 			args = append(args, "--mcp-config", pt.MCPConfig)
+		}
+		if pt.Tools != "" {
+			args = append(args, "--tools", pt.Tools)
+		}
+		if pt.StrictMCPConfig {
+			args = append(args, "--strict-mcp-config")
 		}
 		if !pt.SessionPersistence {
 			args = append(args, "--no-session-persistence")

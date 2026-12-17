@@ -45,6 +45,8 @@ type PromMetrics struct {
 	dispatchRuleMatchTotal        *prometheus.CounterVec
 	candidateHoldsTotal           *prometheus.CounterVec
 	issueReadinessTotal           *prometheus.CounterVec
+	refinementTotal               *prometheus.CounterVec
+	refinementSanitizedTotal      prometheus.Counter
 	budgetExhaustionsTotal        *prometheus.CounterVec
 	runsStoppedByBudgetTotal      *prometheus.CounterVec
 
@@ -281,6 +283,18 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		Help:      "Report-only issue readiness scores, by verdict.",
 	}, []string{"verdict"})
 
+	refinementTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "sortie",
+		Name:      "refinement_total",
+		Help:      "Refinement gate outcomes, by result.",
+	}, []string{"result"})
+
+	refinementSanitizedTotal := prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: "sortie",
+		Name:      "refinement_sanitized_total",
+		Help:      "Branch-history instructions removed from refinement output.",
+	})
+
 	budgetExhaustionsTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "sortie",
 		Name:      "budget_exhaustions_total",
@@ -352,6 +366,8 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		dispatchRuleMatchTotal,
 		candidateHoldsTotal,
 		issueReadinessTotal,
+		refinementTotal,
+		refinementSanitizedTotal,
 		budgetExhaustionsTotal,
 		runsStoppedByBudgetTotal,
 		budgetExhaustedIssues,
@@ -396,6 +412,8 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		dispatchRuleMatchTotal:         dispatchRuleMatchTotal,
 		candidateHoldsTotal:            candidateHoldsTotal,
 		issueReadinessTotal:            issueReadinessTotal,
+		refinementTotal:                refinementTotal,
+		refinementSanitizedTotal:       refinementSanitizedTotal,
 		budgetExhaustionsTotal:         budgetExhaustionsTotal,
 		runsStoppedByBudgetTotal:       runsStoppedByBudgetTotal,
 		selfReviewIterationsTotal:      selfReviewIterationsTotal,
@@ -615,6 +633,20 @@ func (p *PromMetrics) IncDispatchRuleMatch(layer, rule string) {
 // IncIssueReadiness increments the report-only readiness counter.
 func (p *PromMetrics) IncIssueReadiness(verdict string) {
 	p.issueReadinessTotal.WithLabelValues(verdict).Inc()
+}
+
+// IncRefinement increments the refinement gate counter.
+func (p *PromMetrics) IncRefinement(result string) {
+	p.refinementTotal.WithLabelValues(result).Inc()
+}
+
+// IncRefinementSanitized adds n to the counter of branch-history
+// instructions removed from refinement output.
+func (p *PromMetrics) IncRefinementSanitized(n int) {
+	if n <= 0 {
+		return
+	}
+	p.refinementSanitizedTotal.Add(float64(n))
 }
 
 // IncCandidateHolds increments the counter of candidates the dispatch

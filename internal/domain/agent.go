@@ -478,6 +478,10 @@ type TurnResult struct {
 	// as of this turn's end, sorted by Unit then Model; nil when the turn
 	// applied no settlement.
 	ReportedAmounts []ReportedAmount
+
+	// Output is the turn's final assistant text, untruncated. Empty when
+	// the adapter does not supply it. The refinement gate reads it.
+	Output string
 }
 
 // AgentAdapter is the contract every coding-agent integration must

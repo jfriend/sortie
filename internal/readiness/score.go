@@ -1,5 +1,6 @@
 // Package readiness scores an issue before dispatch. The score is a
-// report: it never decides whether Sortie dispatches.
+// report. On a lane the refinement gate does not hold, Sortie only
+// reports it. The gate, outside this package, may hold a named lane.
 //
 // [Heuristic] is the only scorer. It uses deterministic text checks and
 // calls no model and no network. [Scorer] is the seam a later
@@ -48,8 +49,9 @@ const (
 
 // Input is the text the scorer reads. Comments are optional: a nil slice
 // means they were not loaded, and an empty slice means there are none.
-// Comments that carry [Marker] are ignored so the check does not score
-// its own comment.
+// Comments that carry [Marker] or [ParkMarker] are ignored so the check
+// does not score its own report or the park comment. A refined-spec
+// comment is scored with the body.
 type Input struct {
 	Title    string
 	Body     string
@@ -120,6 +122,10 @@ type Report struct {
 	Criteria []Criterion
 	Score    float64
 	Verdict  Verdict
+	// DesignUnsettled is true when the issue asks for an open-ended
+	// investigation and nothing settles the fix approach. A ready
+	// verdict is then held at borderline. See design.go.
+	DesignUnsettled bool
 }
 
 // Scorer scores one issue from text already in hand.
@@ -149,6 +155,10 @@ func (Heuristic) Score(_ context.Context, in Input, cfg Settings) (Report, error
 		scoreScope(in, text, cfg),
 		scoreQuestions(stripCode(prose), cfg),
 	}
+	signal := designSignal(in)
+	if signal != "" {
+		criteria[4] = applyDesign(criteria[4], signal)
+	}
 	halves := 0
 	for _, c := range criteria {
 		switch c.Grade {
@@ -159,10 +169,15 @@ func (Heuristic) Score(_ context.Context, in Input, cfg Settings) (Report, error
 		}
 	}
 	score := float64(halves) / 2
+	verdict := verdictOf(score, cfg)
+	if signal != "" && verdict == VerdictReady {
+		verdict = VerdictBorderline
+	}
 	return Report{
-		Criteria: criteria,
-		Score:    score,
-		Verdict:  verdictOf(score, cfg),
+		Criteria:        criteria,
+		Score:           score,
+		Verdict:         verdict,
+		DesignUnsettled: signal != "",
 	}, nil
 }
 
@@ -213,7 +228,7 @@ func corpus(in Input) string {
 		b.WriteString(label)
 	}
 	for _, comment := range in.Comments {
-		if strings.Contains(comment, Marker) {
+		if strings.Contains(comment, Marker) || strings.Contains(comment, ParkMarker) {
 			continue
 		}
 		b.WriteString("\n")
@@ -281,6 +296,9 @@ var defaultTestHeadings = []string{
 	"how to test",
 }
 
+// defaultQuestionMarkers are unresolved-question phrases. Each matches
+// as a whole word or phrase, ignoring case: "decide" matches "decide"
+// and "Decide:" and does not match "decided" or "decision".
 var defaultQuestionMarkers = []string{
 	"TBD",
 	"TODO",
@@ -577,12 +595,13 @@ func scoreQuestions(text string, cfg Settings) Criterion {
 	return c
 }
 
+// markerPresent reports whether marker occurs in text as its own word
+// or phrase, ignoring case. A marker inside a longer word does not
+// count, so "decided" and "decision" are not the marker "decide".
 func markerPresent(text, marker string) bool {
-	if strings.TrimSpace(marker) == "" {
+	marker = strings.TrimSpace(marker)
+	if marker == "" {
 		return false
-	}
-	if strings.Contains(marker, " ") {
-		return strings.Contains(strings.ToLower(text), strings.ToLower(marker))
 	}
 	re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(marker) + `\b`)
 	return re.MatchString(text)

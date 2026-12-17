@@ -230,11 +230,16 @@ func TestPrepare(t *testing.T) {
 		assertFileExists(t, filepath.Join(result.Path, ".created"))
 	})
 
-	t.Run("existing workspace after_create not run", func(t *testing.T) {
+	t.Run("existing populated workspace after_create not run", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
 		wsPath := filepath.Join(root, "PROJ-6")
 		if err := os.Mkdir(wsPath, 0o750); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+		// A file outside .sortie is a completed population from before
+		// the completion marker existed. after_create must not run again.
+		if err := os.WriteFile(filepath.Join(wsPath, "README"), []byte("kept"), 0o644); err != nil {
 			t.Fatalf("setup: %v", err)
 		}
 
@@ -253,6 +258,91 @@ func TestPrepare(t *testing.T) {
 			t.Errorf("Prepare().CreatedNow = true, want false for existing workspace")
 		}
 		assertFileNotExists(t, filepath.Join(wsPath, ".should_not_exist"))
+		assertFileExists(t, filepath.Join(wsPath, "README"))
+		assertFileExists(t, filepath.Join(wsPath, ".sortie", "after_create"))
+	})
+
+	t.Run("empty existing workspace runs after_create", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		wsPath := filepath.Join(root, "PROJ-6B")
+		if err := os.Mkdir(wsPath, 0o750); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+
+		result, err := Prepare(context.Background(), PrepareParams{
+			Root:          root,
+			Identifier:    "PROJ-6B",
+			IssueID:       "id-6b",
+			Attempt:       1,
+			AfterCreate:   `touch "$SORTIE_WORKSPACE/.created"`,
+			BeforeRun:     `test -d "$SORTIE_WORKSPACE/.git" || test -f "$SORTIE_WORKSPACE/.created"`,
+			HookTimeoutMS: 5000,
+		})
+		if err != nil {
+			t.Fatalf("Prepare() error: %v", err)
+		}
+		if result.CreatedNow {
+			t.Errorf("Prepare().CreatedNow = true, want false for a directory that already existed")
+		}
+		assertFileExists(t, filepath.Join(wsPath, ".created"))
+		assertFileExists(t, filepath.Join(wsPath, ".sortie", "after_create"))
+	})
+
+	t.Run("sortie-only workspace is cleared then populated", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		wsPath := filepath.Join(root, "PROJ-6C")
+		if err := os.MkdirAll(filepath.Join(wsPath, ".sortie"), 0o750); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, ".sortie", "mcp.json"), []byte("{}"), 0o644); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+
+		_, err := Prepare(context.Background(), PrepareParams{
+			Root:       root,
+			Identifier: "PROJ-6C",
+			IssueID:    "id-6c",
+			Attempt:    1,
+			AfterCreate: `if [ -e .sortie ]; then echo "leftover .sortie" >&2; exit 1; fi
+git init -q && git config commit.gpgsign false && git config user.email test@example.com && git config user.name Test && git commit --allow-empty -m initial`,
+			BeforeRun:     `git rev-parse --is-inside-work-tree`,
+			HookTimeoutMS: 15000,
+		})
+		if err != nil {
+			t.Fatalf("Prepare() error: %v", err)
+		}
+		assertFileExists(t, filepath.Join(wsPath, ".git"))
+		assertFileNotExists(t, filepath.Join(wsPath, ".sortie", "mcp.json"))
+		assertFileExists(t, filepath.Join(wsPath, ".sortie", "after_create"))
+	})
+
+	t.Run("git work tree without a marker is reused", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		wsPath := filepath.Join(root, "PROJ-6D")
+		if err := os.MkdirAll(filepath.Join(wsPath, ".git"), 0o750); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "kept.txt"), []byte("kept"), 0o644); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+
+		_, err := Prepare(context.Background(), PrepareParams{
+			Root:          root,
+			Identifier:    "PROJ-6D",
+			IssueID:       "id-6d",
+			Attempt:       1,
+			AfterCreate:   `touch "$SORTIE_WORKSPACE/.should_not_exist"`,
+			HookTimeoutMS: 5000,
+		})
+		if err != nil {
+			t.Fatalf("Prepare() error: %v", err)
+		}
+		assertFileNotExists(t, filepath.Join(wsPath, ".should_not_exist"))
+		assertFileExists(t, filepath.Join(wsPath, "kept.txt"))
+		assertFileExists(t, filepath.Join(wsPath, ".sortie", "after_create"))
 	})
 
 	t.Run("before_run succeeds", func(t *testing.T) {

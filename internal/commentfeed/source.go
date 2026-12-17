@@ -114,6 +114,11 @@ func (s *trackerSource) Read(ctx context.Context, issueID string, since domain.C
 		if strings.Contains(c.Body, readiness.Marker) {
 			continue
 		}
+		// A refined spec is kept. A line that tells the builder to rewrite
+		// branch history is replaced before the comment can enter a prompt.
+		if strings.Contains(c.Body, readiness.RefinedMarker) {
+			c.Body, _ = readiness.SanitizeSpec(c.Body)
+		}
 		kept = append(kept, c)
 	}
 	return SourceRead{Comments: kept, Next: next}, nil
