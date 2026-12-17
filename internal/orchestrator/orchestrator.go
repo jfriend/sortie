@@ -255,6 +255,21 @@ type OrchestratorParams struct {
 	// work settles. See [Orchestrator.OnceResult].
 	Once bool
 
+	// IssueScope, when non-nil, limits dispatch, retries, and reaction
+	// recovery to those issue identifiers. Nil allows every issue.
+	IssueScope *IssueScope
+
+	// FollowReactions makes a once-mode run reconcile pull request
+	// reactions and wait until each scoped issue is stable. It has effect
+	// only when Once is set. Plain once mode leaves it false.
+	FollowReactions bool
+
+	// OnceTimeout is the deadline of a once-mode run that follows
+	// reactions, measured from the start of [Orchestrator.Run]. Zero
+	// selects [DefaultOnceIssueTimeout]. A negative duration disables the
+	// deadline. It has effect only when FollowReactions is set.
+	OnceTimeout time.Duration
+
 	// PendingReactionRecovery, when non-nil, is the startup pending
 	// reaction recovery that failed: each tick runs it again, before the
 	// reconcile pass, until it succeeds. Nil when startup recovery
@@ -286,6 +301,9 @@ type Orchestrator struct {
 	// once is non-nil only for an orchestrator built with Once. The event
 	// loop goroutine owns it.
 	once *onceState
+
+	// issues limits the run to named identifiers. Nil allows every issue.
+	issues *IssueScope
 
 	workerExitCh       chan WorkerResult
 	retryTimerCh       chan string
@@ -531,7 +549,10 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 	}
 	if params.Once {
 		o.once = newOnceState()
+		o.once.followReactions = params.FollowReactions
+		o.once.timeout = params.OnceTimeout
 	}
+	o.issues = params.IssueScope
 	if params.SCMAdapter != nil || params.CIProvider != nil {
 		o.scmHealth = &healthRecord{}
 		o.scmProvider = params.SCMProvider
@@ -783,6 +804,8 @@ func (o *Orchestrator) Run(ctx context.Context) {
 	o.applyStartConfig(startCfg)
 	o.prepareConfiguredModels(startCfg)
 	o.prepareReportedModels(ctx)
+	o.armOnceDeadline()
+	o.issues.Retain(o.state)
 	o.activateReconstructedRetries()
 	o.publishSnapshot()
 
@@ -809,6 +832,11 @@ func (o *Orchestrator) Run(ctx context.Context) {
 			o.handleWorkerExit(ctx, workerExit)
 
 		case issueID := <-o.retryTimerCh:
+			if o.dropRetryOutsideScope(issueID) {
+				o.updateGauges(time.Now())
+				o.notifyObservers()
+				break
+			}
 			cfg := o.workflowManager.Config()
 			templateHeld := func(id string) bool { return o.workflowManager.PromptTemplateByID(id) != nil }
 			resolveSelection := func(frozen DispatchResolution, issue domain.Issue) DispatchResolution {
@@ -898,7 +926,13 @@ func (o *Orchestrator) Run(ctx context.Context) {
 			o.handleTick(ctx)
 		}
 
-		if o.once != nil && ctx.Err() == nil && o.once.settled(o.state) {
+		if o.once != nil && ctx.Err() == nil && o.once.settled(o.state, time.Now()) {
+			if o.once.timedOut {
+				o.logger.Warn("once run reached its deadline before the scoped issues were stable",
+					slog.Any("issues", o.openOnceIssues()),
+					slog.Time("deadline", o.once.deadline),
+				)
+			}
 			o.shutdown(tickTimer)
 			return
 		}
@@ -1100,6 +1134,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	}
 
 	o.retryPendingReactionRecovery(ctx)
+	o.issues.Retain(o.state)
 
 	// Reconcile unconditionally so in-flight workers are monitored even when
 	// dispatch is skipped.
@@ -1139,7 +1174,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		MergeCompletionReactionConfigured: o.mergeCompletionReactionConfigured,
 		WorkspaceRoot:                     cfg.Workspace.Root,
 		CITriage:                          o.ciTriage,
-		SkipReactions:                     o.once != nil,
+		SkipReactions:                     o.once != nil && !o.once.followReactions,
 	})
 
 	// Sweep workspaces periodically to catch issues that transitioned after
@@ -1203,6 +1238,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 
 	o.pollHealth.record(time.Now(), pollOutcomeSucceeded, nil)
 
+	issues = o.issues.FilterIssues(issues)
 	sorted := SortForDispatch(issues)
 	o.once.setCandidates(sorted)
 	input := o.once.dispatchInput(sorted)
@@ -1723,6 +1759,80 @@ func (o *Orchestrator) onRetryFire(issueID string) {
 			slog.Int("retry_timer_channel_cap", cap(o.retryTimerCh)),
 		)
 	}
+}
+
+// armOnceDeadline sets the deadline of a once run that follows reactions,
+// unless the caller already set one or disabled it.
+func (o *Orchestrator) armOnceDeadline() {
+	if o.once == nil || !o.once.followReactions || !o.once.deadline.IsZero() || o.once.timeout < 0 {
+		return
+	}
+	timeout := o.once.timeout
+	if timeout == 0 {
+		timeout = DefaultOnceIssueTimeout
+	}
+	o.once.deadline = time.Now().Add(timeout)
+}
+
+// dropRetryOutsideScope removes a fired retry the scope does not allow and
+// leaves its persisted row in place. It reports whether it dropped one.
+func (o *Orchestrator) dropRetryOutsideScope(issueID string) bool {
+	entry := o.state.RetryAttempts[issueID]
+	if entry == nil || o.issues.Allows(entry.Identifier) {
+		return false
+	}
+	if entry.TimerHandle != nil {
+		entry.TimerHandle.Stop()
+	}
+	delete(o.state.RetryAttempts, issueID)
+	o.logger.Info("skipped a retry outside the issue scope",
+		slog.String("issue_id", issueID),
+		slog.String("issue_identifier", entry.Identifier),
+	)
+	return true
+}
+
+// openOnceIssues lists the identifiers still running, retrying, deferred,
+// or holding a pending reaction that has not escalated.
+func (o *Orchestrator) openOnceIssues() []string {
+	names := make([]string, 0)
+	seen := make(map[string]struct{})
+	add := func(identifier, issueID string) {
+		name := cmp.Or(identifier, issueID)
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	for id, entry := range o.state.Running {
+		if entry != nil {
+			add(entry.Identifier, id)
+		}
+	}
+	for id, entry := range o.state.RetryAttempts {
+		if entry != nil {
+			add(entry.Identifier, id)
+		}
+	}
+	for id := range o.state.Claimed {
+		add("", id)
+	}
+	if o.once != nil {
+		for id := range o.once.deferred {
+			add("", id)
+		}
+	}
+	for _, entry := range o.state.PendingReactions {
+		if entry != nil && entry.EscalatedAt.IsZero() {
+			add(entry.Identifier, entry.IssueID)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // activateReconstructedRetries starts timers for retry entries populated by

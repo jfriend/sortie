@@ -13,6 +13,10 @@ function start_service(once_mode):
     log_validation_error(validation)
     fail_startup(validation)
 
+  if issue_scope is set:
+    if any named identifier is unknown or ineligible:     // unknown, terminal, empty, not active and not handoff, or active but absent from the candidate query
+      fail_startup(issue_scope)                           // status 1, before the database opens. A parked named issue fails the same way once park records are loaded. A dry run reads an existing database for that check and never creates one
+
   open_or_create_sqlite_db()
   run_schema_migrations()
   load_rate_layers()                                     // token_rates, the operator table, the last good fetched table beside the database, the embedded table
@@ -20,6 +24,8 @@ function start_service(once_mode):
   start_price_table_fetch_unless_disabled(refresh_every=24h)  // on unless price_table.fetch is false; a failure never blocks startup
 
   persisted_retries = sqlite.load_retry_entries()
+  if issue_scope is set:
+    persisted_retries = keep only entries whose identifier is in issue_scope   // the other rows stay, so a later unscoped run resumes them
   sqlite.delete_all_live_passes()                        // a failure is logged; startup continues
 
   state = {
@@ -41,7 +47,7 @@ function start_service(once_mode):
   // Null without --once. Owned by the event loop, like state.
   once = null
   if once_mode:
-    once = {polled: false, poll_failed: false, interrupted: false, candidates: {}, deferred: {}, outcomes: {}}  // deferred: issue_id -> slot or tick; outcomes: issue_id -> (identifier, run outcome)
+    once = {polled: false, poll_failed: false, interrupted: false, timed_out: false, follow_reactions: issue_scope is set, timeout: once_timeout, deadline: 0, candidates: {}, deferred: {}, outcomes: {}}  // deferred: issue_id -> slot or tick; outcomes: issue_id -> (identifier, run outcome); follow_reactions is false for plain --once; timeout 0 means 15 minutes and a negative timeout means no deadline
     if cfg.agent.max_sessions == 0 and cfg.agent.max_tokens == 0 and cfg.agent.max_cost_usd == 0:
       log_warn("--once keeps starting sessions for an issue until it leaves the active states because agent.max_sessions, agent.max_tokens, and agent.max_cost_usd are all 0; set one of them to cap the run")
 
@@ -51,6 +57,8 @@ function start_service(once_mode):
   return once_result(once)                               // the exit status is decided from it (Section 8.1)
 
 function event_loop(state, once):
+  if once != null and once.follow_reactions and once.deadline is 0 and once.timeout >= 0:
+    once.deadline = now() + (once.timeout or 15 minutes)   // a negative timeout waits until the issues are stable
   loop:
     event = wait_for_next_event()
 
@@ -73,13 +81,27 @@ function event_loop(state, once):
       state = handle_event(state, event)                 // tick, agent update, reaction continuation, and the rest, unchanged
 
     // A pending shutdown request wins over the settled check, so an interruption is never reported as a settled run.
-    if once != null and no_shutdown_requested() and once_settled(state, once):
+    if once != null and no_shutdown_requested() and once_settled(state, once, now()):
       shutdown(state)
       return
 
-function once_settled(state, once):
-  return once.polled and once.deferred is empty
-    and state.running is empty and state.claimed is empty and state.retry_attempts is empty   // pending reactions do not count
+function once_settled(state, once, now):
+  if not once.polled:
+    return false                                              // a deadline cannot exit before the first poll
+  if once.follow_reactions and once.deadline != 0 and now >= once.deadline:
+    once.timed_out = true                                     // outcomes stay as the drain records them; the status is 2
+    return true
+  if once.deferred is not empty or state.running is not empty or state.claimed is not empty or state.retry_attempts is not empty:
+    return false
+  if not once.follow_reactions:
+    return true                                               // pending reactions do not count
+  for entry in state.pending_reactions:
+    if entry is null or entry.escalated_at is 0:
+      return false                                            // a watch that is still waiting keeps the run alive
+  for entry in state.pending_reactions:                       // a standing escalation is stable: the run does not wait for a person
+    if entry.outcome is missing or entry.outcome is succeeded:
+      once.outcomes[entry.issue_id] = (entry.identifier, escalated)
+  return true
 
 function shutdown(state):                                 // the one body both exits share
   mark_draining()
@@ -101,7 +123,9 @@ on_tick(state, once):
   state = apply_config_to_state(state, current_config())
   report_new_advisories(current_config().advisories() + worker_config().advisories())
 
-  state = reconcile_running_issues(state, skip_reactions=(once != null))   // once mode runs no reaction or label-command step on any path
+  if issue_scope is set:
+    drop out-of-scope retries, pending reactions, parks, and stage hops from the runtime maps   // persisted rows stay
+  state = reconcile_running_issues(state, skip_reactions=(once != null and not once.follow_reactions))   // plain once mode runs no reaction or label-command step; --once --issue does
 
   state.sweep_tick_counter += 1
   if state.sweep_tick_counter >= sweep_every_n_ticks:
@@ -136,6 +160,8 @@ on_tick(state, once):
     schedule_tick(state.poll_interval_ms)
     return state
 
+  if issue_scope is set:
+    issues = keep only issues whose identifier is in issue_scope
   sorted = sort_for_dispatch(issues)
 
   state = rebuild_budget_exhausted(state, sorted)

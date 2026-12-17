@@ -12,10 +12,14 @@ import (
 type RunOutcome string
 
 // The stopped outcome covers an attempt that needed input, stopped at a budget
-// or a usage limit, or ended with its agent declaring blocked.
+// or a usage limit, or ended with its agent declaring blocked. Escalated is
+// recorded by a once run scoped to named issues when a standing escalation is
+// why those issues are stable, including when the coding run succeeded. It is
+// not produced from a run-history status.
 const (
 	RunOutcomeSucceeded RunOutcome = "succeeded"
 	RunOutcomeStopped   RunOutcome = "stopped"
+	RunOutcomeEscalated RunOutcome = "escalated"
 	RunOutcomeFailed    RunOutcome = "failed"
 	RunOutcomeCancelled RunOutcome = "cancelled"
 )

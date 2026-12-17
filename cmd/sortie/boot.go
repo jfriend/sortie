@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/sortie-ai/sortie/internal/blockers"
 	"github.com/sortie-ai/sortie/internal/config"
@@ -78,6 +80,8 @@ type bootResult struct {
 	dryRun          bool
 	once            bool
 	onceResultPath  string
+	issueScope      *orchestrator.IssueScope
+	onceTimeout     time.Duration
 	effectiveLevel  slog.Level
 	effectiveFormat logging.Format
 }
@@ -110,6 +114,16 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 	dryRun := fs.Bool("dry-run", false, "Run one poll cycle without spawning agents or writing to the database, then exit")
 	once := fs.Bool("once", false, "Poll once, finish the issues found, then exit")
 	onceResult := fs.String("once-result", "", "With --once, write each issue's latest outcome to this JSON file")
+	var issueArgs []string
+	fs.Func("issue", "Restrict the run to this issue identifier (repeatable; commas separate several)", func(value string) error {
+		ids, err := parseIssueIdentifiers(value)
+		if err != nil {
+			return err
+		}
+		issueArgs = append(issueArgs, ids...)
+		return nil
+	})
+	timeout := fs.String("timeout", "", "With --once and --issue, overall deadline (default 15m; 0 waits until the issues are stable)")
 	port := fs.Int("port", defaultServerPort, "HTTP server port (0 to disable)")
 	host := fs.String("host", defaultServerHost, "HTTP server bind address (IP address)")
 	envFile := fs.String("env-file", "", "Path to .env file for config overrides")
@@ -142,6 +156,28 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 	if *onceResult != "" && !*once {
 		fmt.Fprintln(p.stderr, "sortie: --once-result requires --once") //nolint:errcheck // stderr write failure is unrecoverable
 		return bootResult{}, 1
+	}
+
+	var onceTimeout time.Duration
+	if *timeout != "" {
+		if !*once || len(issueArgs) == 0 {
+			fmt.Fprintln(p.stderr, "sortie: --timeout requires --once and --issue") //nolint:errcheck // stderr write failure is unrecoverable
+			return bootResult{}, 1
+		}
+		parsed, err := time.ParseDuration(*timeout)
+		if err != nil {
+			fmt.Fprintf(p.stderr, "sortie: --timeout: %s\n", err) //nolint:errcheck // stderr write failure is unrecoverable
+			return bootResult{}, 1
+		}
+		if parsed < 0 {
+			fmt.Fprintln(p.stderr, "sortie: --timeout must not be negative") //nolint:errcheck // stderr write failure is unrecoverable
+			return bootResult{}, 1
+		}
+		if parsed == 0 {
+			onceTimeout = -1
+		} else {
+			onceTimeout = parsed
+		}
 	}
 
 	path, err := resolveWorkflowPath(fs.Args())
@@ -324,7 +360,24 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 		dryRun:          *dryRun,
 		once:            *once,
 		onceResultPath:  *onceResult,
+		issueScope:      orchestrator.NewIssueScope(issueArgs),
+		onceTimeout:     onceTimeout,
 		effectiveLevel:  effectiveLevel,
 		effectiveFormat: effectiveFormat,
 	}, 0
+}
+
+// parseIssueIdentifiers splits one --issue value on commas and trims each
+// identifier. An empty token is an error.
+func parseIssueIdentifiers(value string) ([]string, error) {
+	parts := strings.Split(value, ",")
+	ids := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("--issue requires an identifier")
+		}
+		ids = append(ids, part)
+	}
+	return ids, nil
 }

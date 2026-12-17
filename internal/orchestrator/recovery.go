@@ -129,6 +129,11 @@ type PendingReactionRecoveryParams struct {
 	MaxCandidates                     int
 	NowFunc                           func() time.Time
 	Logger                            *slog.Logger
+
+	// Identifiers, when non-empty, limits recovery to runs with one of
+	// these identifiers. Empty recovers every eligible run. Runs outside
+	// the list are counted as skipped and their tracker state is not read.
+	Identifiers []string
 }
 
 // PendingReactionRecoveryResult reports outcome counts from a single
@@ -194,6 +199,7 @@ func RecoverPendingReactions(ctx context.Context, state *State, runs []storage.R
 	}
 
 	outcome := PendingReactionRecoveryResult{Candidates: len(runs)}
+	runs = retainRecoveryRuns(runs, params.Identifiers, &outcome)
 	eligibleRuns := filterReactionRecoveryRuns(state, runs, &outcome)
 	if len(eligibleRuns) > maxCandidates {
 		outcome.CapSkipped = len(eligibleRuns) - maxCandidates
@@ -258,6 +264,23 @@ func RecoverPendingReactions(ctx context.Context, state *State, runs []storage.R
 	}
 
 	return outcome, nil
+}
+
+// retainRecoveryRuns drops runs whose identifier is outside identifiers.
+// An empty identifiers list keeps every run.
+func retainRecoveryRuns(runs []storage.RunHistory, identifiers []string, outcome *PendingReactionRecoveryResult) []storage.RunHistory {
+	if len(identifiers) == 0 {
+		return runs
+	}
+	kept := make([]storage.RunHistory, 0, len(runs))
+	for _, run := range runs {
+		if !identifiersAllow(identifiers, run.Identifier) {
+			outcome.Skipped++
+			continue
+		}
+		kept = append(kept, run)
+	}
+	return kept
 }
 
 func filterReactionRecoveryRuns(state *State, runs []storage.RunHistory, outcome *PendingReactionRecoveryResult) []storage.RunHistory {

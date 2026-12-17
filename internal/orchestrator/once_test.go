@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -268,5 +269,146 @@ func TestOnce_TickStartsNoReactionPass(t *testing.T) {
 				t.Errorf("FetchPendingReviews calls after a tick (once=%v) = %d, want %d", tt.once, scm.calls, tt.wantCalls)
 			}
 		})
+	}
+}
+
+func TestOnce_IssueScopeDispatchesOnlyNamedIssues(t *testing.T) {
+	t.Parallel()
+
+	first, second := candidate("id-1", "A-1"), candidate("id-2", "A-2")
+	h := newOnceHarness(t, nil)
+	h.o.issues = NewIssueScope([]string{"A-1"})
+	h.tracker.candidates = []domain.Issue{first, second}
+	h.state.RetryAttempts["id-2"] = &RetryEntry{IssueID: "id-2", Identifier: "A-2", Attempt: 1, DueAtMS: 1}
+	other := newReviewPendingEntry("id-2", 10)
+	other.Identifier = "A-2"
+	h.state.PendingReactions[ReactionKey("id-2", ReactionKindReview)] = other
+
+	got := runUntilSettled(t, h)
+
+	if started := startedWorkspaces(h); !slices.Equal(started, []string{"A-1"}) {
+		t.Errorf("sessions started in workspaces = %v, want [A-1]", started)
+	}
+	if _, retrying := h.state.RetryAttempts["id-2"]; retrying {
+		t.Error("RetryAttempts[id-2] present, want the out-of-scope retry left out of the run")
+	}
+	if _, pending := h.state.PendingReactions[ReactionKey("id-2", ReactionKindReview)]; pending {
+		t.Error("PendingReactions for A-2 present, want the out-of-scope watch left out of the run")
+	}
+	got.Outcomes = nil
+	want := OnceResult{Issues: 1}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("OnceResult() = %+v, want %+v", got, want)
+	}
+}
+
+func TestOnce_IssueScopeRunsReactions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		scope     []string
+		wantCalls int
+		wantKept  bool
+		checkKept bool
+	}{
+		{name: "named issue", scope: []string{"ISS-R-ident"}, wantCalls: 1},
+		{name: "other issue", scope: []string{"OTHER"}, wantCalls: 0, wantKept: false, checkKept: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newOnceHarness(t, nil)
+			h.o.once.followReactions = true
+			h.o.issues = NewIssueScope(tt.scope)
+			scm := &mockSCMAdapter{comments: oldEnoughReviewComments()}
+			h.o.scmAdapter = scm
+			h.o.reviewConfig = defaultReviewConfig()
+			h.state.PendingReactions[ReactionKey("ISS-R", ReactionKindReview)] = newReviewPendingEntry("ISS-R", 10)
+			h.state.Claimed["ISS-R"] = struct{}{}
+
+			h.o.handleTick(context.Background())
+
+			if scm.calls != tt.wantCalls {
+				t.Errorf("FetchPendingReviews calls = %d, want %d", scm.calls, tt.wantCalls)
+			}
+			if tt.checkKept {
+				_, kept := h.state.PendingReactions[ReactionKey("ISS-R", ReactionKindReview)]
+				if kept != tt.wantKept {
+					t.Errorf("pending review kept = %t, want %t", kept, tt.wantKept)
+				}
+			}
+		})
+	}
+}
+
+func TestOnce_IssueScopeSettlesOnEscalation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		prior   RunOutcome
+		want    RunOutcome
+		notSucc bool
+	}{
+		{name: "no earlier outcome", want: RunOutcomeEscalated, notSucc: true},
+		{name: "coding run succeeded", prior: RunOutcomeSucceeded, want: RunOutcomeEscalated, notSucc: true},
+		{name: "coding run failed", prior: RunOutcomeFailed, want: RunOutcomeFailed, notSucc: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newOnceHarness(t, nil)
+			h.o.once.followReactions = true
+			h.o.once.timeout = -1
+			h.o.issues = NewIssueScope([]string{"A-1"})
+			if tt.prior != "" {
+				h.o.once.record("id-1", "A-1", tt.prior)
+			}
+			entry := newReviewPendingEntry("id-1", 9)
+			entry.Identifier = "A-1"
+			entry.EscalatedAt = time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+			h.state.PendingReactions[ReactionKey("id-1", ReactionKindReview)] = entry
+
+			got := runUntilSettled(t, h)
+
+			if got.TimedOut {
+				t.Errorf("OnceResult().TimedOut = true, want false")
+			}
+			want := []OnceOutcome{{Identifier: "A-1", Outcome: tt.want}}
+			if !slices.Equal(got.Outcomes, want) {
+				t.Errorf("OnceResult().Outcomes = %+v, want %+v", got.Outcomes, want)
+			}
+			var wantNot []string
+			if tt.notSucc {
+				wantNot = []string{"A-1"}
+			}
+			if !slices.Equal(got.NotSucceeded, wantNot) {
+				t.Errorf("OnceResult().NotSucceeded = %v, want %v", got.NotSucceeded, wantNot)
+			}
+		})
+	}
+}
+
+func TestOnce_IssueScopeTimesOutWhileAReactionWaits(t *testing.T) {
+	t.Parallel()
+
+	h := newOnceHarness(t, nil)
+	h.o.once.followReactions = true
+	h.o.once.deadline = time.Now().Add(-time.Second)
+	h.o.issues = NewIssueScope([]string{"A-1"})
+	entry := newReviewPendingEntry("id-1", 9)
+	entry.Identifier = "A-1"
+	entry.PendingRetryAt = time.Now().Add(time.Hour)
+	h.state.PendingReactions[ReactionKey("id-1", ReactionKindReview)] = entry
+
+	got := runUntilSettled(t, h)
+
+	if !got.TimedOut || got.Interrupted {
+		t.Errorf("OnceResult() timed out, interrupted = %t, %t, want true, false", got.TimedOut, got.Interrupted)
 	}
 }

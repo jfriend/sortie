@@ -14,11 +14,14 @@ import (
 
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/storage"
+	"github.com/sortie-ai/sortie/internal/storage/sqlite"
+	"github.com/sortie-ai/sortie/internal/waittest"
 )
 
 // assertNoDatabaseFile verifies no .sortie.db exists in workflowDir after a
-// dry-run. Every dry-run test calls this to enforce the read-only invariant:
-// --dry-run must never open or create the SQLite database.
+// dry-run. A dry run never creates a database. A scoped dry run may read an
+// existing one for park records.
 func assertNoDatabaseFile(t *testing.T, workflowDir string) {
 	t.Helper()
 	dbPath := filepath.Join(workflowDir, ".sortie.db")
@@ -447,7 +450,7 @@ func TestRunDryRun_SkipReasonBlockedBy(t *testing.T) {
 	var stderr bytes.Buffer
 	logger := discardStdoutLogger(&stderr)
 
-	code := runDryRun(context.Background(), dryRunTestConfig(10), logger, tracker, nil)
+	code := runDryRun(context.Background(), dryRunTestConfig(10), logger, tracker, nil, nil)
 	if code != 0 {
 		t.Fatalf("runDryRun = %d, want 0", code)
 	}
@@ -479,7 +482,7 @@ func TestRunDryRun_SkipReasonBlockersUnresolved(t *testing.T) {
 	var stderr bytes.Buffer
 	logger := discardStdoutLogger(&stderr)
 
-	code := runDryRun(context.Background(), dryRunTestConfig(10), logger, tracker, resolver)
+	code := runDryRun(context.Background(), dryRunTestConfig(10), logger, tracker, resolver, nil)
 	if code != 0 {
 		t.Fatalf("runDryRun = %d, want 0", code)
 	}
@@ -506,7 +509,7 @@ func TestRunDryRun_SkipReasonBlockersIncomplete(t *testing.T) {
 	var stderr bytes.Buffer
 	logger := discardStdoutLogger(&stderr)
 
-	code := runDryRun(context.Background(), dryRunTestConfig(10), logger, tracker, resolver)
+	code := runDryRun(context.Background(), dryRunTestConfig(10), logger, tracker, resolver, nil)
 	if code != 0 {
 		t.Fatalf("runDryRun = %d, want 0", code)
 	}
@@ -537,7 +540,7 @@ func TestRunDryRun_CapacityFullMakesNoBlockerRead(t *testing.T) {
 	logger := discardStdoutLogger(&stderr)
 
 	// Zero concurrency budget: no candidate ever has a free slot.
-	code := runDryRun(context.Background(), dryRunTestConfig(0), logger, tracker, resolver)
+	code := runDryRun(context.Background(), dryRunTestConfig(0), logger, tracker, resolver, nil)
 	if code != 0 {
 		t.Fatalf("runDryRun = %d, want 0", code)
 	}
@@ -574,7 +577,7 @@ func TestRunDryRun_ReadBudgetPerCycle(t *testing.T) {
 	var stderr bytes.Buffer
 	logger := discardStdoutLogger(&stderr)
 
-	code := runDryRun(context.Background(), dryRunTestConfig(10), logger, tracker, resolver)
+	code := runDryRun(context.Background(), dryRunTestConfig(10), logger, tracker, resolver, nil)
 	if code != 0 {
 		t.Fatalf("runDryRun = %d, want 0", code)
 	}
@@ -600,7 +603,7 @@ func TestRunDryRun_AdvisoriesLoggedBeforeCandidates(t *testing.T) {
 	}}
 
 	var noneStderr bytes.Buffer
-	if code := runDryRun(context.Background(), dryRunTestConfig(10), discardStdoutLogger(&noneStderr), tracker, nil); code != 0 {
+	if code := runDryRun(context.Background(), dryRunTestConfig(10), discardStdoutLogger(&noneStderr), tracker, nil, nil); code != 0 {
 		t.Fatalf("runDryRun = %d, want 0", code)
 	}
 	if got := noneStderr.String(); strings.Contains(got, "level=WARN") {
@@ -617,7 +620,7 @@ func TestRunDryRun_AdvisoriesLoggedBeforeCandidates(t *testing.T) {
 	})
 
 	var stderr bytes.Buffer
-	code := runDryRun(context.Background(), cfg, discardStdoutLogger(&stderr), tracker, nil)
+	code := runDryRun(context.Background(), cfg, discardStdoutLogger(&stderr), tracker, nil, nil)
 	if code != 0 {
 		t.Fatalf("runDryRun = %d, want 0", code)
 	}
@@ -647,4 +650,101 @@ func TestRunDryRun_AdvisoriesLoggedBeforeCandidates(t *testing.T) {
 	if n := strings.Count(got[:candidateAt], "level=WARN"); n != 2 {
 		t.Errorf("WARN records before %q = %d, want 2\nstderr:\n%s", "dry-run: candidate", n, got)
 	}
+}
+
+func TestDryRunIssueScopeRejectsParked(t *testing.T) {
+	dir := t.TempDir()
+	writeScopeIssues(t, dir, []map[string]any{scopeIssue("10001", "PROJ-1", "To Do")})
+	dbPath := filepath.Join(dir, "state.db")
+	seedPark := func(t *testing.T, releasedAt string) {
+		t.Helper()
+		store, err := sqlite.Open(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("Open(%s) error = %v", dbPath, err)
+		}
+		if err := store.Migrate(context.Background()); err != nil {
+			store.Close() //nolint:errcheck // best-effort cleanup after a failed migrate
+			t.Fatalf("Migrate() error = %v", err)
+		}
+		if err := store.UpsertParkedIssue(context.Background(), storage.ParkedIssue{
+			IssueID:    "10001",
+			Identifier: "PROJ-1",
+			Reason:     "agent_blocked",
+			ParkedAt:   "2026-12-05T00:00:00Z",
+			ReleasedAt: releasedAt,
+		}); err != nil {
+			store.Close() //nolint:errcheck // best-effort cleanup after a failed write
+			t.Fatalf("UpsertParkedIssue() error = %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	}
+
+	workflow := fmt.Sprintf(`---
+tracker:
+  kind: file
+  active_states: [To Do]
+  terminal_states: [Done]
+  handoff_state: In Review
+file:
+  path: %[1]s/issues.json
+db_path: %[2]s
+agent:
+  kind: mock
+workspace:
+  root: %[1]s/workspaces
+price_table:
+  fetch: false
+---
+Do {{ .issue.title }}.
+`, dir, dbPath)
+	wfPath := writeCustomWorkflowFile(t, dir, []byte(workflow))
+
+	t.Run("parked", func(t *testing.T) {
+		seedPark(t, "")
+		var stderr lockedBuf
+		code := run(waittest.Context(t), []string{"--dry-run", "--issue", "PROJ-1", "--port", "0", wfPath}, io.Discard, &stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "issue PROJ-1 is ineligible") || !strings.Contains(stderr.String(), "parked") {
+			t.Errorf("run(--dry-run --issue) = %d, stderr %q, want 1 and an ineligible parked issue", code, stderr.String())
+		}
+	})
+
+	t.Run("released", func(t *testing.T) {
+		seedPark(t, "2026-12-05T01:00:00Z")
+		var stderr lockedBuf
+		code := run(waittest.Context(t), []string{"--dry-run", "--issue", "PROJ-1", "--port", "0", wfPath}, io.Discard, &stderr)
+		if code != 0 {
+			t.Errorf("run(--dry-run --issue) = %d, want 0 for a released park; stderr:\n%s", code, stderr.String())
+		}
+	})
+
+	t.Run("no database", func(t *testing.T) {
+		bare := t.TempDir()
+		writeScopeIssues(t, bare, []map[string]any{scopeIssue("10001", "PROJ-1", "To Do")})
+		body := fmt.Sprintf(`---
+tracker:
+  kind: file
+  active_states: [To Do]
+  terminal_states: [Done]
+  handoff_state: In Review
+file:
+  path: %[1]s/issues.json
+agent:
+  kind: mock
+workspace:
+  root: %[1]s/workspaces
+price_table:
+  fetch: false
+---
+Do {{ .issue.title }}.
+`, bare)
+		path := writeCustomWorkflowFile(t, bare, []byte(body))
+		var stderr lockedBuf
+		code := run(waittest.Context(t), []string{"--dry-run", "--issue", "PROJ-1", "--port", "0", path}, io.Discard, &stderr)
+		if code != 0 {
+			t.Errorf("run(--dry-run --issue) = %d, want 0 when no database exists; stderr:\n%s", code, stderr.String())
+		}
+		assertNoDatabaseFile(t, bare)
+	})
 }

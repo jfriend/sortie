@@ -1924,11 +1924,13 @@ func TestOnceExitCode(t *testing.T) {
 		res  orchestrator.OnceResult
 		want int
 	}{
-		"settled":                          {orchestrator.OnceResult{Issues: 1}, 0},
-		"interrupted":                      {orchestrator.OnceResult{Interrupted: true}, 2},
-		"poll failed":                      {orchestrator.OnceResult{PollFailed: true}, 1},
-		"interrupted outranks poll failed": {orchestrator.OnceResult{Interrupted: true, PollFailed: true}, 2},
-		"work did not succeed":             {orchestrator.OnceResult{Issues: 1, NotSucceeded: []string{"PROJ-1"}}, 2},
+		"settled":                           {orchestrator.OnceResult{Issues: 1}, 0},
+		"interrupted":                       {orchestrator.OnceResult{Interrupted: true}, 2},
+		"poll failed":                       {orchestrator.OnceResult{PollFailed: true}, 1},
+		"interrupted outranks poll failed":  {orchestrator.OnceResult{Interrupted: true, PollFailed: true}, 2},
+		"work did not succeed":              {orchestrator.OnceResult{Issues: 1, NotSucceeded: []string{"PROJ-1"}}, 2},
+		"scoped run timed out":              {orchestrator.OnceResult{TimedOut: true}, 2},
+		"timeout outranks a succeeded poll": {orchestrator.OnceResult{TimedOut: true, Issues: 1}, 2},
 	}
 
 	for name, tt := range tests {
@@ -2004,6 +2006,153 @@ Do {{ .issue.title }}.
 			want := map[string]string{"identifier": "PROJ-1", "outcome": tt.wantOutcome}
 			if !slices.ContainsFunc(result["issues"], func(entry map[string]string) bool { return maps.Equal(entry, want) }) {
 				t.Errorf("run(--once) result file = %s, want an issues entry %v", raw, want)
+			}
+		})
+	}
+}
+
+func writeScopeIssues(t *testing.T, dir string, issues []map[string]any) {
+	t.Helper()
+	data, err := json.Marshal(issues)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "issues.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func scopeIssue(id, identifier, state string) map[string]any {
+	return map[string]any{
+		"id": id, "identifier": identifier, "title": identifier, "state": state,
+		"priority": 1, "labels": []string{}, "comments": []any{}, "blocked_by": []any{},
+	}
+}
+
+func TestRunIssueScope(t *testing.T) {
+	active := scopeIssue("10001", "PROJ-1", "To Do")
+	other := scopeIssue("10002", "PROJ-2", "To Do")
+
+	tests := []struct {
+		name      string
+		issues    []map[string]any
+		args      []string
+		handoff   string
+		wantCode  int
+		wantIDs   []string
+		stderrHas string
+	}{
+		{
+			name:     "plain once runs every candidate",
+			issues:   []map[string]any{active, other},
+			args:     []string{"--once"},
+			wantCode: 0,
+			wantIDs:  []string{"PROJ-1", "PROJ-2"},
+		},
+		{
+			name:     "once issue runs the named issue",
+			issues:   []map[string]any{active, other},
+			args:     []string{"--once", "--issue", "PROJ-1", "--timeout", "0"},
+			wantCode: 0,
+			wantIDs:  []string{"PROJ-1"},
+		},
+		{
+			name:     "comma separated issues",
+			issues:   []map[string]any{active, other},
+			args:     []string{"--once", "--issue", "PROJ-2,PROJ-1", "--timeout", "0"},
+			wantCode: 0,
+			wantIDs:  []string{"PROJ-1", "PROJ-2"},
+		},
+		{
+			name:      "unknown issue",
+			issues:    []map[string]any{active},
+			args:      []string{"--issue", "PROJ-9"},
+			wantCode:  1,
+			stderrHas: "issue PROJ-9 is unknown",
+		},
+		{
+			name:      "terminal issue",
+			issues:    []map[string]any{scopeIssue("10001", "PROJ-1", "Done")},
+			args:      []string{"--once", "--issue", "PROJ-1", "--timeout", "0"},
+			wantCode:  1,
+			stderrHas: "issue PROJ-1 is ineligible",
+		},
+		{
+			name:     "handoff issue with nothing pending exits",
+			issues:   []map[string]any{scopeIssue("10001", "PROJ-1", "In Review")},
+			args:     []string{"--once", "--issue", "PROJ-1", "--timeout", "0"},
+			handoff:  "In Review",
+			wantCode: 0,
+			wantIDs:  nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeScopeIssues(t, dir, tt.issues)
+			handoff := "In Review"
+			if tt.handoff != "" {
+				handoff = tt.handoff
+			}
+			workflow := fmt.Sprintf(`---
+tracker:
+  kind: file
+  active_states: [To Do]
+  terminal_states: [Done]
+  handoff_state: %s
+file:
+  path: %[2]s/issues.json
+agent:
+  kind: mock
+workspace:
+  root: %[2]s/workspaces
+polling:
+  interval_ms: 50
+price_table:
+  fetch: false
+---
+Do {{ .issue.title }}.
+`, handoff, dir)
+			wfPath := writeCustomWorkflowFile(t, dir, []byte(workflow))
+			var stderr lockedBuf
+			resultPath := filepath.Join(dir, "result.json")
+			args := append(append([]string{}, tt.args...), "--port", "0", "--once-result", resultPath, wfPath)
+			if !slices.Contains(tt.args, "--once") {
+				args = append(append([]string{}, tt.args...), "--port", "0", wfPath)
+			}
+
+			code := run(waittest.Context(t), args, io.Discard, &stderr)
+			if code != tt.wantCode {
+				t.Fatalf("run(%q) = %d, want %d; stderr:\n%s", tt.args, code, tt.wantCode, stderr.String())
+			}
+			if tt.stderrHas != "" && !strings.Contains(stderr.String(), tt.stderrHas) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tt.stderrHas)
+			}
+			if tt.wantCode != 0 {
+				return
+			}
+			raw, err := os.ReadFile(resultPath)
+			if err != nil {
+				t.Fatalf("result file: %v; stderr:\n%s", err, stderr.String())
+			}
+			var result struct {
+				Issues []struct {
+					Identifier string `json:"identifier"`
+				} `json:"issues"`
+			}
+			if err := json.Unmarshal(raw, &result); err != nil {
+				t.Fatalf("decoding result file %s: %v", raw, err)
+			}
+			got := make([]string, len(result.Issues))
+			for i, issue := range result.Issues {
+				got[i] = issue.Identifier
+			}
+			slices.Sort(got)
+			want := slices.Clone(tt.wantIDs)
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Errorf("result identifiers = %v, want %v; stderr:\n%s", got, want, stderr.String())
 			}
 		})
 	}

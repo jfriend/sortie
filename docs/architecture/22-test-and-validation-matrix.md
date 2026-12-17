@@ -577,6 +577,10 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 - `--once-result <path>` writes the latest outcome of each issue that has one, so an attempt that fails and recovers on a retry in the same process is reported `succeeded`
 - Under `--once`, no pull request reaction step or label-command step runs while a reaction entry is pending, and an issue that a later fetch returns but the single poll did not is never dispatched
 - `--once` combined with `--dry-run` is rejected with exit status `1` before any workflow file is read
+- `--issue` repeats and accepts commas. An empty identifier, `--timeout` without both `--once` and `--issue`, a negative `--timeout`, and a duration that does not parse are rejected with exit status `1` before any workflow file is read
+- An unknown identifier, a terminal issue, an active issue the tracker query does not return, and a parked issue fail startup with exit status `1` and a message that names the identifier, including under `--dry-run`. An issue in the handoff state is eligible. A dry run reads an existing database for the park rule and never creates one. A released park does not fail startup
+- `--once --issue` dispatches and recovers only the named issues, runs review and CI reactions, and exits when those issues are stable, when a standing escalation is the remaining watch (status `2`, outcome `escalated`, including over a succeeded coding run), or when `--timeout` elapses (status `2`). The default deadline is 15 minutes, and `--timeout 0` waits until the issues are stable
+- Plain `--once`, with no `--issue`, still skips reaction and label-command steps, does not wait on pending reactions, and has no deadline
 - Without `--once`, the CLI exits `0` after a signal, as before
 
 ### 17.8 Real Integration Profile (Recommended)
