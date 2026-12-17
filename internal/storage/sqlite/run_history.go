@@ -162,8 +162,8 @@ func insertRunHistory(ctx context.Context, ex statementExecer, run storage.RunHi
 
 	res, err := ex.ExecContext(ctx,
 		`INSERT INTO run_history
-			(issue_id, identifier, display_identifier, attempt, agent_adapter, workspace, started_at, completed_at, status, error, workflow_file, turns_completed, review_metadata, rule_name, template_id, input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens, tokens_measured, unaccounted_turns, configured_model, configured_effort, reported_model, stage_previous, stage_previous_outcome, chain_id, stage_target, stage_result, issue_title, issue_url, dispatched_at, last_prompt_at, trigger, reaction_kind, session_id, ssh_host, first_after_hop, dispatch_id, agent_blocked, estimated_cost_usd, cost_status, declared_outcome, agent_text, skills, usage_provenance, usage_completeness)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(issue_id, identifier, display_identifier, attempt, agent_adapter, workspace, started_at, completed_at, status, error, workflow_file, turns_completed, review_metadata, rule_name, template_id, input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens, tokens_measured, unaccounted_turns, configured_model, configured_effort, reported_model, stage_previous, stage_previous_outcome, chain_id, stage_target, stage_result, issue_title, issue_url, dispatched_at, last_prompt_at, trigger, reaction_kind, session_id, ssh_host, first_after_hop, dispatch_id, agent_blocked, estimated_cost_usd, cost_status, declared_outcome, agent_text, skills, usage_provenance, usage_completeness, job_kind)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.IssueID, run.Identifier, dispIDVal, run.Attempt, run.AgentAdapter,
 		run.Workspace, run.StartedAt, run.CompletedAt, run.Status, errVal, wfVal,
 		run.TurnsCompleted, reviewMetaVal, run.RuleName, run.TemplateID,
@@ -175,7 +175,7 @@ func insertRunHistory(ctx context.Context, ex statementExecer, run storage.RunHi
 		dispatchIDVal, run.AgentBlocked,
 		nullFloat(run.EstimatedCostUSD), nullIfEmpty(run.CostStatus),
 		run.DeclaredOutcome, run.AgentText, skillsVal,
-		usageProvenanceVal, usageCompletenessVal,
+		usageProvenanceVal, usageCompletenessVal, run.JobKind,
 	)
 	if err != nil {
 		return storage.RunHistory{}, fmt.Errorf("append run history for %q: %w", run.IssueID, err)
@@ -438,7 +438,7 @@ func (s *Store) QueryRunHistory(ctx context.Context, f storage.RunHistoryFilter)
 			issue_title, issue_url, dispatched_at,
 			trigger, reaction_kind, session_id, ssh_host, dispatch_id,
 			estimated_cost_usd, cost_status, declared_outcome, agent_text, skills,
-			usage_completeness, usage_provenance
+			usage_completeness, usage_provenance, job_kind
 		FROM run_history`
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ") //nolint:gosec // conds holds only fixed predicates with ? placeholders; values are bound via args
@@ -468,7 +468,7 @@ func (s *Store) QueryRunHistory(ctx context.Context, f storage.RunHistoryFilter)
 			&r.IssueTitle, &r.IssueURL, &r.DispatchedAt,
 			&triggerVal, &reactionVal, &sessionVal, &hostVal, &dispatchIDVal,
 			&costVal, &costStatusVal, &r.DeclaredOutcome, &r.AgentText, &skillsVal,
-			&completenessVal, &provenanceVal,
+			&completenessVal, &provenanceVal, &r.JobKind,
 		); err != nil {
 			return nil, fmt.Errorf("scan run history: %w", err)
 		}

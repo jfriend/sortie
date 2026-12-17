@@ -391,7 +391,21 @@ One row per issue whose current budget hold has been announced to at least one d
 | `issue_id`   | TEXT PK | Tracker-internal issue ID; the primary key is composite with `comment_id` |
 | `comment_id` | TEXT PK | The identity `comment_issue` returned                                 |
 
-One row per comment the `tracker_comment` destination posted, written after the post and before the delivery completes. A comment is listed on its issue from the moment the tracker creates it, and its row exists once its delivery returns, so a reader that waited for a delivery finds the row of that delivery's comment and a detached delivery gives a reader no such order. The comment feed is the reader that supplies the order: the destination registers each post before it creates the comment and clears the registration when the post returns, with or without an error, and the feed reads this table only after it has read the issue's comments and the issue's posts in flight have returned. That destination is the only writer, and every comment Sortie posts passes through it. A pair written again changes nothing. Nothing deletes a row, because a comment stays on its issue when the issue closes or reopens. A post whose response was lost and a failed write leave no row. The table starts empty on upgrade, so a comment Sortie posted before the upgrade has none. The record is how Sortie tells its own comments from a person's among an issue's comments.
+One row per comment the `tracker_comment` destination posted, written after the post and before the delivery completes. A comment is listed on its issue from the moment the tracker creates it, and its row exists once its delivery returns, so a reader that waited for a delivery finds the row of that delivery's comment and a detached delivery gives a reader no such order. The comment feed is the reader that supplies the order: the destination registers each post before it creates the comment and clears the registration when the post returns, with or without an error, and the feed reads this table only after it has read the issue's comments and the issue's posts in flight have returned. That destination writes the rows for the comments it posts. The refinement gate is the other writer: it records its park comments here and does not record the refined-spec comment, so the comment feed keeps the spec. A pair written again changes nothing. Nothing deletes a row, because a comment stays on its issue when the issue closes or reopens. A post whose response was lost and a failed write leave no row. The table starts empty on upgrade, so a comment Sortie posted before the upgrade has none. The record is how Sortie tells its own comments from a person's among an issue's comments.
+
+**`issue_refinements`**: the one refinement pass of an issue
+
+| Column       | Type    | Notes                                                                 |
+| ------------ | ------- | --------------------------------------------------------------------- |
+| `issue_id`   | TEXT PK | Tracker-internal issue ID                                            |
+| `status`     | TEXT    | `started`, `refined`, `open_question`, `failed`, `parked`, or `released`. `released` means a person removed the park label and the gate no longer holds the issue |
+| `detail`     | TEXT    | The question, the failure, or what was still missing; empty when none |
+| `spec`       | TEXT    | The refined-spec comment body; empty when the pass produced none     |
+| `updated_at` | TEXT    | RFC 3339 timestamp in UTC                                             |
+
+One row per issue, ever. The row is written with status `started` before the refinement session starts, so a restart cannot start a second one. A later write replaces the status, detail, and spec. Nothing deletes a row.
+
+`run_history.job_kind` is `refinement` for a refinement session and empty for every other run. The row counts as an agent session the same way any other run does.
 
 **`given_comments`**: the comments each agent conversation on an issue was given, per issue
 

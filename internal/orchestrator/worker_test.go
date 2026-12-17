@@ -251,6 +251,7 @@ type mockTrackerAdapter struct {
 	// goroutines can write it concurrently within a single tick.
 	commentMu    sync.Mutex
 	commentCalls []commentIssueCall
+	labelCalls   []labelCall
 
 	fetchIssueByIDMu    sync.Mutex
 	fetchIssueByIDCalls []string
@@ -349,7 +350,15 @@ func commentResult(err error) (string, error) {
 	return testCommentID, nil
 }
 
-func (m *mockTrackerAdapter) AddLabel(_ context.Context, _ string, _ string) error {
+type labelCall struct {
+	IssueID string
+	Label   string
+}
+
+func (m *mockTrackerAdapter) AddLabel(_ context.Context, issueID string, label string) error {
+	m.commentMu.Lock()
+	m.labelCalls = append(m.labelCalls, labelCall{IssueID: issueID, Label: label})
+	m.commentMu.Unlock()
 	return nil
 }
 
@@ -6384,6 +6393,50 @@ func TestRunWorkerAttempt_SessionToolRegistryFunc(t *testing.T) {
 			t.Errorf("first-turn prompt missing fallback tool heading \"### tracker_api\":\n%s", p)
 		}
 	})
+}
+
+func TestRunWorkerAttempt_RefinementScratchDoesNotCreateCodingWorkspace(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	cfg := defaultWorkerConfig(tmpDir)
+	cfg.Hooks.AfterCreate = "echo should-not-run"
+	cfg.Hooks.BeforeRun = "echo should-not-run"
+	cfg.Tracker.HandoffEvidence = config.HandoffEvidenceStrict
+
+	ec := newExitCapture()
+	deps := WorkerDeps{
+		TrackerAdapter:         &mockTrackerAdapter{},
+		AgentAdapter:           &mockAgentAdapter{},
+		ConfigFunc:             func() config.ServiceConfig { return cfg },
+		PromptTemplateByIDFunc: func(_ string) *prompt.Template { return mustParseTemplate(t, "{{ .issue.title }}") },
+		OnEvent:                func(_ string, _ domain.AgentEvent) {},
+		OnExit:                 ec.onExit,
+		Logger:                 discardLogger(),
+		Posture:                PostureReview,
+		EphemeralWorkspace:     true,
+		DispatchID:             "RUN1",
+	}
+
+	RunWorkerAttempt(context.Background(), workerTestIssue(), nil, deps)
+	result := ec.waitResult(t)
+
+	coding := filepath.Join(tmpDir, "TEST-1")
+	if _, err := os.Stat(coding); !os.IsNotExist(err) {
+		t.Fatalf("coding workspace stat = %v, want the refinement session not to create it", err)
+	}
+	if !strings.Contains(result.WorkspacePath, string(filepath.Separator)+workspace.RefineScratchDir+string(filepath.Separator)) {
+		t.Fatalf("WorkspacePath = %q, want a refinement scratch", result.WorkspacePath)
+	}
+	if _, err := os.Stat(result.WorkspacePath); !os.IsNotExist(err) {
+		t.Fatalf("scratch directory stat = %v, want it removed when the session ends", err)
+	}
+	if result.HandoffEvidenceBaseline != nil || result.HandoffEvidenceBaselineError != nil {
+		t.Errorf("handoff baseline = %v err = %v, want neither for a refinement scratch", result.HandoffEvidenceBaseline, result.HandoffEvidenceBaselineError)
+	}
+	if result.ExitKind != WorkerExitNormal {
+		t.Fatalf("ExitKind = %s, error = %v", result.ExitKind, result.Error)
+	}
 }
 
 func TestRunWorkerAttempt_ReadOnly_NoCloneWorkspace(t *testing.T) {

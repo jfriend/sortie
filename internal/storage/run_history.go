@@ -171,6 +171,10 @@ type RunHistory struct {
 	// ReactionKind is the dispatching retry's reaction kind; empty when none.
 	ReactionKind string
 
+	// JobKind is "refinement" for a refinement session and empty for every
+	// other run. It does not change which rows count as agent sessions.
+	JobKind string
+
 	// SessionID is the agent session the run used; empty when the run
 	// started none.
 	SessionID string

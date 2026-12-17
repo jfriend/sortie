@@ -194,6 +194,17 @@ type Metrics interface {
 	// Called once per scored dispatch. A scoring failure increments nothing.
 	IncIssueReadiness(verdict string)
 
+	// IncRefinement increments the refinement-gate counter. result is
+	// "started", "refined", "open_question", "parked", "failed", or
+	// "released" (sortie_refinement_total{result} counter).
+	IncRefinement(result string)
+
+	// IncRefinementSanitized adds n to the counter of branch-history
+	// instructions removed from a refinement spec
+	// (sortie_refinement_sanitized_total). n is the number of lines
+	// replaced. A spec that needs no change adds nothing.
+	IncRefinementSanitized(n int)
+
 	// IncCandidateHolds increments the counter of candidates the
 	// dispatch loop held. reason is "blocked_by",
 	// "blockers_unresolved", "blockers_not_read",
@@ -278,6 +289,8 @@ func (*NoopMetrics) IncMergeConflictChecks(string)                         {}
 func (*NoopMetrics) IncMergeConflictEscalations(string)                    {}
 func (*NoopMetrics) IncDispatchRuleMatch(string, string)                   {}
 func (*NoopMetrics) IncIssueReadiness(string)                              {}
+func (*NoopMetrics) IncRefinement(string)                                  {}
+func (*NoopMetrics) IncRefinementSanitized(int)                            {}
 func (*NoopMetrics) IncCandidateHolds(string)                              {}
 func (*NoopMetrics) IncBudgetExhaustions(string)                           {}
 func (*NoopMetrics) IncRunsStoppedByBudget(string)                         {}

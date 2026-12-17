@@ -4,19 +4,56 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 )
 
-// ReadinessConfig is the report-only issue readiness check. The zero
-// value is off. [DefaultReadinessConfig] is what a workflow gets when
-// the readiness key is absent: the check runs on every lane and posts
-// its comment.
+// ReadinessConfig is the report-only issue readiness check, plus the
+// optional refinement gate. The zero value is off. [DefaultReadinessConfig]
+// is what a workflow gets when the readiness key is absent: the check
+// runs on every lane, posts its comment, and the gate is off.
 type ReadinessConfig struct {
 	Enabled    bool
 	Comment    bool
 	Thresholds ReadinessThresholds
 	Criteria   ReadinessCriteria
+	Gate       ReadinessGate
 }
+
+// ReadinessGate is the opt-in refinement gate. The zero value is off:
+// no lane is gated, and dispatch stays report-only.
+type ReadinessGate struct {
+	Enabled     bool
+	Lanes       []string
+	Trigger     string
+	ParkLabel   string
+	RefineAgent RefineAgentConfig
+
+	// RefineCheckout gives the refinement session a read-only working copy
+	// of the repository by running the workflow's after_create hook in its
+	// scratch directory. On by default; it does nothing when the workflow
+	// has no after_create hook.
+	RefineCheckout bool
+}
+
+// RefineAgentConfig is the agent that runs the one refinement pass.
+// Kind is required when the gate is enabled. Model empty uses the
+// kind's own model. MaxTurns and MaxCostUSD bound that one session.
+type RefineAgentConfig struct {
+	Kind       string
+	Model      string
+	MaxTurns   int
+	MaxCostUSD float64
+}
+
+// Gate trigger values. TriggerBorderline also holds not_ready.
+const (
+	GateTriggerNotReady   = "not_ready"
+	GateTriggerBorderline = "borderline"
+)
+
+// DefaultParkLabel is the label added when a gated issue stays undispatched.
+const DefaultParkLabel = "needs-input"
 
 // ReadinessThresholds are the score cutoffs. A score at or above Ready
 // is ready. A score at or above Borderline and below Ready is
@@ -76,6 +113,45 @@ func DefaultReadinessConfig() ReadinessConfig {
 				MaxAreas:          6,
 			},
 		},
+		Gate: DefaultReadinessGate(),
+	}
+}
+
+// DefaultReadinessGate is off, holds only not_ready, and parks with needs-input.
+func DefaultReadinessGate() ReadinessGate {
+	return ReadinessGate{
+		Enabled:   false,
+		Trigger:   GateTriggerNotReady,
+		ParkLabel: DefaultParkLabel,
+
+		RefineCheckout: true,
+	}
+}
+
+// AppliesTo reports whether the gate holds ruleName or any of matchLabels.
+// An empty lanes list matches nothing.
+func (g ReadinessGate) AppliesTo(ruleName string, matchLabels []string) bool {
+	if !g.Enabled || len(g.Lanes) == 0 {
+		return false
+	}
+	for _, lane := range g.Lanes {
+		if lane == ruleName {
+			return true
+		}
+		if slices.Contains(matchLabels, lane) {
+			return true
+		}
+	}
+	return false
+}
+
+// Triggers reports whether verdict should hold the lane agent.
+func (g ReadinessGate) Triggers(verdict string) bool {
+	switch g.Trigger {
+	case GateTriggerBorderline:
+		return verdict == "not_ready" || verdict == "borderline"
+	default:
+		return verdict == "not_ready"
 	}
 }
 
@@ -95,7 +171,7 @@ func buildReadinessConfig(raw map[string]any) (ReadinessConfig, error) {
 	if len(m) == 0 {
 		return cfg, nil
 	}
-	if err := rejectUnknownKeys("readiness", m, "enabled", "comment", "thresholds", "criteria"); err != nil {
+	if err := rejectUnknownKeys("readiness", m, "enabled", "comment", "thresholds", "criteria", "gate"); err != nil {
 		return ReadinessConfig{}, err
 	}
 
@@ -116,7 +192,146 @@ func buildReadinessConfig(raw map[string]any) (ReadinessConfig, error) {
 	if err := fillReadinessCriteria(m, &cfg); err != nil {
 		return ReadinessConfig{}, err
 	}
+	if err := fillReadinessGate(m, &cfg); err != nil {
+		return ReadinessConfig{}, err
+	}
 	return cfg, nil
+}
+
+func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
+	v, ok := m["gate"]
+	if !ok || v == nil {
+		return nil
+	}
+	g, ok := v.(map[string]any)
+	if !ok {
+		return &ConfigError{Field: "readiness.gate", Message: fmt.Sprintf("expected map, got %T", v)}
+	}
+	if err := rejectUnknownKeys("readiness.gate", g, "enabled", "lanes", "trigger", "park_label", "refine_checkout", "refine_agent"); err != nil {
+		return err
+	}
+	enabled, err := boolField(g, "enabled", "readiness.gate.enabled", false)
+	if err != nil {
+		return err
+	}
+	lanes, err := stringListField(g, "lanes", "readiness.gate.lanes")
+	if err != nil {
+		return err
+	}
+	trigger := cfg.Gate.Trigger
+	if raw, ok := g["trigger"]; ok && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return &ConfigError{Field: "readiness.gate.trigger", Message: fmt.Sprintf("expected string, got %T", raw)}
+		}
+		s = strings.TrimSpace(s)
+		if s != GateTriggerNotReady && s != GateTriggerBorderline {
+			return &ConfigError{Field: "readiness.gate.trigger", Message: "must be not_ready or borderline"}
+		}
+		trigger = s
+	}
+	label := cfg.Gate.ParkLabel
+	if raw, ok := g["park_label"]; ok && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return &ConfigError{Field: "readiness.gate.park_label", Message: fmt.Sprintf("expected string, got %T", raw)}
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return &ConfigError{Field: "readiness.gate.park_label", Message: "must not be empty"}
+		}
+		label = s
+	}
+	checkout, err := boolField(g, "refine_checkout", "readiness.gate.refine_checkout", cfg.Gate.RefineCheckout)
+	if err != nil {
+		return err
+	}
+	agent, err := fillRefineAgent(g)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		if strings.TrimSpace(agent.Kind) == "" {
+			return &ConfigError{Field: "readiness.gate.refine_agent.kind", Message: "must be set when readiness.gate.enabled is true"}
+		}
+		if agent.MaxTurns <= 0 {
+			return &ConfigError{Field: "readiness.gate.refine_agent.max_turns", Message: "must be greater than 0 when readiness.gate.enabled is true"}
+		}
+		if agent.MaxCostUSD <= 0 {
+			return &ConfigError{Field: "readiness.gate.refine_agent.max_cost_usd", Message: "must be greater than 0 when readiness.gate.enabled is true"}
+		}
+	}
+	cfg.Gate = ReadinessGate{
+		Enabled:     enabled,
+		Lanes:       lanes,
+		Trigger:     trigger,
+		ParkLabel:   label,
+		RefineAgent: agent,
+
+		RefineCheckout: checkout,
+	}
+	return nil
+}
+
+func fillRefineAgent(parent map[string]any) (RefineAgentConfig, error) {
+	v, ok := parent["refine_agent"]
+	if !ok || v == nil {
+		return RefineAgentConfig{}, nil
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return RefineAgentConfig{}, &ConfigError{Field: "readiness.gate.refine_agent", Message: fmt.Sprintf("expected map, got %T", v)}
+	}
+	if err := rejectUnknownKeys("readiness.gate.refine_agent", m, "kind", "model", "max_turns", "max_cost_usd"); err != nil {
+		return RefineAgentConfig{}, err
+	}
+	kind, err := optionalString(m, "kind", "readiness.gate.refine_agent.kind")
+	if err != nil {
+		return RefineAgentConfig{}, err
+	}
+	model, err := optionalString(m, "model", "readiness.gate.refine_agent.model")
+	if err != nil {
+		return RefineAgentConfig{}, err
+	}
+	turns, err := optionalPositiveInt(m, "max_turns", "readiness.gate.refine_agent.max_turns")
+	if err != nil {
+		return RefineAgentConfig{}, err
+	}
+	cost, err := coerceNonNegativeFiniteFloat(m, "max_cost_usd", "readiness.gate.refine_agent.max_cost_usd")
+	if err != nil {
+		return RefineAgentConfig{}, err
+	}
+	if _, set := m["max_cost_usd"]; set && m["max_cost_usd"] != nil && cost == 0 {
+		return RefineAgentConfig{}, &ConfigError{Field: "readiness.gate.refine_agent.max_cost_usd", Message: "must be greater than 0"}
+	}
+	return RefineAgentConfig{Kind: kind, Model: model, MaxTurns: turns, MaxCostUSD: cost}, nil
+}
+
+func optionalString(m map[string]any, key, field string) (string, error) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", &ConfigError{Field: field, Message: fmt.Sprintf("expected string, got %T", v)}
+	}
+	return strings.TrimSpace(s), nil
+}
+
+func optionalPositiveInt(m map[string]any, key, field string) (int, error) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, nil
+	}
+	n, err := coerceInt(v)
+	if err != nil {
+		return 0, &ConfigError{Field: field, Message: integerFaultMessage(err, fmt.Sprintf("invalid integer value: %v", v))}
+	}
+	if n <= 0 {
+		return 0, &ConfigError{Field: field, Message: "must be greater than 0"}
+	}
+	return n, nil
 }
 
 func fillReadinessThresholds(m map[string]any, cfg *ReadinessConfig) error {

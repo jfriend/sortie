@@ -180,6 +180,26 @@ func TestHeuristicCriteria(t *testing.T) {
 			id:   CriterionQuestions, want: GradeFail,
 		},
 		{
+			name: "questions decided colon is not a marker",
+			in:   Input{Body: "Decided: use option (a)."},
+			id:   CriterionQuestions, want: GradePass,
+		},
+		{
+			name: "questions decided is not a marker",
+			in:   Input{Body: "Jonathan decided to use option (a)."},
+			id:   CriterionQuestions, want: GradePass,
+		},
+		{
+			name: "questions decision is not a marker",
+			in:   Input{Body: "Decision: use option (a)."},
+			id:   CriterionQuestions, want: GradePass,
+		},
+		{
+			name: "questions todo decide which",
+			in:   Input{Body: "TODO: decide which file owns the change."},
+			id:   CriterionQuestions, want: GradeFail,
+		},
+		{
 			name: "questions unclear",
 			in:   Input{Body: "The scope is unclear."},
 			id:   CriterionQuestions, want: GradeFail,
@@ -199,6 +219,14 @@ func TestHeuristicCriteria(t *testing.T) {
 			in: Input{
 				Body:     "The behavior is specified.",
 				Comments: []string{Marker + "\nIs this ready? TBD"},
+			},
+			id: CriterionQuestions, want: GradePass,
+		},
+		{
+			name: "questions park comment is ignored",
+			in: Input{
+				Body:     "The behavior is specified.",
+				Comments: []string{ParkMarker + "\nIs this ready? TBD"},
 			},
 			id: CriterionQuestions, want: GradePass,
 		},
@@ -230,6 +258,35 @@ func TestHeuristicCriteria(t *testing.T) {
 			}
 			if got.Grade != GradePass && got.Gap == "" {
 				t.Errorf("non-pass gap is empty")
+			}
+		})
+	}
+}
+
+func TestQuestionMarkersMatchWholeWords(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultSettings()
+	cases := []struct {
+		body   string
+		want   Grade
+		reason string
+	}{
+		{body: "Decided: use option (a).", want: GradePass, reason: "No open questions."},
+		{body: "Jonathan decided to use option (a).", want: GradePass, reason: "No open questions."},
+		{body: "Decision: use option (a).", want: GradePass, reason: "No open questions."},
+		{body: "TODO: decide which file owns the change.", want: GradeFail, reason: "Unresolved: TODO, decide."},
+	}
+	for _, tt := range cases {
+		t.Run(tt.body, func(t *testing.T) {
+			t.Parallel()
+			report, err := (Heuristic{}).Score(context.Background(), Input{Body: tt.body}, cfg)
+			if err != nil {
+				t.Fatalf("Score: %v", err)
+			}
+			got := criterionByID(t, report, CriterionQuestions)
+			if got.Grade != tt.want || got.Reason != tt.reason {
+				t.Errorf("questions = %s %q, want %s %q", got.Grade, got.Reason, tt.want, tt.reason)
 			}
 		})
 	}

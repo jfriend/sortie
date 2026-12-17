@@ -143,6 +143,8 @@ func TestNewPromMetrics(t *testing.T) {
 	m.IncDispatchRuleMatch("rule", "bug-rule")
 	m.IncCandidateHolds("blocked_by")
 	m.IncIssueReadiness("ready")
+	m.IncRefinement("started")
+	m.IncRefinementSanitized(2)
 	m.IncBudgetExhaustions("session_budget")
 	m.IncRunsStoppedByBudget("token_budget")
 	m.SetBudgetExhaustedIssues("session_budget", 1)
@@ -318,6 +320,20 @@ func TestPromMetricsCounters(t *testing.T) {
 		}
 		if got := counterValue(t, families, "sortie_retries_total", map[string]string{"trigger": "continuation"}); got != 1 {
 			t.Errorf("sortie_retries_total{trigger=continuation} = %v, want 1", got)
+		}
+	})
+
+	t.Run("IncRefinementSanitized", func(t *testing.T) {
+		t.Parallel()
+
+		m := newTestMetrics(t)
+		m.IncRefinementSanitized(0)
+		m.IncRefinementSanitized(2)
+		m.IncRefinementSanitized(1)
+
+		families := gatherFamilies(t, m)
+		if got := counterValue(t, families, "sortie_refinement_sanitized_total", map[string]string{}); got != 3 {
+			t.Errorf("sortie_refinement_sanitized_total = %v, want 3", got)
 		}
 	})
 

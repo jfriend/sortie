@@ -53,6 +53,7 @@ type runResponse struct {
 	AgentText            *string             `json:"agent_text"`
 	RuleName             string              `json:"rule_name,omitempty"`
 	AgentKind            string              `json:"agent_kind,omitempty"`
+	Kind                 string              `json:"kind,omitempty"`
 	ConfiguredModel      string              `json:"configured_model,omitempty"`
 	ConfiguredEffort     string              `json:"configured_effort,omitempty"`
 	ModelName            string              `json:"model_name,omitempty"`
@@ -333,6 +334,7 @@ func toRunResponse(e RunHistoryEntry, chains [][]string) runResponse {
 		Status:               e.Status,
 		RuleName:             e.RuleName,
 		AgentKind:            e.AgentKind,
+		Kind:                 e.JobKind,
 		ConfiguredModel:      e.ConfiguredModel,
 		ConfiguredEffort:     e.ConfiguredEffort,
 		ModelName:            e.ReportedModel,

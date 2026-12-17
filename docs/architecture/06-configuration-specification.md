@@ -257,6 +257,15 @@ This section is intentionally redundant so a coding agent can implement the conf
 - `readiness.criteria.scope.max_checklist_items`: integer, default `15`, greater than 0
 - `readiness.criteria.scope.max_areas`: integer, default `6`, greater than 0
 - `readiness.criteria.scope.patterns`, `readiness.criteria.questions.markers`, `readiness.criteria.questions.patterns`: lists of non-empty strings, default empty; extra ways for that criterion to fail; each pattern must compile
+- `readiness.gate`: map, optional; absent leaves the gate off; unknown keys are errors
+- `readiness.gate.enabled`: boolean, default `false`; `false` or an empty `lanes` list leaves every lane report-only
+- `readiness.gate.lanes`: list of strings, default empty; a lane matches a dispatch rule's name or a label in that rule's `match.labels`
+- `readiness.gate.trigger`: `not_ready` (default) or `borderline`; `borderline` also holds `not_ready`
+- `readiness.gate.park_label`: string, default `needs-input`
+- `readiness.gate.refine_agent.kind`: string, required when `enabled` is true
+- `readiness.gate.refine_agent.model`: string, optional
+- `readiness.gate.refine_agent.max_turns`: integer greater than 0, required when `enabled` is true
+- `readiness.gate.refine_agent.max_cost_usd`: number greater than 0, required when `enabled` is true
 - `server.port` (extension): integer, optional; overrides the default server port (7678); `0` disables the HTTP server; CLI `--port` takes precedence
 - `server.host` (extension): string (IP address), optional; overrides the default bind address (`127.0.0.1`); must be a parseable IP; CLI `--host` takes precedence; restart required
 - `token_rates` (extension): map, optional; keys are agent kinds or model names, each entry a map of `input_per_mtok`, `output_per_mtok`, `cache_read_per_mtok`, and `cache_write_per_mtok` in USD per million tokens; a kind entry prices every model of its kind alike and keeps the input-rate fallback for an unset cache rate; a model entry for a model no table lists should set every rate, and one that does not draws a `sortie validate` warning and prices the classes it sets; applies on reload; see Section 13.5

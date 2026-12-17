@@ -502,13 +502,13 @@ hooks:
   timeout_ms: 120000
 ```
 
-> **Note:** `after_create` runs only when Sortie first creates the per-issue workspace directory, so the directory is empty when the clone runs. If `after_create` fails, Sortie removes the directory before the next retry, so a retry also starts from an empty directory. A clone error such as "destination path already exists" or "directory not empty" does not come from this example on the normal path.
+> **Note:** `after_create` runs when Sortie creates the per-issue workspace directory, and when a directory is already there but population never finished (no `.sortie/after_create` marker, and neither a Git work tree nor any file outside `.sortie`). That incomplete directory is emptied first, so the clone still runs in an empty directory. A workspace that already holds a checkout is reused and `after_create` does not run again. If `after_create` fails, Sortie removes the directory before the next retry, so a retry also starts from an empty directory. A clone error such as "destination path already exists" or "directory not empty" does not come from this example on the normal path.
 >
 > Hooks also run with a restricted environment: an allowlist (including `HOME` and `SSH_AUTH_SOCK`) plus `SORTIE_*` variables. Sortie strips any variable outside that set, such as `GIT_SSH_COMMAND`, so an SSH clone must reach its key through the SSH agent (`SSH_AUTH_SOCK`) or through `~/.ssh` via `HOME`, not through a stripped variable. See Section 6.2 for the full allowlist.
 
 | Field           | Type                           | Required | Default  | Dynamic Reload         | Description                                                                          |
 | --------------- | ------------------------------ | -------- | -------- | ---------------------- | ------------------------------------------------------------------------------------ |
-| `after_create`  | multiline shell script or null | No       | _(none)_ | Future hook executions | Runs only when a workspace directory is **newly created**.                           |
+| `after_create`  | multiline shell script or null | No       | _(none)_ | Future hook executions | Runs when a workspace directory is **newly created**, and when an existing directory has never completed population. |
 | `before_run`    | multiline shell script or null | No       | _(none)_ | Future hook executions | Runs before each agent attempt, after workspace preparation.                         |
 | `after_run`     | multiline shell script or null | No       | _(none)_ | Future hook executions | Runs after each agent attempt (success, failure, timeout, or cancellation).          |
 | `before_remove` | multiline shell script or null | No       | _(none)_ | Future hook executions | Runs before workspace deletion, if the directory exists.                             |
@@ -2019,7 +2019,7 @@ A reload applies to runs that start after it. A run reads the block once, when i
 
 ### 2.13 `readiness` (report-only issue readiness)
 
-Just before Sortie dispatches an issue, on every lane, every dispatch rule, and every agent kind, it scores the issue and may post one comment. The score never blocks, delays, labels, parks, changes state, or changes the prompt or the dispatch. Omitting the key turns the check on and turns the comment on.
+Just before Sortie dispatches an issue, on every lane, every dispatch rule, and every agent kind, it scores the issue and may post one comment. On a lane the refinement gate does not hold, the score does not block, delay, label, park, change state, or change the prompt or the dispatch. The gate is off unless `readiness.gate` names a lane. Omitting the key turns the check on, turns the comment on, and leaves the gate off.
 
 ```yaml
 readiness: # optional; every key is optional
@@ -2045,9 +2045,42 @@ readiness: # optional; every key is optional
     questions:
       markers: []
       patterns: []
+  # gate:                     # off unless enabled and lanes is non-empty
+  #   enabled: false
+  #   lanes: []               # rule names, or match labels such as lane:dsh
+  #   trigger: not_ready      # or borderline, which also holds not_ready
+  #   park_label: needs-input
+  #   refine_agent:
+  #     kind: claude-code
+  #     model: strong-model
+  #     max_turns: 4
+  #     max_cost_usd: 2
 ```
 
-The score reads the title, the body, and the labels, plus comments when the dispatch already loaded them. It does not fetch comments in order to score, and it skips its own comment. Each criterion is pass (1), partial (0.5), or fail (0):
+Rule names cannot contain a colon. To arm the gate for the issues a `lane:dsh` label selects, name the rule `dsh`, match that label, and list the label in `lanes`:
+
+```yaml
+# dispatch:
+#   rules:
+#     - name: dsh
+#       match:
+#         labels: ["lane:dsh"]
+# readiness:
+#   gate:
+#     enabled: true
+#     lanes: ["lane:dsh"]
+#     trigger: not_ready
+#     park_label: needs-input
+#     refine_agent:
+#       kind: claude-code
+#       model: strong-model
+#       max_turns: 4
+#       max_cost_usd: 2
+```
+
+The example stays commented. An operator arms the gate by removing the comment marks. Sortie does not arm it.
+
+The score reads the title, the body, and the labels, plus comments when the dispatch already loaded them. It does not fetch comments in order to score, and it skips its own comment and a refinement park comment. Each criterion is pass (1), partial (0.5), or fail (0):
 
 | Criterion | Pass | Partial | Fail |
 | --- | --- | --- | --- |
@@ -2055,15 +2088,35 @@ The score reads the title, the body, and the labels, plus comments when the disp
 | Files or areas | A path, a `package`/`module`/`component`/`directory`/`folder`/`service` name, or a file with a recognized extension | Only a general area, such as backend or dashboard | Nothing named |
 | Test plan | A test-plan heading with text under it, or a verification command such as `go test` or `make test` | The word test or verify, and no command | Neither |
 | Scope size | A short body, few checklist items, few paths, and no "and also" or "epic" | One "and also", or a body, list, or path count past half the limit | Past a limit, two or more "and also", or the word "epic" |
-| No open questions | No question mark and no marker | One question mark and no marker | A marker (TBD, TODO, FIXME, open question, unclear, to be decided, to be determined, decide) or two or more question marks |
+| No open questions | No question mark and no marker | One question mark and no marker | A marker (TBD, TODO, FIXME, open question, unclear, to be decided, to be determined, decide) or two or more question marks. A marker matches a whole word or phrase, ignoring case, so `decided` and `decision` do not match `decide` |
+
+An issue can be well formatted and still not be settled. When the original title and body ask for an open-ended investigation (for example investigate, diagnose, find the root cause, figure out why, or the approach is not decided) and neither a fix heading with content (Proposed fix, Approach, Solution, Design, Implementation plan) nor a labelled `Fix:` line states the fix, the check grades No open questions at most partial and holds a `ready` verdict at `borderline`. It never fails an issue by itself and never changes a verdict below `ready`. A refined-spec comment settles the design. Phrases inside code, URLs, or after a negation such as "no need to" do not count. With `trigger: borderline`, the gate then refines such an issue before the lane agent starts. With the default trigger it only reports the partial grade.
 
 Question marks and markers inside fenced code, inline code, and URLs do not count. A score at or above `ready` (default 4) is `ready`. A score at or above `borderline` (default 2.5) and below that is `borderline`. Anything lower is `not_ready`.
 
 `criteria` adds to those checks. A heading or pattern under acceptance, files, or test plan is another way to pass. A pattern under scope, or a marker or pattern under questions, is another way to fail. Nothing in `criteria` turns a built-in check off.
 
-With `comment: true` (the default), Sortie posts one comment. The issue comment feed leaves that comment out, so it never enters a prompt. It starts with the hidden marker `<!-- sortie:readiness -->`, then the score, the verdict, a table of the five criteria, and a short list of what would make the issue ready. The comment says it is report-only and does not affect dispatch. A later dispatch edits that comment instead of posting another, and skips the tracker call when the text is unchanged. The call has a three-second deadline and does not delay dispatch. `comment: false` still scores, logs, and counts the verdict.
+With `comment: true` (the default), Sortie posts one comment. The issue comment feed leaves that comment out, so it never enters a prompt. It starts with the hidden marker `<!-- sortie:readiness -->`, then the score, the verdict, a table of the five criteria, and a short list of what would make the issue ready. On a lane the gate does not hold, the comment says it is report-only and does not affect dispatch. A later dispatch edits that comment instead of posting another, and skips the tracker call when the text is unchanged. The call has a three-second deadline and does not delay dispatch. `comment: false` still scores, logs, and counts the verdict.
 
-A scoring error, a tracker error, and a panic are logged at warning and the dispatch continues. The score is an info log, `issue readiness`, and a Prometheus counter `sortie_issue_readiness_total` labeled by verdict. Nothing is stored in the database.
+A scoring error, a tracker error, and a panic are logged at warning. On a lane the gate does not hold, the dispatch continues. The score is an info log, `issue readiness`, and a Prometheus counter `sortie_issue_readiness_total` labeled by verdict. The report-only check stores nothing. The gate, when it runs, stores one row per issue.
+
+#### Refinement gate
+
+`readiness.gate` is off when `enabled` is false or `lanes` is empty. It applies only to a dispatch rule whose name, or one of whose `match.labels`, is listed in `lanes`. Every other lane stays report-only.
+
+`trigger` is `not_ready` (the default) or `borderline`. `borderline` also holds `not_ready`. A verdict that does not trigger dispatches the lane agent. A triggering verdict on an issue that has never been refined is not sent to the lane agent. Sortie runs one refinement session, through the same dispatch path as any other session, with `refine_agent`. The session uses a scratch directory at `<workspace.root>/.refine/<identifier>-<dispatch id>`, removed when the session ends. It does not create the per-issue coding workspace, and it runs no hooks on the per-issue workspace, no issue-state change, and no pull request. When the workflow has an `hooks.after_create` script and `readiness.gate.refine_checkout` is not `false`, that script runs once in the scratch directory first (with `SORTIE_REFINE=1`), so the session reads a fresh read-only checkout of the repository. A failed checkout is logged and the session runs against an empty directory. The handoff evidence policy does not score the session, and the consecutive-absence count is unchanged. `claude-code` is limited to read tools and denied shell and edit tools. `agent-client-protocol` is set to `permissions: deny-all`.
+
+The session's tokens and cost count toward the issue and global caps, and the run is stored with `job_kind` `refinement`. Logs include `kind=refinement`. The runs API serves `kind`. The counter is `sortie_refinement_total`, labeled `started`, `refined`, `open_question`, `parked`, `failed`, or `released`.
+
+The session returns either a refined spec or an open question. The spec is one comment. It starts with `<!-- sortie:refined-spec -->` and the heading `Refined spec (added by Sortie refinement, original issue unchanged)`. The issue title and body are not edited. The comment feed keeps that comment, and a later prompt includes it. The score on the next dispatch reads the body plus the spec, and it skips the readiness comment and the park comment.
+
+The prompt forbids telling the builder how to manage branches or history. It says to merge `origin/main` into the branch when the work needs the latest main. Before the spec is posted, stored, re-scored, or placed in a prompt, a line that says to rebase (`rebase`, `rebasing`, or `git rebase`), force-push (`push --force`, `push -f`, `--force-with-lease`, `force-push`, or `force push`), `reset --hard`, or squash history is removed, including inside a code fence, and replaced with a note to merge `origin/main` instead. Past-tense prose such as "rebased" stays, and a word such as `database` stays. The removal is an info log, `refinement output sanitized`, with a count, and a `sortie_refinement_sanitized_total` sample. No configuration key and no migration. See `docs/decisions/0048-opt-in-issue-refinement-gate.md`.
+
+An open question, a failed session, or a spec that is still triggering adds `park_label` (default `needs-input`) and one comment that says what is missing. Sortie does not dispatch that issue while it carries the label. When a person removes the label, the gate is released: the row status becomes `released`, the counter records `released` once, and later dispatches score and comment as report-only and go to the lane agent. The score does not park the issue again, and Sortie does not run a second refinement. One issue is refined at most once. The row survives a restart. A pass that did not finish is parked and is not started again. A refined spec that has not been parked yet is still parked on the next poll when the score still triggers.
+
+A scorer or tracker read error on a gated issue holds it for the next poll, starts no session, and does not consume the pass. A refinement agent that is missing, or settings that are refused, or a session that fails, consumes the pass and parks the issue.
+
+The readiness comment on a gated lane says the lane is gated. On every other lane it still says the score does not change dispatch.
 
 GitHub and the file tracker edit the comment in place. A tracker that cannot edit keeps the first comment and does not post a second one.
 
@@ -2078,6 +2131,12 @@ GitHub and the file tracker edit the comment in place. A tracker that cannot edi
 - A scope limit is not an integer greater than 0.
 - A headings, patterns, or markers list is not a list, or holds a blank or non-string entry.
 - A pattern does not compile as a regular expression.
+- `readiness.gate` is not a map, or it holds an unknown key.
+- `readiness.gate.enabled` is not a boolean.
+- `readiness.gate.lanes` is not a list of non-empty strings.
+- `readiness.gate.trigger` is not `not_ready` or `borderline`.
+- `readiness.gate.park_label` is empty.
+- `readiness.gate.enabled` is true and `refine_agent.kind` is empty, or `max_turns` or `max_cost_usd` is not greater than 0.
 
 An absent, null, or empty `readiness` takes every default. A reload applies at the next dispatch (see [per-field reload behavior](#72-per-field-reload-behavior)).
 
@@ -5260,6 +5319,8 @@ The `claude-code` block is forwarded to the Claude Code adapter, which runs `cla
 | `claude-code.allowed_tools` | string | _(absent)_ | Forwarded to `--allowedTools` as a single argument. A comma- or space-separated list of tools that run without a permission prompt, including scoped rules such as `Bash(git diff *)`. |
 | `claude-code.disallowed_tools` | string | _(absent)_ | Forwarded to `--disallowedTools` as a single argument. A comma- or space-separated deny list. A bare tool name removes that tool from the model's context; a scoped rule leaves the tool available and denies only matching calls. |
 | `claude-code.system_prompt` | string | _(absent)_ | Forwarded to `--append-system-prompt`. The text is appended to the default system prompt rather than replacing it. Claude Code's built-in tool instructions stay in effect. The credential-verification request does not send it and uses a short fixed prompt instead. |
+| `claude-code.tools` | string | _(absent)_ | Forwarded to `--tools` as a single argument. A comma-separated list that is the whole set of built-in tools the session has; tools not listed do not exist for it, whatever the permission mode. Sortie sets it to `Read,Grep,Glob` for a refinement session. |
+| `claude-code.strict_mcp_config` | boolean | `false` | Passes `--strict-mcp-config`, so only the MCP servers named by `--mcp-config` load and the user's own MCP settings are ignored. Sortie sets it for a refinement session. |
 | `claude-code.mcp_config` | string | _(absent)_ | Path to an MCP server configuration JSON file, resolved relative to the directory holding WORKFLOW.md when it is not absolute. The worker reads that file, merges its own `sortie-tools` server into a generated copy under the workspace, and passes a file derived from the copy to `--mcp-config`, which takes a single configuration path. The derived file names a header value by the environment variable that carries it instead of holding the value, and Sortie sets that variable in the runtime's environment. A server marked disabled reaches no runtime. On a remote launch the declaration travels inline and carries Sortie's tool server and the HTTP servers the file lists, and the stdio servers are left out and the session says so. The operator's file is never modified. A file that already declares a `sortie-tools` server fails the attempt. |
 | `claude-code.session_persistence` | boolean | `true` | When `false`, adds `--no-session-persistence` and Claude Code writes no session file to disk. Setting it to `false` is refused before the run starts, because the adapter passes `--resume <session_id>` on every turn but the first of a session this run created, which uses `--session-id` instead, and `--resume` needs the persisted session. |
 
@@ -5993,7 +6054,7 @@ If a hook needs additional secrets or environment values, arrange for them expli
 
 | Hook            | When it runs                      | Failure behavior                                                                                            |
 | --------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `after_create`  | Workspace directory newly created | **Fatal** — aborts workspace creation. The partially-prepared directory may be removed.                     |
+| `after_create`  | Workspace directory newly created, or present but never populated | **Fatal** — aborts workspace creation. The partially-prepared directory may be removed.                     |
 | `before_run`    | Before each agent attempt         | **Fatal** — aborts the current run attempt. The orchestrator treats this as a worker failure and may retry. |
 | `after_run`     | After each agent attempt          | **Logged and ignored** — the run result is already determined.                                              |
 | `before_remove` | Before workspace deletion         | **Logged and ignored** — cleanup still proceeds.                                                            |
@@ -6018,7 +6079,7 @@ hooks:
   after_run: ./hooks/post-run.sh
 ```
 
-> **Note:** `after_create` runs only when Sortie first creates the per-issue workspace directory, so the directory is empty when the clone runs. If `after_create` fails, Sortie removes the directory before the next retry, so a retry also starts from an empty directory. A clone error such as "destination path already exists" or "directory not empty" does not come from this example on the normal path.
+> **Note:** `after_create` runs when Sortie creates the per-issue workspace directory, and when a directory is already there but population never finished (no `.sortie/after_create` marker, and neither a Git work tree nor any file outside `.sortie`). That incomplete directory is emptied first, so the clone still runs in an empty directory. A workspace that already holds a checkout is reused and `after_create` does not run again. If `after_create` fails, Sortie removes the directory before the next retry, so a retry also starts from an empty directory. A clone error such as "destination path already exists" or "directory not empty" does not come from this example on the normal path.
 >
 > Hooks also run with the restricted environment described in Section 6.2: an allowlist (including `HOME` and `SSH_AUTH_SOCK`) plus `SORTIE_*` variables. Sortie strips any variable outside that set, such as `GIT_SSH_COMMAND`, so an SSH clone must reach its key through the SSH agent (`SSH_AUTH_SOCK`) or through `~/.ssh` via `HOME`, not through a stripped variable.
 
@@ -6494,6 +6555,15 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `readiness.thresholds.ready`            | number           | `4`                          | _(none)_                                        | Score at or above this is ready; 0 to 5, and at least borderline |
 | `readiness.thresholds.borderline`       | number           | `2.5`                        | _(none)_                                        | Score at or above this and below ready is borderline |
 | `readiness.criteria.*`                  | see [§2.13](#213-readiness-report-only-issue-readiness) | built-in checks | _(none)_                         | Extra headings, patterns, markers, and scope limits; additions, not replacements |
+| `readiness.gate.enabled`                | boolean          | `false`                      | _(none)_                                        | Arms the refinement gate; `false` or an empty `lanes` leaves every lane report-only |
+| `readiness.gate.lanes`                  | `[string]`       | `[]` (empty)                 | _(none)_                                        | Rule names or match labels the gate holds, such as `lane:dsh` |
+| `readiness.gate.trigger`                | string           | `not_ready`                  | _(none)_                                        | `not_ready`, or `borderline` (which also holds `not_ready`) |
+| `readiness.gate.park_label`             | string           | `needs-input`                | _(none)_                                        | Label added when the one pass does not leave the issue dispatchable |
+| `readiness.gate.refine_checkout` | boolean | `true` | _(none)_ | Run `hooks.after_create` in the refinement scratch directory so the session has a read-only checkout; `false` leaves it empty |
+| `readiness.gate.refine_agent.kind`      | string           | _(empty)_                    | _(none)_                                        | Agent kind of the one refinement session; required when the gate is enabled |
+| `readiness.gate.refine_agent.model`     | string           | _(empty)_                    | _(none)_                                        | Model for that session; empty uses the kind's own model |
+| `readiness.gate.refine_agent.max_turns` | integer          | _(empty)_                    | _(none)_                                        | Turn limit of that session; required and greater than 0 when the gate is enabled |
+| `readiness.gate.refine_agent.max_cost_usd` | number        | _(empty)_                    | _(none)_                                        | Money budget of that session; required and greater than 0 when the gate is enabled |
 | **Extensions**                          |                  |                              |                                          |                                                                                        |
 | `server.port`                           | integer          | `7678`                       | —                                        | CLI `--port` overrides; `0` disables server                                    |
 | `server.host`                           | string (IP)      | `127.0.0.1`                  | —                                        | CLI `--host` overrides                                                         |
@@ -6542,7 +6612,7 @@ Fix {{ .issue.identifier }}: {{ .issue.title }}
 
 A complete, production-ready workflow demonstrating all major features:
 
-> **Note:** In this example, `after_create` runs only when Sortie first creates the per-issue workspace directory, so the directory is empty when the clone runs. If `after_create` fails, Sortie removes the directory before the next retry, so a retry also starts from an empty directory. A clone error such as "destination path already exists" or "directory not empty" does not come from this example on the normal path.
+> **Note:** In this example, `after_create` runs when Sortie creates the per-issue workspace directory, and when a directory is already there but population never finished (no `.sortie/after_create` marker, and neither a Git work tree nor any file outside `.sortie`). That incomplete directory is emptied first, so the clone still runs in an empty directory. A workspace that already holds a checkout is reused and `after_create` does not run again. If `after_create` fails, Sortie removes the directory before the next retry, so a retry also starts from an empty directory. A clone error such as "destination path already exists" or "directory not empty" does not come from this example on the normal path.
 >
 > Hooks also run with a restricted environment: an allowlist (including `HOME` and `SSH_AUTH_SOCK`) plus `SORTIE_*` variables. Sortie strips any variable outside that set, such as `GIT_SSH_COMMAND`, so an SSH clone must reach its key through the SSH agent (`SSH_AUTH_SOCK`) or through `~/.ssh` via `HOME`, not through a stripped variable. See Section 6.2 for the full allowlist.
 

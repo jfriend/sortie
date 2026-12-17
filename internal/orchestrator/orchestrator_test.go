@@ -204,6 +204,8 @@ type stubStore struct {
 	// for the candidate IDs it receives, as the SQLite store does.
 	scopeBudgetToCandidates bool
 
+	refinements map[string]storage.RefinementRecord
+
 	// onAppendRunHistory and onUpsertSessionMetadata, when set, run
 	// synchronously after the write so a test can capture single-writer
 	// state at the moment a record is persisted rather than by polling.
@@ -257,6 +259,22 @@ func (s *stubStore) AppendRunHistory(_ context.Context, run storage.RunHistory) 
 		hook(run)
 	}
 	return run, nil
+}
+
+func (s *stubStore) QueryRunHistory(_ context.Context, f storage.RunHistoryFilter) ([]storage.RunHistory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows := []storage.RunHistory{}
+	for _, row := range slices.Backward(s.runHistories) {
+		if (f.IssueID != "" && row.IssueID != f.IssueID) || (f.BeforeID > 0 && row.ID >= f.BeforeID) {
+			continue
+		}
+		rows = append(rows, row)
+		if len(rows) >= max(f.Limit, 1) {
+			break
+		}
+	}
+	return rows, nil
 }
 
 func (s *stubStore) AppendRunHistoryWithEvents(ctx context.Context, run storage.RunHistory, _ []storage.RunEvent, _ storage.RunEventLimits) (storage.RunHistory, error) {
@@ -318,6 +336,23 @@ func (s *stubStore) DeleteRetryEntry(_ context.Context, issueID string) error {
 func (s *stubStore) Ping(_ context.Context) error { return nil }
 
 func (s *stubStore) AddPostedComment(context.Context, string, string) error { return nil }
+
+func (s *stubStore) GetRefinement(_ context.Context, issueID string) (storage.RefinementRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.refinements[issueID]
+	return rec, ok, nil
+}
+
+func (s *stubStore) PutRefinement(_ context.Context, rec storage.RefinementRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refinements == nil {
+		s.refinements = map[string]storage.RefinementRecord{}
+	}
+	s.refinements[rec.IssueID] = rec
+	return nil
+}
 
 func (s *stubStore) ListPostedComments(context.Context, string) ([]string, error) {
 	return []string{}, nil

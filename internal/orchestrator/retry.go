@@ -154,6 +154,11 @@ type HandleRetryTimerParams struct {
 	// ReadinessScorer overrides the heuristic scorer. Nil uses it.
 	ReadinessScorer readiness.Scorer
 
+	// Refine, when set, may hold, park, or replace this retry's dispatch
+	// with a refinement session. Nil keeps the report-only path. A plan
+	// whose action is refineNone is the report-only path.
+	Refine func(issue domain.Issue, resolution DispatchResolution) refinePlan
+
 	// HostPool is the SSH host pool. May be nil (local mode).
 	HostPool *HostPool
 
@@ -957,18 +962,46 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		PreviousOutcome: lineage.PreviousOutcome,
 	})
 	dispatchCtx = withDispatchCommentRead(dispatchCtx, nonNilComments(issue.Comments))
-	noteIssueReadiness(dispatchCtx, readinessNote{
-		Issue:   issue,
-		Config:  params.Readiness,
-		Tracker: params.TrackerAdapter,
-		Logger:  log,
-		Metrics: metrics,
-		WG:      &state.TrackerOpsWg,
-		Posted:  params.ReadinessPosted,
-		Scorer:  params.ReadinessScorer,
-	})
+	var plan refinePlan
+	if params.Refine != nil && popped.ReactionKind == "" {
+		plan = params.Refine(issue, DispatchResolution{AgentKind: agentKind, TemplateID: templateID, RuleName: ruleName})
+	}
+	switch plan.Action {
+	case refineHold, refineStop:
+		if params.HostPool != nil && host != "" {
+			params.HostPool.ReleaseHost(issueID)
+		}
+		delete(state.Claimed, issueID)
+		if err := params.Store.DeleteRetryEntry(ctx, issueID); err != nil {
+			log.Error("failed to delete retry entry after refinement gate", slog.Any("error", err))
+		}
+		log.Info("retry held by refinement gate", slog.String("kind", jobKindRefinement))
+		return true
+	case refineNone:
+		noteIssueReadiness(dispatchCtx, readinessNote{
+			Issue:   issue,
+			Config:  params.Readiness,
+			Tracker: params.TrackerAdapter,
+			Logger:  log,
+			Metrics: metrics,
+			WG:      &state.TrackerOpsWg,
+			Posted:  params.ReadinessPosted,
+			Scorer:  params.ReadinessScorer,
+		})
+	default:
+		dispatchCtx = plan.wrap(dispatchCtx)
+		if plan.Action == refineSession {
+			agentKind = plan.AgentKind
+			templateID = plan.TemplateID
+			adapter = plan.Adapter
+			attemptSettings = plan.Settings
+		}
+	}
 	DispatchIssue(dispatchCtx, state, issue, &attempt, host, params.MakeWorkerFn(resumeSessionID, host, agentKind, templateID, popped.ReactionKind, adapter, attemptSettings))
 	if entry := state.Running[issue.ID]; entry != nil {
+		if plan.Action == refineSession {
+			entry.JobKind = jobKindRefinement
+		}
 		entry.WorkflowFile = params.WorkflowFile
 		entry.AgentKind = agentKind
 		entry.RuleName = ruleName

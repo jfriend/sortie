@@ -194,6 +194,10 @@ type WorkerResult struct {
 	// that produced SoftStopReason, zero whenever SoftStop is false.
 	SoftStopStatement workspace.StatusStatement
 
+	// AgentOutput is the last turn's final text, untruncated. Empty when
+	// the adapter supplied none.
+	AgentOutput string
+
 	// ReviewMetadata summarizes the self-review outcome. Nil when self-review
 	// is disabled or the worker exited before the phase.
 	ReviewMetadata *domain.ReviewMetadata
@@ -454,6 +458,20 @@ type WorkerDeps struct {
 	// [DispatchPosture.DrivesIssueState] gate the worker guards. Derived from
 	// the dispatch reaction kind via [dispatchPostureForReactionKind].
 	Posture DispatchPosture
+
+	// EphemeralWorkspace prepares a scratch directory under
+	// <workspace.root>/.refine and removes it when the attempt ends. The
+	// per-issue coding workspace is not created. The refinement gate sets
+	// it. Setup hooks do not run, and handoff evidence is not captured.
+	EphemeralWorkspace bool
+
+	// MaxTurnsOverride, when greater than 0, replaces the workflow turn
+	// limit for this session. The refinement gate sets it.
+	MaxTurnsOverride int
+
+	// SpecAppend is a refined-spec comment the worker adds to a rendered
+	// prompt that does not already carry it.
+	SpecAppend string
 
 	// OnProgress relays self-review progress to the event loop. Called from
 	// the worker goroutine; must be concurrency-safe. May be nil when
@@ -806,6 +824,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	// cancelledAtEnding is read right after the call that last ended a run attempt.
 	var cancelledAtEnding bool
 
+	var lastOutput string
 	var cacheKey verificationKey
 	var cacheKeyed bool
 	var workingTurnProven bool
@@ -827,6 +846,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			result.UnstartedResumeID = deps.ResumeSessionID
 		}
 		result.LastPromptAt = lastPromptAt
+		result.AgentOutput = lastOutput
 		if feed != nil {
 			feed.Finish(acceptedSessionID)
 		}
@@ -904,6 +924,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 
 	// Pre-declared so the panic recovery defer can access them.
 	var workspacePath string
+	var scratchPath string
 	var turnsCompleted int
 	var turnsStarted int
 	var observedIssueState string
@@ -957,18 +978,38 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		}
 	}()
 
+	// Registered after panic recovery, so it runs first and the scratch
+	// directory is gone before that recovery reports the attempt.
+	defer func() {
+		if scratchPath == "" {
+			return
+		}
+		if rmErr := workspace.RemoveRefineScratch(cfg.Workspace.Root, scratchPath); rmErr != nil {
+			logger.Warn("refinement scratch removal failed",
+				slog.String("workspace", scratchPath),
+				slog.Any("error", rmErr),
+			)
+		}
+	}()
+
 	// A dispatch with no setup hooks gets a scratch directory via
 	// workspace.Ensure (no clone, no build); a hook-running dispatch runs
-	// the full lifecycle.
+	// the full lifecycle. A refinement session uses its own directory
+	// under .refine and never creates the per-issue coding workspace.
 	var wsResult workspace.PrepareResult
 	var err error
-	if !deps.Posture.RunsSetupHooks() {
+	if deps.EphemeralWorkspace || !deps.Posture.RunsSetupHooks() {
 		// workspace.Ensure does not inspect the context, so honor an
 		// already-cancelled dispatch here, matching the normal path's early
 		// return.
 		var ensureResult workspace.EnsureResult
 		prepErr := ctx.Err()
-		if prepErr == nil {
+		if prepErr == nil && deps.EphemeralWorkspace {
+			ensureResult, prepErr = workspace.CreateRefineScratch(cfg.Workspace.Root, issue.Identifier, deps.DispatchID)
+			if prepErr == nil {
+				scratchPath = ensureResult.Path
+			}
+		} else if prepErr == nil {
 			ensureResult, prepErr = workspace.Ensure(cfg.Workspace.Root, issue.Identifier)
 		}
 		cancelledAtEnding = ctx.Err() != nil
@@ -993,6 +1034,10 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		// a stale .sortie/status; clear it so a stale recognized status does
 		// not end the review on turn one.
 		workspace.CleanupStatusFile(ensureResult.Path, logger)
+		if scratchPath != "" {
+			o := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, ensureResult.Path, logger)
+			logger.Info("refinement checkout", slog.String("result", o), slog.String("workspace", ensureResult.Path))
+		}
 		wsResult = workspace.PrepareResult(ensureResult)
 	} else {
 		wsResult, err = workspace.Prepare(ctx, workspace.PrepareParams{
@@ -1057,6 +1102,10 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 
 	if deps.WorkflowPath == "" {
 		logger.Debug("skipped mcp config generation, workflow path empty")
+	} else if deps.EphemeralWorkspace {
+		// A refinement session is read-only and needs no Sortie tools. The
+		// tool server can write to the tracker, so it is not offered.
+		logger.Debug("skipped mcp config generation, refinement session")
 	} else {
 		execPath, execErr := resolveToolServerBinary(deps.MCPServerBinary)
 		if execErr != nil {
@@ -1202,7 +1251,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		})
 	}
 
-	if handoffEvidencePolicy != config.HandoffEvidenceOff {
+	if handoffEvidencePolicy != config.HandoffEvidenceOff && !deps.EphemeralWorkspace {
 		baseline, baselineErr := workspace.CaptureHandoffEvidenceBaseline(ctx, wsResult.Path)
 		if baselineErr != nil {
 			handoffEvidenceBaselineErr = baselineErr
@@ -1318,6 +1367,9 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	sessionStartedAt = time.Now().UTC()
 
 	maxTurns := cfg.Agent.TurnLimit()
+	if deps.MaxTurnsOverride > 0 {
+		maxTurns = deps.MaxTurnsOverride
+	}
 	if cfg.Agent.MaxTurns < 1 {
 		logger.Warn("clamped agent max_turns to 1", slog.Int("configured_max_turns", cfg.Agent.MaxTurns))
 	}
@@ -1375,6 +1427,9 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	// through an event; on the last turn no later write would carry it, so
 	// the file would keep denying a measurement that exists.
 	handleTurnResult := func(result domain.TurnResult) {
+		if result.Output != "" {
+			lastOutput = result.Output
+		}
 		result.Usage = applyUsageOffset(result.Usage, verificationSpend)
 		if result.ReportedAmounts != nil {
 			result.ReportedAmounts = usage.AddAmounts(result.ReportedAmounts, verificationAmounts)
@@ -1467,6 +1522,9 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			sel = selectComments(turnNumber)
 		}
 		rendered, placed, err := commentfeed.Place(renderTurn, sel)
+		if err == nil {
+			rendered = appendRefinedSpec(rendered, deps.SpecAppend)
+		}
 		cancelledAtEnding = ctx.Err() != nil
 		if err != nil {
 			renderErr := fmt.Errorf("prompt render (turn %d): %w", turnNumber, err)

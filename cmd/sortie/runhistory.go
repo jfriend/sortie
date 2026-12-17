@@ -246,6 +246,7 @@ func runHistoryEntry(r storage.RunHistory, parts []storage.RunModelPart, amounts
 		OriginRecorded:       r.OriginRecorded,
 		Trigger:              r.Trigger,
 		ReactionKind:         r.ReactionKind,
+		JobKind:              r.JobKind,
 		SessionID:            r.SessionID,
 		SSHHost:              r.SSHHost,
 		DispatchID:           r.DispatchID,

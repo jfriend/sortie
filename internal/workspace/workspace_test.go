@@ -673,4 +673,71 @@ func TestListWorkspaceKeys(t *testing.T) {
 			t.Errorf("PathError.Op = %q, want %q", pe.Op, "resolve")
 		}
 	})
+
+	t.Run("refinement scratch parent is omitted", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.Mkdir(filepath.Join(root, RefineScratchDir), 0o750); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+		if err := os.Mkdir(filepath.Join(root, "PROJ-1"), 0o750); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+
+		got, err := ListWorkspaceKeys(root)
+		if err != nil {
+			t.Fatalf("ListWorkspaceKeys() error: %v", err)
+		}
+		if len(got) != 1 || got[0] != "PROJ-1" {
+			t.Errorf("ListWorkspaceKeys() = %v, want [PROJ-1]", got)
+		}
+	})
+}
+
+func TestRefineScratch(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	created, err := CreateRefineScratch(root, "PROJ-9", "RUN1")
+	if err != nil {
+		t.Fatalf("CreateRefineScratch: %v", err)
+	}
+	if !strings.Contains(created.Path, string(filepath.Separator)+RefineScratchDir+string(filepath.Separator)) {
+		t.Fatalf("path = %q, want it under %s", created.Path, RefineScratchDir)
+	}
+	if filepath.Base(created.Path) != "PROJ-9-RUN1" {
+		t.Errorf("name = %q, want PROJ-9-RUN1", filepath.Base(created.Path))
+	}
+	coding, err := ComputePath(root, "PROJ-9")
+	if err != nil {
+		t.Fatalf("ComputePath: %v", err)
+	}
+	if _, statErr := os.Stat(coding.Path); !os.IsNotExist(statErr) {
+		t.Fatalf("coding workspace stat = %v, want not exist", statErr)
+	}
+
+	again, err := CreateRefineScratch(root, "PROJ-9", "RUN1")
+	if err != nil {
+		t.Fatalf("second CreateRefineScratch: %v", err)
+	}
+	if again.Path == created.Path {
+		t.Fatalf("second scratch reused %q", again.Path)
+	}
+
+	if err := RemoveRefineScratch(root, created.Path); err != nil {
+		t.Fatalf("RemoveRefineScratch: %v", err)
+	}
+	if _, statErr := os.Stat(created.Path); !os.IsNotExist(statErr) {
+		t.Fatalf("removed scratch stat = %v, want not exist", statErr)
+	}
+	if err := RemoveRefineScratch(root, coding.Path); err == nil {
+		t.Fatal("RemoveRefineScratch removed the coding workspace path")
+	}
+	if _, statErr := os.Stat(again.Path); statErr != nil {
+		t.Fatalf("unrelated scratch was removed: %v", statErr)
+	}
+
+	if _, err := ComputePath(root, ".refine"); err == nil {
+		t.Fatal("ComputePath accepted the reserved refinement scratch key")
+	}
 }

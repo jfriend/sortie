@@ -142,6 +142,18 @@ var knownFieldsRegistry = map[string]SectionSchema{
 				{Name: "scope", Type: FieldMap},
 				{Name: "questions", Type: FieldMap},
 			}},
+			{Name: "gate", Type: FieldMap, Nested: []FieldDef{
+				{Name: "enabled", Type: FieldBool},
+				{Name: "lanes", Type: FieldStringList},
+				{Name: "trigger", Type: FieldString},
+				{Name: "park_label", Type: FieldString},
+				{Name: "refine_agent", Type: FieldMap, Nested: []FieldDef{
+					{Name: "kind", Type: FieldString},
+					{Name: "model", Type: FieldString},
+					{Name: "max_turns", Type: FieldInt},
+					{Name: "max_cost_usd", Type: FieldNumber},
+				}},
+			}},
 		},
 	},
 	"reactions": {

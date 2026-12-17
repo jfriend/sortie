@@ -10,7 +10,13 @@ import (
 	"strconv"
 
 	"github.com/sortie-ai/sortie/internal/agent/procutil"
+	"github.com/sortie-ai/sortie/internal/workspacekit"
 )
+
+// afterCreateMarker is the file under .sortie that records a successful
+// after_create for this workspace. An existing directory without it has
+// not completed population unless it is already a usable work tree.
+const afterCreateMarker = "after_create"
 
 // logHookLeftovers logs the INFO record naming a hook that exited on
 // its own and left a process of its tree behind, when the reap's
@@ -94,13 +100,21 @@ type PrepareResult struct {
 }
 
 // Prepare ensures a workspace directory exists for the given issue
-// and runs the applicable lifecycle hooks (after_create if newly
-// created, then before_run). Returns a [PrepareResult] on success.
+// and runs the applicable lifecycle hooks (after_create when the
+// directory is new or population never finished, then before_run).
+// Returns a [PrepareResult] on success.
+//
+// An existing directory runs after_create when no completion marker
+// is present and the directory is not already a usable work tree: no
+// `.git`, and no entry other than `.sortie`. That directory is emptied
+// first so the hook sees the same empty tree a new workspace does. A
+// work tree that predates the marker is reused, and the marker is
+// written for the next run.
 //
 // Failure semantics:
-//   - after_create failure is fatal: the newly created workspace
-//     directory is removed (transactional rollback) so the next
-//     retry starts with a clean slate.
+//   - after_create failure is fatal: the workspace directory is
+//     removed (transactional rollback) so the next retry starts with
+//     a clean slate.
 //   - before_run failure is fatal: returns error. The workspace
 //     directory is preserved (it may contain prior agent work).
 //
@@ -124,7 +138,16 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 
 	env := HookEnv(params.IssueID, params.Identifier, wsResult.Path, params.Attempt, params.SSHHost)
 
-	if wsResult.CreatedNow && params.AfterCreate != "" {
+	runAfterCreate := params.AfterCreate != "" && shouldRunAfterCreate(wsResult)
+	if runAfterCreate && !wsResult.CreatedNow {
+		logger.InfoContext(ctx, "workspace population incomplete, running after_create",
+			slog.String("workspace", wsResult.Path))
+		if clearErr := clearIncompleteWorkspace(wsResult.Path); clearErr != nil {
+			return PrepareResult{}, clearErr
+		}
+	}
+
+	if runAfterCreate {
 		logger.InfoContext(ctx, "running hook", slog.String("hook", "after_create"), slog.String("workspace", wsResult.Path))
 		res, hookErr := RunHook(ctx, HookParams{
 			Script:    params.AfterCreate,
@@ -155,6 +178,17 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 		// hook ran.
 		if res.Output != "" {
 			logger.DebugContext(ctx, "hook completed", slog.String("hook", "after_create"), slog.String("workspace", wsResult.Path), slog.String("hook_output", res.Output))
+		}
+		if markErr := markAfterCreate(wsResult.Path); markErr != nil {
+			logger.WarnContext(ctx, "after_create marker write failed",
+				slog.String("workspace", wsResult.Path), slog.Any("error", markErr))
+		}
+	} else if params.AfterCreate != "" && !afterCreateMarked(wsResult.Path) {
+		// A checkout that predates the marker is already populated.
+		// Record that so a later run does not inspect it again.
+		if markErr := markAfterCreate(wsResult.Path); markErr != nil {
+			logger.WarnContext(ctx, "after_create marker write failed",
+				slog.String("workspace", wsResult.Path), slog.Any("error", markErr))
 		}
 	}
 
@@ -190,6 +224,74 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 	}
 
 	return PrepareResult(wsResult), nil
+}
+
+// shouldRunAfterCreate reports whether after_create still has to
+// populate path. A directory created during this call always does. An
+// existing directory does when population never finished.
+func shouldRunAfterCreate(ws EnsureResult) bool {
+	if ws.CreatedNow {
+		return true
+	}
+	if afterCreateMarked(ws.Path) {
+		return false
+	}
+	return !populationValid(ws.Path)
+}
+
+// afterCreateMarked reports whether the completion marker is a regular
+// file. A link or any other entry does not count.
+func afterCreateMarked(path string) bool {
+	fi, err := os.Lstat(filepath.Join(path, workspacekit.SortieDir, afterCreateMarker))
+	if err != nil {
+		return false
+	}
+	return fi.Mode().IsRegular()
+}
+
+// populationValid reports whether path already holds a checkout or
+// other completed population: a Git metadata entry, or any directory
+// entry other than .sortie. An empty directory, and one that holds
+// only .sortie, has not been populated.
+func populationValid(path string) bool {
+	if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+		return true
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Name() != workspacekit.SortieDir {
+			return true
+		}
+	}
+	return false
+}
+
+// clearIncompleteWorkspace removes every entry in path so after_create
+// runs in an empty directory. The directory itself stays.
+func clearIncompleteWorkspace(path string) error {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return fmt.Errorf("read incomplete workspace: %w", err)
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(path, entry.Name())); err != nil {
+			return fmt.Errorf("clear incomplete workspace: %w", err)
+		}
+	}
+	return nil
+}
+
+// markAfterCreate records that after_create has finished for path.
+func markAfterCreate(path string) error {
+	dir, err := workspacekit.OpenSortieDir(path, true)
+	if err != nil {
+		return err
+	}
+	defer dir.Close() //nolint:errcheck // the directory handle is not needed once the marker is written
+	return workspacekit.ReplaceFile(dir, afterCreateMarker, nil)
 }
 
 // FinishParams holds the inputs for post-agent-run hook execution.

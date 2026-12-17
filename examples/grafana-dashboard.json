@@ -2831,7 +2831,59 @@
                 }
             ],
             "title": "Issue Readiness",
-            "description": "Report-only readiness scores per second by verdict (ready, borderline, not_ready). The score never changes dispatch.",
+            "description": "Readiness scores per second by verdict (ready, borderline, not_ready). On a lane the refinement gate does not hold, the score does not change dispatch.",
+            "type": "timeseries"
+        },
+        {
+            "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+            "fieldConfig": {
+                "defaults": {
+                    "color": { "mode": "palette-classic" },
+                    "custom": {
+                        "drawStyle": "line",
+                        "fillOpacity": 10,
+                        "lineWidth": 2
+                    }
+                },
+                "overrides": []
+            },
+            "gridPos": { "h": 8, "w": 12, "x": 12, "y": 125 },
+            "id": 45,
+            "options": {
+                "legend": {
+                    "calcs": ["sum"],
+                    "displayMode": "table",
+                    "placement": "bottom",
+                    "showLegend": true
+                },
+                "tooltip": { "mode": "multi", "sort": "desc" }
+            },
+            "targets": [
+                {
+                    "datasource": {
+                        "type": "prometheus",
+                        "uid": "${DS_PROMETHEUS}"
+                    },
+                    "editorMode": "code",
+                    "expr": "sum(rate(sortie_refinement_total[5m])) by (result)",
+                    "legendFormat": "{{result}}",
+                    "range": true,
+                    "refId": "A"
+                },
+                {
+                    "datasource": {
+                        "type": "prometheus",
+                        "uid": "${DS_PROMETHEUS}"
+                    },
+                    "editorMode": "code",
+                    "expr": "sum(rate(sortie_refinement_sanitized_total[5m]))",
+                    "legendFormat": "sanitized",
+                    "range": true,
+                    "refId": "B"
+                }
+            ],
+            "title": "Refinement Gate",
+            "description": "Refinement sessions by result (started, refined, open_question, parked, failed, released) and branch-history lines removed from a refined spec. The gate is off unless a workflow arms it.",
             "type": "timeseries"
         }
     ],

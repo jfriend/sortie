@@ -127,6 +127,10 @@ type HandleWorkerExitParams struct {
 	// [domain.NoopMetrics].
 	Metrics domain.Metrics
 
+	// OnRefinement runs on the event loop after a refinement session's run
+	// is stored. Nil records the run and does not post or park.
+	OnRefinement func(refinementExit)
+
 	// Router selects the destinations of the session events the exit
 	// publishes. Nil routes nothing.
 	Router *route.Router
@@ -335,7 +339,11 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 	var evidenceWithheld bool
 	var evidenceWorkObserved bool
 	var evidenceErr error
-	if workerResult.ExitKind == WorkerExitNormal {
+	// A refinement session does not hand work off and does not count as
+	// an absence. Its scratch directory is not a Git work tree, and
+	// scoring it would withhold the handoff and increment the absence
+	// count for the issue's later coding runs.
+	if workerResult.ExitKind == WorkerExitNormal && entry.JobKind != jobKindRefinement {
 		issueIsActive = len(params.ActiveStates) == 0 || isActiveState(entry.Issue.State, params.ActiveStates)
 		blockedSoftStop = workerResult.SoftStop && workerResult.SoftStopReason == string(workspace.StatusBlocked)
 		drivesIssue = dispatchPostureForReactionKind(entry.ReactionKind).DrivesIssueState()
@@ -492,6 +500,7 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 
 		Trigger:      trigger,
 		ReactionKind: entry.ReactionKind,
+		JobKind:      entry.JobKind,
 		SessionID:    sessionID,
 		SSHHost:      entry.SSHHost,
 
@@ -714,6 +723,25 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		log.Error("failed to persist aggregate metrics",
 			slog.Any("error", err),
 		)
+	}
+
+	if entry.JobKind == jobKindRefinement {
+		CancelRetry(state, workerResult.IssueID)
+		delete(state.Claimed, workerResult.IssueID)
+		deleteLivePass(ctx, params.Store, workerResult.IssueID, storage.LivePassRunning, log)
+		log.Info("refinement session finished",
+			slog.String("kind", jobKindRefinement),
+			slog.String("exit_kind", string(workerResult.ExitKind)),
+		)
+		if params.OnRefinement != nil {
+			params.OnRefinement(refinementExit{
+				Issue:    entry.Issue,
+				Output:   workerResult.AgentOutput,
+				ExitKind: workerResult.ExitKind,
+				Err:      workerResult.Error,
+			})
+		}
+		return ""
 	}
 
 	retryScheduled := false

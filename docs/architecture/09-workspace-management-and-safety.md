@@ -10,6 +10,8 @@ Per-issue workspace path:
 
 - `<workspace.root>/<sanitized_issue_identifier>`
 
+A refinement session does not use that path. It creates `<workspace.root>/.refine/<sanitized_issue_identifier>-<dispatch_id>`, checks that the directory stays inside the workspace root, runs no hooks, and removes the directory when the session ends, on success and on failure. `.refine` is not an issue workspace: listing and sweeping omit it, and an issue whose sanitized key is `.refine` is rejected. The refinement session never creates the per-issue directory. A dispatch id that collides with a leftover scratch directory uses a numeric suffix rather than reusing the leftover.
+
 Workspace persistence:
 
 - Workspaces are reused across runs for the same issue.
@@ -32,11 +34,11 @@ Algorithm summary:
 2. Compute workspace path under workspace root.
 3. Ensure the workspace path exists as a directory.
 4. Mark `created_now=true` only if the directory was created during this call; otherwise `created_now=false`.
-5. If `created_now=true`, run `after_create` hook if configured.
+5. Run `after_create` when it is configured and either `created_now=true` or the existing directory has never completed population. Population is complete when `.sortie/after_create` is a regular file, or, when that marker is absent, when the directory already holds a Git work tree (a `.git` entry) or any entry other than `.sortie`. An empty directory, or one that holds only `.sortie`, is emptied and then populated, so the hook sees the same empty tree a newly created workspace does. A populated workspace is reused. When the marker is absent on a populated workspace, it is written for the next run. A successful `after_create` writes the marker.
 
 Notes:
 
-- This section does not assume any specific repository/VCS workflow.
+- This section does not assume any specific repository/VCS workflow. The `.git` check is the signal that a checkout from before the marker existed is already populated, so a resumed work tree is not cloned again.
 - Workspace preparation beyond directory creation (for example dependency bootstrap, checkout/sync, code generation) is implementation-defined and is typically handled via hooks.
 
 ### 9.3 Optional Workspace Population (Implementation-Defined)
@@ -95,6 +97,8 @@ Hook environment variables available only to `after_run`:
 #### 9.4.1 Handoff Evidence Baseline
 
 For a run whose frozen `tracker.handoff_evidence` policy is `observed` or `strict`, the orchestrator captures a workspace baseline at the boundary between preparation and agent launch: after directory creation/reuse, population, and the applicable pre-run hooks have finished, and before `StartSession` can begin agent work. Both the full preparation path and the ensure-only path must reach this boundary. Under `off`, no baseline is captured.
+
+A refinement session is not a handoff. Its scratch directory is not inspected, the evidence policy does not withhold anything for it, and the session does not change the issue's consecutive-absence count.
 
 The baseline records the workspace's committed position and enough working-tree state to determine later whether that state changed. Evidence is a difference from this baseline, not a property of the tree at exit:
 

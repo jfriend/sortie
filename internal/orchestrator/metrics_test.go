@@ -41,6 +41,8 @@ type spyMetrics struct {
 	trackerComments       []trackerCommentCall
 	candidateHolds        []string
 	issueReadiness        []string
+	refinements           []string
+	refinementSanitized   int
 	budgetExhaustions     []string
 	runsStoppedByBudget   []string
 	budgetExhaustedIssues []budgetExhaustedIssuesCall
@@ -247,6 +249,18 @@ func (s *spyMetrics) IncIssueReadiness(verdict string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.issueReadiness = append(s.issueReadiness, verdict)
+}
+
+func (s *spyMetrics) IncRefinement(result string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refinements = append(s.refinements, result)
+}
+
+func (s *spyMetrics) IncRefinementSanitized(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refinementSanitized += n
 }
 
 func (s *spyMetrics) IncCandidateHolds(reason string) {

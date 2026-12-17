@@ -5,6 +5,7 @@ package workspace
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -15,6 +16,12 @@ import (
 // unsafeChars matches any character not in the allowed set for
 // workspace directory names.
 var unsafeChars = regexp.MustCompile(`[^A-Za-z0-9._-]`)
+
+// RefineScratchDir is the workspace-root directory that holds refinement
+// scratch trees. It is not an issue workspace: listing and sweeping omit
+// it, and an issue whose sanitized key is this name is rejected so the
+// two can never share a path.
+const RefineScratchDir = ".refine"
 
 // PathResult holds the computed workspace path and its sanitized key.
 type PathResult struct {
@@ -90,31 +97,18 @@ func ComputePath(root, identifier string) (PathResult, error) {
 	if err != nil {
 		return PathResult{}, err
 	}
-
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
+	if key == RefineScratchDir {
 		return PathResult{}, &PathError{
-			Op:   "resolve",
-			Root: root,
-			Err:  err,
+			Op:         "sanitize",
+			Root:       root,
+			Identifier: identifier,
+			Err:        errors.New("workspace key is reserved"),
 		}
 	}
 
-	// Resolve symlinks on the root to get the real filesystem path.
-	// This prevents a symlink at root from pointing outside the
-	// intended directory tree.
-	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	resolvedRoot, err := resolveWorkspaceRoot(root)
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			return PathResult{}, &PathError{
-				Op:   "resolve",
-				Root: root,
-				Err:  err,
-			}
-		}
-		// Root does not exist yet; fall back to the cleaned absolute
-		// path so callers can create the workspace root on demand.
-		resolvedRoot = filepath.Clean(absRoot)
+		return PathResult{}, err
 	}
 
 	workspacePath := filepath.Join(resolvedRoot, key)
@@ -145,6 +139,185 @@ func ComputePath(root, identifier string) (PathResult, error) {
 	}
 
 	return PathResult{Key: key, Path: workspacePath}, nil
+}
+
+// resolveWorkspaceRoot returns the absolute workspace root, with symlinks
+// resolved when the root already exists. A root that does not exist yet
+// resolves to its cleaned absolute path so callers can create it.
+func resolveWorkspaceRoot(root string) (string, error) {
+	if root == "" {
+		return "", &PathError{
+			Op:  "resolve",
+			Err: errors.New("workspace root must not be empty"),
+		}
+	}
+
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", &PathError{
+			Op:   "resolve",
+			Root: root,
+			Err:  err,
+		}
+	}
+
+	// Resolve symlinks on the root to get the real filesystem path.
+	// This prevents a symlink at root from pointing outside the
+	// intended directory tree.
+	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", &PathError{
+				Op:   "resolve",
+				Root: root,
+				Err:  err,
+			}
+		}
+		// Root does not exist yet; fall back to the cleaned absolute
+		// path so callers can create the workspace root on demand.
+		return filepath.Clean(absRoot), nil
+	}
+	return resolvedRoot, nil
+}
+
+// CreateRefineScratch creates an empty directory at
+// <root>/.refine/<identifier>-<runID> and returns its absolute path.
+// The directory is never the per-issue coding workspace. A name that
+// already exists gets a numeric suffix so a leftover from an earlier
+// run is not reused.
+func CreateRefineScratch(root, identifier, runID string) (EnsureResult, error) {
+	resolvedRoot, err := resolveWorkspaceRoot(root)
+	if err != nil {
+		return EnsureResult{}, err
+	}
+	key, err := SanitizeKey(identifier)
+	if err != nil {
+		return EnsureResult{}, err
+	}
+	if key == RefineScratchDir {
+		return EnsureResult{}, &PathError{
+			Op:         "sanitize",
+			Root:       root,
+			Identifier: identifier,
+			Err:        errors.New("workspace key is reserved"),
+		}
+	}
+	runKey := strings.TrimSpace(runID)
+	if runKey == "" {
+		runKey = "run"
+	}
+	runKey, err = SanitizeKey(runKey)
+	if err != nil {
+		return EnsureResult{}, err
+	}
+
+	parent := filepath.Join(resolvedRoot, RefineScratchDir)
+	if err := os.MkdirAll(parent, 0o750); err != nil {
+		return EnsureResult{}, &PathError{
+			Op:         "create",
+			Root:       root,
+			Identifier: identifier,
+			Err:        err,
+		}
+	}
+	parentInfo, statErr := os.Lstat(parent)
+	if statErr != nil {
+		return EnsureResult{}, &PathError{
+			Op:         "stat",
+			Root:       root,
+			Identifier: identifier,
+			Err:        statErr,
+		}
+	}
+	if parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
+		return EnsureResult{}, &PathError{
+			Op:         "containment",
+			Root:       root,
+			Identifier: identifier,
+			Err:        errors.New("refinement scratch parent is not a directory"),
+		}
+	}
+
+	name := key + "-" + runKey
+	path := filepath.Join(parent, name)
+	for n := 1; n <= 100; n++ {
+		if n > 1 {
+			name = fmt.Sprintf("%s-%d", key+"-"+runKey, n)
+			path = filepath.Join(parent, name)
+		}
+		if err := containedInRoot(resolvedRoot, path); err != nil {
+			return EnsureResult{}, &PathError{
+				Op:         "containment",
+				Root:       root,
+				Identifier: identifier,
+				Err:        err,
+			}
+		}
+		mkdirErr := os.Mkdir(path, 0o750)
+		if mkdirErr == nil {
+			return EnsureResult{Key: name, Path: path, CreatedNow: true}, nil
+		}
+		if !errors.Is(mkdirErr, fs.ErrExist) {
+			return EnsureResult{}, &PathError{
+				Op:         "create",
+				Root:       root,
+				Identifier: identifier,
+				Err:        mkdirErr,
+			}
+		}
+	}
+	return EnsureResult{}, &PathError{
+		Op:         "create",
+		Root:       root,
+		Identifier: identifier,
+		Err:        errors.New("refinement scratch name is exhausted"),
+	}
+}
+
+// RemoveRefineScratch deletes a directory [CreateRefineScratch] created.
+// A path that is not a direct child of <root>/.refine is left in place.
+// A path that is already gone is not an error.
+func RemoveRefineScratch(root, path string) error {
+	if path == "" {
+		return nil
+	}
+	resolvedRoot, err := resolveWorkspaceRoot(root)
+	if err != nil {
+		return err
+	}
+	cleaned := filepath.Clean(path)
+	parent := filepath.Join(resolvedRoot, RefineScratchDir)
+	if filepath.Dir(cleaned) != parent {
+		return &PathError{
+			Op:   "containment",
+			Root: root,
+			Err:  errors.New("refusing to remove a path that is not a refinement scratch"),
+		}
+	}
+	if err := containedInRoot(resolvedRoot, cleaned); err != nil {
+		return &PathError{
+			Op:   "containment",
+			Root: root,
+			Err:  err,
+		}
+	}
+	if err := os.RemoveAll(cleaned); err != nil {
+		return &PathError{
+			Op:   "remove",
+			Root: root,
+			Err:  err,
+		}
+	}
+	return nil
+}
+
+// containedInRoot reports whether path is strictly inside root.
+func containedInRoot(root, path string) error {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == "." {
+		return errors.New("workspace path is not under root")
+	}
+	return nil
 }
 
 // Ensure ensures a workspace directory exists for the given issue
@@ -265,7 +438,7 @@ func ListWorkspaceKeys(root string) ([]string, error) {
 			}
 			return nil, statErr
 		}
-		if fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+		if fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 && entry.Name() != RefineScratchDir {
 			keys = append(keys, entry.Name())
 		}
 	}

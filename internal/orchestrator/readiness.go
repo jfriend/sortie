@@ -69,7 +69,7 @@ type readinessCommenter interface {
 	CommentIssue(ctx context.Context, issueID string, text string) (string, error)
 }
 
-// readinessNote is one report-only check, run immediately before a dispatch.
+// readinessNote is one readiness check, run immediately before a dispatch.
 type readinessNote struct {
 	Issue   domain.Issue
 	Config  config.ReadinessConfig
@@ -79,16 +79,22 @@ type readinessNote struct {
 	WG      *sync.WaitGroup
 	Posted  *readinessCache
 	Scorer  readiness.Scorer
+
+	// Force scores even when the report-only check is off. The refinement
+	// gate sets it. Gated selects the comment sentence for a gated lane.
+	Force bool
+	Gated bool
 }
 
 // noteIssueReadiness scores the issue and, when comments are on, posts or
 // edits the single readiness comment. It returns before the tracker call
-// finishes. A panic or a scoring error is logged and swallowed: the caller
-// dispatches either way, and this function never changes the issue, the
-// prompt, or the dispatch decision.
-func noteIssueReadiness(ctx context.Context, n readinessNote) {
+// finishes. A panic or a scoring error is logged and swallowed. ok is false
+// when the issue was not scored. The report-only caller ignores ok and
+// dispatches either way.
+func noteIssueReadiness(ctx context.Context, n readinessNote) (report readiness.Report, ok bool) {
 	defer func() {
 		if rec := recover(); rec != nil {
+			ok = false
 			logger := n.Logger
 			if logger == nil {
 				logger = slog.Default()
@@ -97,8 +103,8 @@ func noteIssueReadiness(ctx context.Context, n readinessNote) {
 		}
 	}()
 
-	if !n.Config.Enabled {
-		return
+	if !n.Config.Enabled && !n.Force {
+		return readiness.Report{}, false
 	}
 	log := n.Logger
 	if log == nil {
@@ -117,23 +123,26 @@ func noteIssueReadiness(ctx context.Context, n readinessNote) {
 	report, err := scorer.Score(ctx, readinessInput(n.Issue), readinessSettings(n.Config))
 	if err != nil {
 		log.Warn("issue readiness check failed", slog.Any("error", err))
-		return
+		return readiness.Report{}, false
 	}
 	logReadiness(log, report)
 
 	metrics.IncIssueReadiness(string(report.Verdict))
-	if !n.Config.Comment {
-		return
+	if !n.Config.Comment || !n.Config.Enabled {
+		return report, true
 	}
 	body := readiness.RenderComment(report)
+	if n.Gated {
+		body = readiness.RenderGatedComment(report)
+	}
 	if remembered, ok := n.Posted.get(n.Issue.ID); ok && remembered == body {
 		log.Debug("issue readiness comment unchanged")
-		return
+		return report, true
 	}
-	if existing, ok := findReadinessComment(n.Issue.Comments); ok && existing.Body == body {
+	if existing, found := findReadinessComment(n.Issue.Comments); found && existing.Body == body {
 		n.Posted.set(n.Issue.ID, body)
 		log.Debug("issue readiness comment unchanged")
-		return
+		return report, true
 	}
 	n.Posted.set(n.Issue.ID, body)
 	comments := slices.Clone(n.Issue.Comments)
@@ -155,9 +164,10 @@ func noteIssueReadiness(ctx context.Context, n readinessNote) {
 	}
 	if n.WG == nil {
 		post()
-		return
+		return report, true
 	}
 	n.WG.Go(post)
+	return report, true
 }
 
 func readinessInput(issue domain.Issue) readiness.Input {

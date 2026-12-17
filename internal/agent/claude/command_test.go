@@ -217,3 +217,32 @@ func assertHasFlag(t *testing.T, args []string, flag string) {
 		t.Errorf("buildArgs() missing flag %q in [%s]", flag, strings.Join(args, " "))
 	}
 }
+
+func TestBuildArgs_ToolsAllowlistAndStrictMCP(t *testing.T) {
+	t.Parallel()
+
+	args := buildArgs(newFirstTurnState(""), 1, "refine", passthroughConfig{Tools: "Read,Grep,Glob", StrictMCPConfig: true, SessionPersistence: true})
+	assertHasArgPair(t, args, "--tools", "Read,Grep,Glob")
+	if !slices.Contains(args, "--strict-mcp-config") {
+		t.Errorf("args = %v, want --strict-mcp-config", args)
+	}
+
+	plain := buildArgs(newFirstTurnState(""), 1, "work", passthroughConfig{SessionPersistence: true})
+	assertNoFlag(t, plain, "--tools")
+	assertNoFlag(t, plain, "--strict-mcp-config")
+}
+
+func TestParsePassthroughConfig_ToolsAndStrictMCP(t *testing.T) {
+	t.Parallel()
+
+	pt, fault := parsePassthroughConfig(map[string]any{"tools": "Read,Grep,Glob", "strict_mcp_config": true})
+	if fault != nil {
+		t.Fatalf("fault: %v", fault)
+	}
+	if pt.Tools != "Read,Grep,Glob" || !pt.StrictMCPConfig {
+		t.Errorf("parsed = %+v", pt)
+	}
+	if _, fault := parsePassthroughConfig(map[string]any{"tools": 3}); fault == nil {
+		t.Error("a non-string tools value was accepted")
+	}
+}

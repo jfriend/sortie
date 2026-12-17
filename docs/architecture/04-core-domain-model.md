@@ -73,7 +73,7 @@ Fields (logical):
 
 - `path` (workspace path; current runtime typically uses absolute paths, but relative roots are possible if configured without path separators)
 - `workspace_key` (sanitized issue identifier)
-- `created_now` (boolean, used to gate `after_create` hook)
+- `created_now` (boolean; true when this call created the directory. `after_create` also runs when the directory already exists but population never finished)
 
 #### 4.1.5 Run Attempt
 
