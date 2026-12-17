@@ -121,7 +121,7 @@ func (r runHistoryReader) IssueTotals(ctx context.Context, issueID string) (serv
 		return server.IssueRunTotals{}, fmt.Errorf("issue spend provenance: %w", err)
 	}
 	return server.IssueRunTotals{
-		Runs: usage.Runs,
+		Runs:  usage.Runs,
 		Usage: *orchestrator.SnapshotIssueUsageOf(&usage),
 		Tokens: domain.TokenUsage{
 			InputTokens:      usage.InputTokens,

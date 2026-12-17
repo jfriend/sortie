@@ -327,7 +327,7 @@ type IssueTokenUsage struct {
 	// Sessions is the count agent.max_sessions compares: every row except
 	// ci_failed and usage_limited. Only RunHistoryStore.TokenUsageByIssue and
 	// the session-budget queries fill it consistently with that definition.
-	Sessions           int
+	Sessions int
 	// Runs counts every row. Only TokenUsageByIssue fills it.
 	Runs               int
 	UnmeasuredSessions int
