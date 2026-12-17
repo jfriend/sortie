@@ -40,6 +40,7 @@ type spyMetrics struct {
 	sshHostUsage          []sshHostUsageCall
 	trackerComments       []trackerCommentCall
 	candidateHolds        []string
+	issueReadiness        []string
 	budgetExhaustions     []string
 	runsStoppedByBudget   []string
 	budgetExhaustedIssues []budgetExhaustedIssuesCall
@@ -241,6 +242,12 @@ func (s *spyMetrics) IncMergeConflictChecks(_ string) {}
 func (s *spyMetrics) IncMergeConflictEscalations(_ string) {}
 
 func (s *spyMetrics) IncDispatchRuleMatch(_ string, _ string) {}
+
+func (s *spyMetrics) IncIssueReadiness(verdict string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.issueReadiness = append(s.issueReadiness, verdict)
+}
 
 func (s *spyMetrics) IncCandidateHolds(reason string) {
 	s.mu.Lock()

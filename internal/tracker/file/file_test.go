@@ -1465,6 +1465,40 @@ func TestCommentIssue(t *testing.T) {
 	})
 }
 
+func TestUpdateComment(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	a := newAdapter(t, fixture("basic.json"), nil)
+	id, err := a.CommentIssue(ctx, "10001", "first")
+	if err != nil {
+		t.Fatalf("CommentIssue: %v", err)
+	}
+	if err := a.UpdateComment(ctx, id, "edited"); err != nil {
+		t.Fatalf("UpdateComment: %v", err)
+	}
+	comments, err := a.FetchIssueComments(ctx, "10001")
+	if err != nil {
+		t.Fatalf("FetchIssueComments: %v", err)
+	}
+	var found bool
+	for _, c := range comments {
+		if c.ID == id {
+			found = true
+			if c.Body != "edited" {
+				t.Errorf("body = %q, want edited", c.Body)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("updated comment is not listed")
+	}
+	err = a.UpdateComment(ctx, "missing", "nope")
+	requireTrackerErrorKind(t, err, domain.ErrTrackerNotFound)
+	err = a.UpdateComment(ctx, "", "nope")
+	requireTrackerErrorKind(t, err, domain.ErrTrackerPayload)
+}
+
 func TestFetchCandidateIssueByIDEquivalence(t *testing.T) {
 	t.Parallel()
 

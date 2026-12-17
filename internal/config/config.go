@@ -46,6 +46,11 @@ type ServiceConfig struct {
 	// Zero-value (Enabled == false) means the feed is disabled.
 	CommentFeed CommentFeedConfig
 
+	// Readiness is the report-only issue readiness check. [NewServiceConfig]
+	// fills [DefaultReadinessConfig] when the key is absent, so the zero
+	// value of a hand-built ServiceConfig stays off.
+	Readiness ReadinessConfig
+
 	// Reactions maps reaction kind to its configuration. An empty map
 	// means no reactions are configured. Keys are lowercase kind strings
 	// (e.g. "review_comments"). The "ci_failure" key, if present in
@@ -593,6 +598,7 @@ var knownTopLevelKeys = map[string]bool{
 	"db_path":       true,
 	"self_review":   true,
 	"comment_feed":  true,
+	"readiness":     true,
 	"reactions":     true,
 	"dispatch":      true,
 	"notifications": true,
@@ -756,6 +762,11 @@ func NewServiceConfig(raw map[string]any, opts ...ServiceConfigOption) (ServiceC
 		return ServiceConfig{}, err
 	}
 
+	readiness, err := buildReadinessConfig(raw)
+	if err != nil {
+		return ServiceConfig{}, err
+	}
+
 	reactions, err := buildReactionsConfig(extractSubMap(raw, "reactions"))
 	if err != nil {
 		return ServiceConfig{}, err
@@ -797,6 +808,7 @@ func NewServiceConfig(raw map[string]any, opts ...ServiceConfigOption) (ServiceC
 		CIFeedback:              ciFeedback,
 		SelfReview:              selfReview,
 		CommentFeed:             commentFeed,
+		Readiness:               readiness,
 		Reactions:               reactions,
 		LabelCommands:           labelCommands,
 		DBPath:                  dbPath,

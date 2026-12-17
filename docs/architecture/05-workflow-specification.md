@@ -818,7 +818,7 @@ An entry in either list matches the author identity the tracker reports, exactly
 
 **Edits and deletions.** The hash covers the body with line endings normalized to line feeds and surrounding white space removed, so a change in line-ending style or in surrounding white space is not an edit. A comment whose hash differs from the one the conversation holds is delivered once more, in full, marked as replacing the earlier version. A deletion is ignored: a given comment cannot be withdrawn, and a retraction arrives as an edit or a new comment.
 
-**Sortie's own comments.** A comment that Sortie posts through the built-in `tracker_comment` destination is recorded by identity when it is posted and never comes back through the feed. Before a read's comments are filtered, the feed waits for the issue's `tracker_comment` posts still in flight to return, so a comment posted just before a retry cannot reach the agent as a person's. No other filter applies: no time window, text match, or credential identity, because an operator who runs Sortie with a personal token also comments from that account. A comment the agent posts with its own tools is delivered. Under a shared identity that is one repeated message in a continuing conversation and a report of earlier work in a new one; from an account of its own it is delivered until that account is listed in `exclude_authors`.
+**Sortie's own comments.** A comment that Sortie posts through the built-in `tracker_comment` destination is recorded by identity when it is posted and never comes back through the feed. The report-only readiness comment is not in that record; the feed drops any comment whose body carries the readiness marker, so the report never enters a prompt (Section 5.3.12). Before a read's comments are filtered, the feed waits for the issue's `tracker_comment` posts still in flight to return, so a comment posted just before a retry cannot reach the agent as a person's. Beyond those two exclusions, no filter applies: no time window or credential identity, because an operator who runs Sortie with a personal token also comments from that account. A comment the agent posts with its own tools is delivered. Under a shared identity that is one repeated message in a continuing conversation and a report of earlier work in a new one; from an account of its own it is delivered until that account is listed in `exclude_authors`.
 
 **Placement.** Every render receives the `comment_feed` template variable (Section 12.1). At a boundary with pending comments the worker renders the prompt twice, once with the feed views empty and once with them filled, and compares the renders (Section 12.1 gives the rule). When the filled render is not blank and differs from the emptied one, or the emptied one fails, the template placed the comments: the prompt is sent unchanged and every pending comment counts as given. Otherwise the feed appends a block to the filled render, after the operator's render (or the built-in reaction prompt) and before the text Sortie appends on the first turn of a run, the tool advertisement and the runtime status suffix. A template that shows part of the feed, such as one view, a count, or a line pointing the agent at its tracker tool, marks every pending comment given. Self-review review and fix prompts have no operator template, so they always receive the block. The block has a group for earlier sessions and a group for new comments, each present only when it holds comments, earlier sessions first. Each body is written as a JSON string between `<issue_comment>` and `</issue_comment>`, the way the built-in review comment prompts quote theirs:
 
@@ -852,6 +852,48 @@ The author is the name the tracker reports, or `unknown author` when it reports 
 - A Jira project that grants comment permission broadly widens `members` to match.
 
 A token that cannot ask the question draws one error log per process that names the tracker kind and the adapter's error, and says that `include_authors` or `authors: all` delivers without the lookup. The run makes no further access lookup, and each later comment that needs one is refused for the rest of the run. Such a comment is not delivered until the token gains the access (effective from the next run), the author is listed in `include_authors`, or `authors: all` is set.
+
+#### 5.3.12 `readiness` (object, optional)
+
+The readiness check scores an issue just before Sortie dispatches it, on every lane and every dispatch rule and for every agent kind. The score is a report. It never blocks, delays, labels, parks, changes state, or changes the prompt or the dispatch. The default is on, and the comment is on, so every workflow that omits the key is scored and receives the comment.
+
+```yaml
+readiness:
+  enabled: true          # default true
+  comment: true          # default true
+  thresholds:
+    ready: 4             # score at or above this is ready; default 4
+    borderline: 2.5      # score at or above this, and below ready, is borderline; default 2.5
+  criteria:              # optional additions to the built-in checks
+    acceptance:
+      headings: []
+      patterns: []
+    files:
+      patterns: []
+    test_plan:
+      headings: []
+      patterns: []
+    scope:
+      max_body_chars: 8000
+      max_checklist_items: 15
+      max_areas: 6
+      patterns: []
+    questions:
+      markers: []
+      patterns: []
+```
+
+The check reads the issue title and body, the labels, and the comments when a dispatch already loaded them. It does not fetch comments in order to score. It ignores a comment that carries its own marker. Each of five criteria is pass (1), partial (0.5), or fail (0): acceptance criteria, files or areas named, a test plan, scope size, and no open questions. The score is the sum, out of 5. A score at or above `thresholds.ready` is `ready`. A score at or above `thresholds.borderline` and below ready is `borderline`. Anything lower is `not_ready`.
+
+The scorer is a fixed set of text checks. It calls no model and no network. Extra headings and patterns are added to those checks and do not replace them. A pattern under acceptance, files, or test plan is another way to pass. A pattern under scope or questions is another way to fail. A marker under questions is another unresolved-question phrase.
+
+When `comment` is true, Sortie posts one comment on the issue through the tracker adapter. The comment feed drops that comment, so it never enters a prompt. The comment starts with the hidden marker `<!-- sortie:readiness -->` and shows the score, the verdict, a table of the five criteria, and a short list of what would make the issue ready. It says that the score does not affect dispatch. A later dispatch edits that comment in place when the adapter can edit comments. An unchanged comment skips the tracker call. An adapter that cannot edit keeps the first comment and posts no second one. The comment call runs apart from the dispatch, with a three-second deadline. `comment: false` still scores, logs, and counts the verdict, and posts nothing.
+
+A scoring error, a comment error (a rate limit included), and a panic are logged at Warn. The dispatch continues unchanged. The score is one `Info` record, message `"issue readiness"`, through the issue-scoped logger, carrying `score`, `verdict`, and each criterion's grade and reason. Each successful score increments `sortie_issue_readiness_total{verdict}` (Section 13.7.3). Nothing is written to the database.
+
+**Validation.** The block is validated whether or not the check is enabled. A value that is not a map, an `enabled` or `comment` that is not a boolean, an unknown key anywhere under `readiness`, a threshold that is not a finite number from 0 to 5, a ready threshold below the borderline threshold, a scope limit that is not an integer greater than 0, a list that is not a list or holds a blank or non-string entry, and a pattern that does not compile each abort config construction with an error on that key. An absent, null, or empty block takes every default.
+
+**Reload.** The next dispatch reads the block from the configuration in force then. A reload never changes a dispatch that has already started.
 
 ### 5.4 Prompt Template Contract
 

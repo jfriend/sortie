@@ -18,6 +18,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/notify/route"
 	"github.com/sortie-ai/sortie/internal/pricing"
 	"github.com/sortie-ai/sortie/internal/prompt"
+	"github.com/sortie-ai/sortie/internal/readiness"
 	"github.com/sortie-ai/sortie/internal/storage"
 	"github.com/sortie-ai/sortie/internal/workflow"
 )
@@ -295,8 +296,15 @@ type Orchestrator struct {
 	store              OrchestratorStore
 	runEventRetry      *RunEventRetry
 	metrics            domain.Metrics
-	blockerResolver    BlockerResolver
-	abandonCh          <-chan struct{}
+
+	// readinessPosted remembers the last readiness comment body per issue
+	// so an unchanged score skips the tracker call. readinessScorer, when
+	// set, replaces the heuristic scorer; tests use that to force a panic
+	// or an error. The event loop owns both.
+	readinessPosted *readinessCache
+	readinessScorer readiness.Scorer
+	blockerResolver BlockerResolver
+	abandonCh       <-chan struct{}
 
 	// once is non-nil only for an orchestrator built with Once. The event
 	// loop goroutine owns it.
@@ -569,6 +577,7 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 	}
 	// Startup preflight must have passed for construction to reach here.
 	o.preflightOK.Store(true)
+	o.readinessPosted = newReadinessCache()
 	o.publishSnapshot()
 	return o
 }
@@ -879,6 +888,9 @@ func (o *Orchestrator) Run(ctx context.Context) {
 				SpendCeilings:          spendCeilingsOf(cfg.Agent),
 				PollIntervalMS:         cfg.Polling.IntervalMS,
 				Metrics:                o.metrics,
+				Readiness:              cfg.Readiness,
+				ReadinessPosted:        o.readinessPosted,
+				ReadinessScorer:        o.readinessScorer,
 				HostPool:               o.hostPool,
 				WorkflowFile:           o.workflowFile(),
 				ReleaseHeld:            o.once != nil,
@@ -1447,6 +1459,16 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		// in between, so a person's answer to a standing escalation is
 		// recognized here, before the claim makes the issue Sortie's own.
 		endOutsideHandoff(ctx, o.state, o.store, o.trackerAdapter, issue.ID, issue.State, cfg.Tracker.HandoffState, cfg.Tracker.TerminalStates, o.logger)
+		noteIssueReadiness(dispatchCtx, readinessNote{
+			Issue:   issue,
+			Config:  cfg.Readiness,
+			Tracker: o.trackerAdapter,
+			Logger:  issueLog,
+			Metrics: o.metrics,
+			WG:      &o.state.TrackerOpsWg,
+			Posted:  o.readinessPosted,
+			Scorer:  o.readinessScorer,
+		})
 		DispatchIssue(dispatchCtx, o.state, issue, nil, host, o.makeWorkerFn(resumeSessionID, host, resolution.AgentKind, resolution.TemplateID, "", adapter, attemptSettings))
 		o.once.drop(issue.ID)
 		if entry := o.state.Running[issue.ID]; entry != nil {

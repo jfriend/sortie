@@ -247,6 +247,16 @@ This section is intentionally redundant so a coding agent can implement the conf
 - `comment_feed.authors`: string, default `members`; exactly `members` or `all`
 - `comment_feed.include_authors`: list of non-empty strings, default empty; author identities delivered without a kind or access check; exact, case-sensitive match
 - `comment_feed.exclude_authors`: list of non-empty strings, default empty; author identities never delivered; wins over `include_authors`
+- `readiness`: map, optional; absent, null, or empty enables the check and its comment; any other value that is not a map is rejected; validated whether or not the check is enabled; an unknown key under it is an error; no environment variable overrides it; see §5.3.12
+- `readiness.enabled`: boolean, default `true`; turns the report-only score on; `false` skips scoring, the log, the metric, and the comment
+- `readiness.comment`: boolean, default `true`; posts or edits the one readiness comment; `false` still scores
+- `readiness.thresholds.ready`: number, default `4`, from 0 to 5 and at least `borderline`; a score at or above it is ready
+- `readiness.thresholds.borderline`: number, default `2.5`, from 0 to 5; a score at or above it and below ready is borderline
+- `readiness.criteria.acceptance.headings`, `readiness.criteria.acceptance.patterns`, `readiness.criteria.files.patterns`, `readiness.criteria.test_plan.headings`, `readiness.criteria.test_plan.patterns`: lists of non-empty strings, default empty; extra ways for that criterion to pass; each pattern must compile
+- `readiness.criteria.scope.max_body_chars`: integer, default `8000`, greater than 0
+- `readiness.criteria.scope.max_checklist_items`: integer, default `15`, greater than 0
+- `readiness.criteria.scope.max_areas`: integer, default `6`, greater than 0
+- `readiness.criteria.scope.patterns`, `readiness.criteria.questions.markers`, `readiness.criteria.questions.patterns`: lists of non-empty strings, default empty; extra ways for that criterion to fail; each pattern must compile
 - `server.port` (extension): integer, optional; overrides the default server port (7678); `0` disables the HTTP server; CLI `--port` takes precedence
 - `server.host` (extension): string (IP address), optional; overrides the default bind address (`127.0.0.1`); must be a parseable IP; CLI `--host` takes precedence; restart required
 - `token_rates` (extension): map, optional; keys are agent kinds or model names, each entry a map of `input_per_mtok`, `output_per_mtok`, `cache_read_per_mtok`, and `cache_write_per_mtok` in USD per million tokens; a kind entry prices every model of its kind alike and keeps the input-rate fallback for an unset cache rate; a model entry for a model no table lists should set every rate, and one that does not draws a `sortie validate` warning and prices the classes it sets; applies on reload; see Section 13.5

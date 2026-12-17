@@ -1796,6 +1796,45 @@ func TestCommentIssue_Success(t *testing.T) {
 	}
 }
 
+func TestUpdateComment_Success(t *testing.T) {
+	t.Parallel()
+
+	var gotPath, gotMethod string
+	var gotBody map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotMethod = r.Method
+		body, _ := io.ReadAll(r.Body)
+		json.Unmarshal(body, &gotBody) //nolint:errcheck // test helper
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"id":42,"body":"edited"}`)) //nolint:errcheck // test helper
+	}))
+	defer srv.Close()
+
+	a := mustAdapter(t, validConfig(srv.URL))
+	err := a.UpdateComment(context.Background(), "42", "edited body")
+	if err != nil {
+		t.Fatalf("UpdateComment: %v", err)
+	}
+	if gotMethod != http.MethodPatch {
+		t.Errorf("method = %s, want PATCH", gotMethod)
+	}
+	if gotPath != "/repos/owner/repo/issues/comments/42" {
+		t.Errorf("path = %q, want the comment path", gotPath)
+	}
+	if gotBody["body"] != "edited body" {
+		t.Errorf("body = %q, want %q", gotBody["body"], "edited body")
+	}
+}
+
+func TestUpdateComment_EmptyID(t *testing.T) {
+	t.Parallel()
+
+	a := mustAdapter(t, validConfig("http://example.invalid"))
+	err := a.UpdateComment(context.Background(), "", "body")
+	assertTrackerErrorKind(t, err, domain.ErrTrackerPayload)
+}
+
 func TestCommentIssue_Error(t *testing.T) {
 	t.Parallel()
 

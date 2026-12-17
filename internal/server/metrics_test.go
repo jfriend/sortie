@@ -142,6 +142,7 @@ func TestNewPromMetrics(t *testing.T) {
 	m.IncAutoMergeReactions("merged")
 	m.IncDispatchRuleMatch("rule", "bug-rule")
 	m.IncCandidateHolds("blocked_by")
+	m.IncIssueReadiness("ready")
 	m.IncBudgetExhaustions("session_budget")
 	m.IncRunsStoppedByBudget("token_budget")
 	m.SetBudgetExhaustedIssues("session_budget", 1)
@@ -317,6 +318,27 @@ func TestPromMetricsCounters(t *testing.T) {
 		}
 		if got := counterValue(t, families, "sortie_retries_total", map[string]string{"trigger": "continuation"}); got != 1 {
 			t.Errorf("sortie_retries_total{trigger=continuation} = %v, want 1", got)
+		}
+	})
+
+	t.Run("IncIssueReadiness", func(t *testing.T) {
+		t.Parallel()
+
+		m := newTestMetrics(t)
+		m.IncIssueReadiness("ready")
+		m.IncIssueReadiness("borderline")
+		m.IncIssueReadiness("not_ready")
+		m.IncIssueReadiness("ready")
+
+		families := gatherFamilies(t, m)
+		if got := counterValue(t, families, "sortie_issue_readiness_total", map[string]string{"verdict": "ready"}); got != 2 {
+			t.Errorf("sortie_issue_readiness_total{verdict=ready} = %v, want 2", got)
+		}
+		if got := counterValue(t, families, "sortie_issue_readiness_total", map[string]string{"verdict": "borderline"}); got != 1 {
+			t.Errorf("sortie_issue_readiness_total{verdict=borderline} = %v, want 1", got)
+		}
+		if got := counterValue(t, families, "sortie_issue_readiness_total", map[string]string{"verdict": "not_ready"}); got != 1 {
+			t.Errorf("sortie_issue_readiness_total{verdict=not_ready} = %v, want 1", got)
 		}
 	})
 

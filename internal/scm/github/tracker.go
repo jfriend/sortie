@@ -45,6 +45,7 @@ func init() {
 // Compile-time interface satisfaction checks.
 var (
 	_ domain.TrackerAdapter      = (*GitHubAdapter)(nil)
+	_ domain.CommentUpdater      = (*GitHubAdapter)(nil)
 	_ domain.CommentChangeReader = (*GitHubAdapter)(nil)
 
 	_ domain.CommentAuthorAccessReader = (*GitHubAdapter)(nil)
@@ -962,6 +963,34 @@ func (a *GitHubAdapter) postComment(ctx context.Context, issueID, body string) (
 		}
 	}
 	return strconv.FormatInt(created.ID, 10), nil
+}
+
+// UpdateComment replaces the body of an existing issue comment.
+// GitHub addresses a comment by its own id, not by the issue number.
+func (a *GitHubAdapter) UpdateComment(ctx context.Context, commentID string, text string) error {
+	return trackermetrics.Track(a.metrics, "update_comment", func() error {
+		return a.patchComment(ctx, commentID, text)
+	})
+}
+
+func (a *GitHubAdapter) patchComment(ctx context.Context, commentID, body string) error {
+	if commentID == "" {
+		return &domain.TrackerError{
+			Kind:    domain.ErrTrackerPayload,
+			Message: "comment id is empty",
+		}
+	}
+	path := "/repos/" + a.owner + "/" + a.repo + "/issues/comments/" + url.PathEscape(commentID)
+	payload, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return &domain.TrackerError{
+			Kind:    domain.ErrTrackerPayload,
+			Message: "failed to marshal comment payload",
+			Err:     err,
+		}
+	}
+	_, err = a.client.Send(ctx, "PATCH", path, bytes.NewReader(payload))
+	return err
 }
 
 // SetMetrics configures the metrics recorder for tracker API call

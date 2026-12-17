@@ -62,6 +62,10 @@ func TestNoopMetricsSatisfiesInterface(t *testing.T) {
 	m.ObserveWorkerDuration("error", 10.0)
 	m.ObserveWorkerDuration("cancelled", 45.2)
 
+	m.IncIssueReadiness("ready")
+	m.IncIssueReadiness("borderline")
+	m.IncIssueReadiness("not_ready")
+
 	m.IncBotReviewChecks("dispatched")
 	m.IncBotReviewChecks("error")
 	m.IncBotReviewChecks("skipped")

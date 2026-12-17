@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/readiness"
 )
 
 // PostingWaiter blocks until the comments Sortie is posting to an issue have
@@ -104,9 +106,15 @@ func (s *trackerSource) Read(ctx context.Context, issueID string, since domain.C
 	}
 	kept := make([]domain.Comment, 0, len(comments))
 	for _, c := range comments {
-		if _, isOwn := own[c.ID]; !isOwn {
-			kept = append(kept, c)
+		if _, isOwn := own[c.ID]; isOwn {
+			continue
 		}
+		// The readiness comment is a report, not a person's instruction.
+		// Leaving it in the feed would put the report into the prompt.
+		if strings.Contains(c.Body, readiness.Marker) {
+			continue
+		}
+		kept = append(kept, c)
 	}
 	return SourceRead{Comments: kept, Next: next}, nil
 }
