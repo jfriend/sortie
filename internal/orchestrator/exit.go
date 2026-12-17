@@ -291,6 +291,7 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 			Identifier:    entry.Identifier,
 			IssueID:       workerResult.IssueID,
 			Attempt:       normalizeAttempt(entry.RetryAttempt),
+			RuleName:      entry.RuleName,
 			BeforeRemove:  params.BeforeRemoveHook,
 			HookTimeoutMS: params.HookTimeoutMS,
 			Logger:        log,

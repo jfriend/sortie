@@ -1850,3 +1850,161 @@ func TestPrepare_HookCompletedLogging(t *testing.T) {
 		}
 	})
 }
+
+func TestHookEnv_RuleName(t *testing.T) {
+	t.Parallel()
+
+	t.Run("with rule name", func(t *testing.T) {
+		t.Parallel()
+
+		env := HookEnv("id-1", "PROJ-1", "/ws", 1, "", "implement")
+		if got := env["SORTIE_RULE_NAME"]; got != "implement" {
+			t.Errorf("SORTIE_RULE_NAME = %q, want %q", got, "implement")
+		}
+		if _, ok := env["SORTIE_SSH_HOST"]; ok {
+			t.Error("SORTIE_SSH_HOST present with empty host, want absent")
+		}
+		if len(env) != 5 {
+			t.Errorf("env has %d keys, want 5", len(env))
+		}
+	})
+
+	t.Run("with ssh host and rule name", func(t *testing.T) {
+		t.Parallel()
+
+		env := HookEnv("id-1", "PROJ-1", "/ws", 1, "worker-host", "default")
+		if got := env["SORTIE_SSH_HOST"]; got != "worker-host" {
+			t.Errorf("SORTIE_SSH_HOST = %q, want %q", got, "worker-host")
+		}
+		if got := env["SORTIE_RULE_NAME"]; got != "default" {
+			t.Errorf("SORTIE_RULE_NAME = %q, want %q", got, "default")
+		}
+		if len(env) != 6 {
+			t.Errorf("env has %d keys, want 6", len(env))
+		}
+	})
+
+	t.Run("empty rule name omitted", func(t *testing.T) {
+		t.Parallel()
+
+		env := HookEnv("id-1", "PROJ-1", "/ws", 1, "worker-host", "")
+		if _, ok := env["SORTIE_RULE_NAME"]; ok {
+			t.Error("SORTIE_RULE_NAME present with empty rule name, want absent")
+		}
+		if len(env) != 5 {
+			t.Errorf("env has %d keys, want 5", len(env))
+		}
+	})
+
+	t.Run("no rule name arg", func(t *testing.T) {
+		t.Parallel()
+
+		for _, env := range []map[string]string{
+			HookEnv("id-1", "PROJ-1", "/ws", 1),
+			HookEnv("id-1", "PROJ-1", "/ws", 1, "worker-host"),
+		} {
+			if _, ok := env["SORTIE_RULE_NAME"]; ok {
+				t.Error("SORTIE_RULE_NAME present without rule name arg, want absent")
+			}
+		}
+	})
+}
+
+// ruleNameProbe returns a hook script that records whether
+// SORTIE_RULE_NAME is set and, when set, its value, into out.
+func ruleNameProbe(out string) string {
+	return `if [ -n "${SORTIE_RULE_NAME+x}" ]; then printf "set:%s" "$SORTIE_RULE_NAME" > "` + out + `"; else printf "unset" > "` + out + `"; fi`
+}
+
+func assertRuleNameProbe(t *testing.T, out, ruleName string) {
+	t.Helper()
+	want := "unset"
+	if ruleName != "" {
+		want = "set:" + ruleName
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", out, err)
+	}
+	if string(data) != want {
+		t.Errorf("hook saw SORTIE_RULE_NAME %q, want %q", data, want)
+	}
+}
+
+func TestLifecycleHooks_RuleName(t *testing.T) {
+	t.Parallel()
+
+	for _, ruleName := range []string{"implement", "default", ""} {
+		t.Run("rule="+ruleName, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			outs := t.TempDir()
+			created := filepath.Join(outs, "after_create.txt")
+			before := filepath.Join(outs, "before_run.txt")
+			after := filepath.Join(outs, "after_run.txt")
+			remove := filepath.Join(outs, "before_remove.txt")
+			removeByPath := filepath.Join(outs, "before_remove_by_path.txt")
+
+			result, err := Prepare(context.Background(), PrepareParams{
+				Root:          root,
+				Identifier:    "RULE-1",
+				IssueID:       "id-rule-1",
+				Attempt:       1,
+				AfterCreate:   ruleNameProbe(created),
+				BeforeRun:     ruleNameProbe(before),
+				HookTimeoutMS: 5000,
+				RuleName:      ruleName,
+			})
+			if err != nil {
+				t.Fatalf("Prepare() error: %v", err)
+			}
+			assertRuleNameProbe(t, created, ruleName)
+			assertRuleNameProbe(t, before, ruleName)
+
+			Finish(context.Background(), FinishParams{
+				Path:          result.Path,
+				Identifier:    "RULE-1",
+				IssueID:       "id-rule-1",
+				Attempt:       1,
+				AfterRun:      ruleNameProbe(after),
+				HookTimeoutMS: 5000,
+				RuleName:      ruleName,
+			})
+			assertRuleNameProbe(t, after, ruleName)
+
+			if err := CleanupByPath(context.Background(), CleanupByPathParams{
+				Path:          result.Path,
+				Identifier:    "RULE-1",
+				IssueID:       "id-rule-1",
+				Attempt:       1,
+				BeforeRemove:  ruleNameProbe(removeByPath),
+				HookTimeoutMS: 5000,
+				RuleName:      ruleName,
+			}); err != nil {
+				t.Fatalf("CleanupByPath() error: %v", err)
+			}
+			assertRuleNameProbe(t, removeByPath, ruleName)
+
+			if _, err := Prepare(context.Background(), PrepareParams{
+				Root:          root,
+				Identifier:    "RULE-1",
+				IssueID:       "id-rule-1",
+				HookTimeoutMS: 5000,
+			}); err != nil {
+				t.Fatalf("Prepare() error: %v", err)
+			}
+			if err := Cleanup(context.Background(), CleanupParams{
+				Root:          root,
+				Identifier:    "RULE-1",
+				IssueID:       "id-rule-1",
+				Attempt:       1,
+				BeforeRemove:  ruleNameProbe(remove),
+				HookTimeoutMS: 5000,
+				RuleName:      ruleName,
+			}); err != nil {
+				t.Fatalf("Cleanup() error: %v", err)
+			}
+			assertRuleNameProbe(t, remove, ruleName)
+		})
+	}
+}

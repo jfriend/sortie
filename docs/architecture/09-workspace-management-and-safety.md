@@ -88,6 +88,11 @@ Hook environment variables available to all hooks:
 - `SORTIE_WORKSPACE`: absolute path to the per-issue workspace directory.
 - `SORTIE_ATTEMPT`: current attempt number.
 
+Optional hook environment variables, present only when the corresponding value is set:
+
+- `SORTIE_SSH_HOST`: target SSH host, when a host preference is set.
+- `SORTIE_RULE_NAME`: dispatch rule the run was dispatched under (the matched rule name, or `default` when the dispatch default block matched). Absent when no dispatch rule applies, and for cleanups with no run context such as startup and sweep cleanups.
+
 Hook environment variables available only to `after_run`:
 
 - `SORTIE_SELF_REVIEW_STATUS`: self-review outcome for the current run: `"disabled"`, `"passed"`, `"cap_reached"`, or `"error"`. Defaults to `"disabled"` when self-review is not configured.
@@ -120,7 +125,7 @@ It executes through the same machinery as the hooks: a local shell with the work
 - It never creates the workspace directory. A missing directory ends the run before a subprocess starts, and the reaction dispatches the agent as it would have without the block. Creating the directory would make the next dispatch see an already-existing workspace, skip `after_create`, and run `before_run` in an empty tree.
 - Every failure is non-fatal. A missing workspace, a failed start, a timeout, a non-zero exit, a missing, oversized, or malformed result file, and an unrecognized disposition each produce one warning record naming the reason and each fall back to `dispatch-agent`, so a broken script costs one log record and one agent turn rather than a stranded reaction.
 
-Environment variables, in addition to the four every hook receives and the `SORTIE_SSH_HOST` value hooks receive when a host preference is set:
+Environment variables, in addition to the four every hook receives, the `SORTIE_SSH_HOST` value hooks receive when a host preference is set, and the `SORTIE_RULE_NAME` value hooks receive when the completed run the reaction follows was dispatched under a dispatch rule:
 
 - `SORTIE_REACTION_KIND`: the runtime reaction discriminator.
 - `SORTIE_REACTION_INPUT`: absolute path to a readable JSON document describing the subject. Externally authored text, including review comment bodies, CI check names, and branch names, reaches the command only through this file, never through an environment variable or a shell word.

@@ -280,7 +280,7 @@ func defaultRetryParams(t *testing.T, store *mockRetryStore, tracker *mockRetryT
 		ActiveStates:      []string{"To Do", "In Progress"},
 		TerminalStates:    []string{"Done"},
 		MaxRetryBackoffMS: 300_000,
-		MakeWorkerFn: func(_, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+		MakeWorkerFn: func(_, _, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 			return func(_ context.Context, _ domain.Issue, _ *int) {}
 		},
 		AgentAdapterByKind: func(_ string) (domain.AgentAdapter, error) { return &mockAgentAdapter{}, nil },
@@ -1795,7 +1795,7 @@ func TestHandleRetryTimer(t *testing.T) {
 			if tt.workerFn != nil {
 				ch := make(chan struct{}, 1)
 				wf := tt.workerFn(ch)
-				params.MakeWorkerFn = func(_, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc { return wf }
+				params.MakeWorkerFn = func(_, _, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc { return wf }
 				HandleRetryTimer(state, id, params)
 				waittest.Receive(t, ch, "worker goroutine execution")
 				workerCalled = true
@@ -1879,7 +1879,7 @@ func TestHandleRetryTimer_TokenBudgetIncomplete(t *testing.T) {
 			params := defaultRetryParams(t, tt.store, tracker)
 			params.MaxTokens = 1000
 			params.Logger = logger
-			params.MakeWorkerFn = func(_, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+			params.MakeWorkerFn = func(_, _, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 				return func(_ context.Context, _ domain.Issue, _ *int) {
 					dispatched <- struct{}{}
 				}
@@ -1923,7 +1923,7 @@ func TestHandleRetryTimer_TokenBudgetFailOpenLogsWarning(t *testing.T) {
 	params := defaultRetryParams(t, store, tracker)
 	params.MaxTokens = 1000
 	params.Logger = logger
-	params.MakeWorkerFn = func(_, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+	params.MakeWorkerFn = func(_, _, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 		return func(_ context.Context, _ domain.Issue, _ *int) {
 			dispatched <- struct{}{}
 		}
@@ -1959,7 +1959,7 @@ func TestHandleRetryTimer_WorkerStillRunningReschedulesInsteadOfDispatching(t *t
 	params := defaultRetryParams(t, store, tracker)
 
 	workerCalled := false
-	params.MakeWorkerFn = func(_, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+	params.MakeWorkerFn = func(_, _, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 		return func(_ context.Context, _ domain.Issue, _ *int) {
 			workerCalled = true
 		}
@@ -2022,7 +2022,7 @@ func TestHandleRetryTimer_SSHHostAcquisition(t *testing.T) {
 		params.HostPool = hp
 
 		ch := make(chan struct{}, 1)
-		params.MakeWorkerFn = func(_, sshHost, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+		params.MakeWorkerFn = func(_, sshHost, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 			return func(_ context.Context, _ domain.Issue, _ *int) {
 				if sshHost != "host-b" {
 					t.Errorf("MakeWorkerFn sshHost = %q, want \"host-b\" (preferred)", sshHost)
@@ -2158,7 +2158,7 @@ func TestHandleRetryTimer_WorkflowFilePropagated(t *testing.T) {
 	params.WorkflowFile = "infra.WORKFLOW.md"
 
 	workerCalled := make(chan struct{}, 1)
-	params.MakeWorkerFn = func(_, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+	params.MakeWorkerFn = func(_, _, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 		return func(_ context.Context, _ domain.Issue, _ *int) {
 			workerCalled <- struct{}{}
 		}
@@ -2196,7 +2196,7 @@ func TestHandleRetryTimer_UsageDispositionFrozen(t *testing.T) {
 
 	workerCalled := make(chan struct{}, 1)
 	var capturedArrival registry.UsageArrival
-	params.MakeWorkerFn = func(_, _, _, _, _ string, _ domain.AgentAdapter, attempt AttemptSettings) WorkerFunc {
+	params.MakeWorkerFn = func(_, _, _, _, _, _ string, _ domain.AgentAdapter, attempt AttemptSettings) WorkerFunc {
 		capturedArrival = attempt.UsageArrival
 		return func(_ context.Context, _ domain.Issue, _ *int) {
 			workerCalled <- struct{}{}
@@ -2718,7 +2718,7 @@ func TestHandleRetryTimer_SessionID_PassedToMakeWorkerFn(t *testing.T) {
 
 	var gotSessionID string
 	ch := make(chan struct{}, 1)
-	params.MakeWorkerFn = func(resumeSessionID, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+	params.MakeWorkerFn = func(resumeSessionID, _, _, _, _, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 		gotSessionID = resumeSessionID
 		return func(_ context.Context, _ domain.Issue, _ *int) {
 			ch <- struct{}{}
@@ -2751,7 +2751,7 @@ func TestHandleRetryTimer_PassesReactionKindToMakeWorkerFn(t *testing.T) {
 
 	var gotReactionKind string
 	ch := make(chan struct{}, 1)
-	params.MakeWorkerFn = func(_, _, _, _, reactionKind string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+	params.MakeWorkerFn = func(_, _, _, _, _, reactionKind string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 		gotReactionKind = reactionKind
 		return func(_ context.Context, _ domain.Issue, _ *int) {
 			ch <- struct{}{}
@@ -3439,7 +3439,7 @@ func TestHandleRetryTimer_FrozenFieldsPropagatedToRunningEntry(t *testing.T) {
 
 	var capturedAgentKind, capturedTemplateID string
 	params := defaultRetryParams(t, store, tracker)
-	params.MakeWorkerFn = func(_, _, agentKind, templateID, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+	params.MakeWorkerFn = func(_, _, _, agentKind, templateID, _ string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 		capturedAgentKind = agentKind
 		capturedTemplateID = templateID
 		return func(_ context.Context, _ domain.Issue, _ *int) {}
@@ -3617,7 +3617,7 @@ type dispatchedWorker struct {
 func capturingRetryParams(t *testing.T, store *mockRetryStore, tracker *mockRetryTracker, dispatched *[]dispatchedWorker) HandleRetryTimerParams {
 	t.Helper()
 	params := defaultRetryParams(t, store, tracker)
-	params.MakeWorkerFn = func(resumeSessionID, host, agentKind, templateID, reactionKind string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
+	params.MakeWorkerFn = func(resumeSessionID, host, _, agentKind, templateID, reactionKind string, _ domain.AgentAdapter, _ AttemptSettings) WorkerFunc {
 		*dispatched = append(*dispatched, dispatchedWorker{resumeSessionID, host, agentKind, templateID, reactionKind})
 		return func(context.Context, domain.Issue, *int) {}
 	}

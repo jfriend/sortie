@@ -257,6 +257,7 @@ func handleMergeConflictDirty(
 		DisplayID:     pending.DisplayID,
 		Attempt:       pending.Attempt,
 		SSHHost:       pending.LastSSHHost,
+		RuleName:      pending.RuleName,
 		Fingerprint:   fingerprint,
 		AttemptsUsed:  state.ReactionAttempts[rkey],
 		MaxAttempts:   params.MergeConflictConfig.MaxRetries,

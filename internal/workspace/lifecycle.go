@@ -32,8 +32,10 @@ func logHookLeftovers(ctx context.Context, logger *slog.Logger, hook, workspaceP
 // HookEnv returns the standard SORTIE_* environment variables for
 // hook execution. The attempt value is formatted as a decimal string;
 // a zero or negative attempt is rendered as "0". When sshHost is
-// non-empty, SORTIE_SSH_HOST is included in the returned map.
-func HookEnv(issueID, identifier, workspacePath string, attempt int, sshHost ...string) map[string]string {
+// non-empty, SORTIE_SSH_HOST is included in the returned map. When
+// ruleName, the second optional argument after sshHost, is non-empty,
+// SORTIE_RULE_NAME is included as well.
+func HookEnv(issueID, identifier, workspacePath string, attempt int, sshHostAndRuleName ...string) map[string]string {
 	if attempt < 0 {
 		attempt = 0
 	}
@@ -43,8 +45,11 @@ func HookEnv(issueID, identifier, workspacePath string, attempt int, sshHost ...
 		"SORTIE_WORKSPACE":        workspacePath,
 		"SORTIE_ATTEMPT":          strconv.Itoa(attempt),
 	}
-	if len(sshHost) > 0 && sshHost[0] != "" {
-		env["SORTIE_SSH_HOST"] = sshHost[0]
+	if len(sshHostAndRuleName) > 0 && sshHostAndRuleName[0] != "" {
+		env["SORTIE_SSH_HOST"] = sshHostAndRuleName[0]
+	}
+	if len(sshHostAndRuleName) > 1 && sshHostAndRuleName[1] != "" {
+		env["SORTIE_RULE_NAME"] = sshHostAndRuleName[1]
 	}
 	return env
 }
@@ -80,6 +85,10 @@ type PrepareParams struct {
 	// SSHHost is the SSH destination host for the worker. When non-empty,
 	// hooks receive SORTIE_SSH_HOST in their environment.
 	SSHHost string
+
+	// RuleName is the dispatch rule the run was dispatched under. When
+	// non-empty, hooks receive SORTIE_RULE_NAME in their environment.
+	RuleName string
 
 	// PreRunFunc is an optional callback invoked after directory creation
 	// (and the after_create hook, if applicable) but before the before_run
@@ -136,7 +145,7 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 		return PrepareResult{}, err
 	}
 
-	env := HookEnv(params.IssueID, params.Identifier, wsResult.Path, params.Attempt, params.SSHHost)
+	env := HookEnv(params.IssueID, params.Identifier, wsResult.Path, params.Attempt, params.SSHHost, params.RuleName)
 
 	runAfterCreate := params.AfterCreate != "" && shouldRunAfterCreate(wsResult)
 	if runAfterCreate && !wsResult.CreatedNow {
@@ -321,6 +330,10 @@ type FinishParams struct {
 	// SORTIE_SSH_HOST in their environment.
 	SSHHost string
 
+	// RuleName is the dispatch rule the run was dispatched under. When
+	// non-empty, hooks receive SORTIE_RULE_NAME in their environment.
+	RuleName string
+
 	// SelfReviewStatus is the self-review outcome for hook env.
 	// "disabled", "passed", "cap_reached", or "error". Empty treated as "disabled".
 	SelfReviewStatus string
@@ -352,7 +365,7 @@ func Finish(ctx context.Context, params FinishParams) {
 	}
 
 	detachedCtx := context.WithoutCancel(ctx)
-	env := HookEnv(params.IssueID, params.Identifier, params.Path, params.Attempt, params.SSHHost)
+	env := HookEnv(params.IssueID, params.Identifier, params.Path, params.Attempt, params.SSHHost, params.RuleName)
 
 	reviewStatus := params.SelfReviewStatus
 	if reviewStatus == "" {
@@ -416,6 +429,10 @@ type CleanupParams struct {
 	// SSHHost is the SSH destination host. When non-empty, hooks receive
 	// SORTIE_SSH_HOST in their environment.
 	SSHHost string
+
+	// RuleName is the dispatch rule the run was dispatched under. When
+	// non-empty, hooks receive SORTIE_RULE_NAME in their environment.
+	RuleName string
 }
 
 // Cleanup removes a workspace directory for the given issue, running
@@ -445,7 +462,7 @@ func Cleanup(ctx context.Context, params CleanupParams) error {
 	}
 
 	detachedCtx := context.WithoutCancel(ctx)
-	env := HookEnv(params.IssueID, params.Identifier, pathResult.Path, params.Attempt, params.SSHHost)
+	env := HookEnv(params.IssueID, params.Identifier, pathResult.Path, params.Attempt, params.SSHHost, params.RuleName)
 
 	if params.BeforeRemove != "" {
 		logger.InfoContext(ctx, "running hook", slog.String("hook", "before_remove"), slog.String("workspace", pathResult.Path))
@@ -505,6 +522,10 @@ type CleanupByPathParams struct {
 	// SSHHost is the SSH destination host. When non-empty, hooks receive
 	// SORTIE_SSH_HOST in their environment.
 	SSHHost string
+
+	// RuleName is the dispatch rule the run was dispatched under. When
+	// non-empty, hooks receive SORTIE_RULE_NAME in their environment.
+	RuleName string
 }
 
 // CleanupByPath removes a workspace directory at the given absolute path,
@@ -550,7 +571,7 @@ func CleanupByPath(ctx context.Context, params CleanupByPathParams) error {
 	}
 
 	detachedCtx := context.WithoutCancel(ctx)
-	env := HookEnv(params.IssueID, params.Identifier, params.Path, params.Attempt, params.SSHHost)
+	env := HookEnv(params.IssueID, params.Identifier, params.Path, params.Attempt, params.SSHHost, params.RuleName)
 
 	if params.BeforeRemove != "" {
 		logger.InfoContext(ctx, "running hook", slog.String("hook", "before_remove"), slog.String("workspace", params.Path))

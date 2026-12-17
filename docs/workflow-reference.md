@@ -725,7 +725,7 @@ reactions:
       timeout_ms: 120000
 ```
 
-**Execution environment.** The command runs with the per-issue workspace directory as its working directory, through the same machinery as `hooks.before_run`: the same restricted environment, the termination of its whole process group when it exits, times out, or is cancelled, and the same 8 KiB captured output tail. It receives the four variables every hook receives (`SORTIE_ISSUE_ID`, `SORTIE_ISSUE_IDENTIFIER`, `SORTIE_WORKSPACE`, `SORTIE_ATTEMPT`), `SORTIE_SSH_HOST` when a host preference is set, and three of its own:
+**Execution environment.** The command runs with the per-issue workspace directory as its working directory, through the same machinery as `hooks.before_run`: the same restricted environment, the termination of its whole process group when it exits, times out, or is cancelled, and the same 8 KiB captured output tail. It receives the four variables every hook receives (`SORTIE_ISSUE_ID`, `SORTIE_ISSUE_IDENTIFIER`, `SORTIE_WORKSPACE`, `SORTIE_ATTEMPT`), `SORTIE_SSH_HOST` when a host preference is set, `SORTIE_RULE_NAME` when the completed run the reaction follows was dispatched under a dispatch rule, and three of its own:
 
 | Variable                | Value                                                                                                    |
 | ----------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -6048,6 +6048,13 @@ All hooks receive the following environment variables:
 | `SORTIE_ISSUE_IDENTIFIER` | Human-readable ticket key (e.g., `PROJ-123`).         |
 | `SORTIE_WORKSPACE`        | Absolute path to the per-issue workspace directory.   |
 | `SORTIE_ATTEMPT`          | Current attempt number (integer).                     |
+
+Hooks also receive the following variables when the corresponding value is set:
+
+| Variable            | Description                                                                                                                                                 |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SORTIE_SSH_HOST`   | Target SSH host for the current session. Present only when SSH mode is active and a host preference is set.                                                  |
+| `SORTIE_RULE_NAME`  | Dispatch rule the run was dispatched under: the operator-defined rule name, or `default` when the dispatch default block matched. Absent when no dispatch rule applies (the workflow-wide fallback), and for cleanups that have no run context, such as startup and sweep cleanups. Reaction triage commands receive the rule name of the completed run the reaction follows. |
 
 `after_run` hooks also receive the following environment variables:
 

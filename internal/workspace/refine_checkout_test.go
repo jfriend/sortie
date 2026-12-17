@@ -140,3 +140,31 @@ func TestHasCheckout(t *testing.T) {
 		t.Error("a missing directory reported a checkout")
 	}
 }
+
+func TestPopulateRefineScratchRuleName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the checkout hook is a POSIX shell script")
+	}
+	t.Parallel()
+
+	for _, ruleName := range []string{"implement", ""} {
+		dir := newScratch(t)
+		err := PopulateRefineScratch(context.Background(), RefineCheckoutParams{
+			Path: dir, IssueID: "id-1", Identifier: "PROJ-1", Attempt: 1,
+			RuleName:  ruleName,
+			Script:    `if [ -n "${SORTIE_RULE_NAME+x}" ]; then printf "set:%s" "$SORTIE_RULE_NAME" > rule.txt; else printf "unset" > rule.txt; fi` + "\n",
+			TimeoutMS: 10000,
+		})
+		if err != nil {
+			t.Fatalf("PopulateRefineScratch: %v", err)
+		}
+		got, _ := os.ReadFile(filepath.Join(dir, "rule.txt"))
+		want := "unset"
+		if ruleName != "" {
+			want = "set:" + ruleName
+		}
+		if string(got) != want {
+			t.Errorf("rule %q: hook saw %q, want %q", ruleName, got, want)
+		}
+	}
+}

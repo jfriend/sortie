@@ -78,7 +78,7 @@ type HandleRetryTimerParams struct {
 	// the adapter and the attempt's settings before invoking it; the
 	// reaction kind selects the read-only worker posture for label-review
 	// dispatches.
-	MakeWorkerFn func(resumeSessionID, sshHost, agentKind, templateID, reactionKind string, adapter domain.AgentAdapter, attempt AttemptSettings) WorkerFunc
+	MakeWorkerFn func(resumeSessionID, sshHost, ruleName, agentKind, templateID, reactionKind string, adapter domain.AgentAdapter, attempt AttemptSettings) WorkerFunc
 
 	// AgentAdapterByKind resolves the agent adapter for the given kind.
 	// Required when MakeWorkerFn is set. On an unknown kind the retry
@@ -1016,7 +1016,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 			attemptSettings = plan.Settings
 		}
 	}
-	DispatchIssue(dispatchCtx, state, issue, &attempt, host, params.MakeWorkerFn(resumeSessionID, host, agentKind, templateID, popped.ReactionKind, adapter, attemptSettings))
+	DispatchIssue(dispatchCtx, state, issue, &attempt, host, params.MakeWorkerFn(resumeSessionID, host, ruleName, agentKind, templateID, popped.ReactionKind, adapter, attemptSettings))
 	if entry := state.Running[issue.ID]; entry != nil {
 		if plan.Action == refineSession {
 			entry.JobKind = jobKindRefinement

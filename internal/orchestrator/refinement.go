@@ -553,7 +553,7 @@ var refineClaudeToolPolicy = map[string]any{
 // remote_host_unsupported. Every outcome but ready leaves the session with
 // an empty directory, and the prompt tells it what to do then, so a
 // failed checkout never fails the one refinement pass.
-func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue, attempt int, sshHost, path string, logger *slog.Logger) string {
+func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue, attempt int, sshHost, ruleName, path string, logger *slog.Logger) string {
 	switch {
 	case !cfg.Readiness.Gate.RefineCheckout:
 		return "disabled"
@@ -567,6 +567,7 @@ func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue 
 		IssueID:    issue.ID,
 		Identifier: issue.Identifier,
 		Attempt:    attempt,
+		RuleName:   ruleName,
 		Script:     cfg.Hooks.AfterCreate,
 		TimeoutMS:  cfg.Hooks.TimeoutMS,
 		Logger:     logger,

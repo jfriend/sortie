@@ -321,6 +321,7 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 			DisplayID:     pending.DisplayID,
 			Attempt:       pending.Attempt,
 			SSHHost:       pending.LastSSHHost,
+			RuleName:      pending.RuleName,
 			Fingerprint:   fingerprint,
 			AttemptsUsed:  turnCount,
 			MaxAttempts:   params.ReviewConfig.MaxContinuationTurns,
