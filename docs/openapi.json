@@ -107,6 +107,246 @@
         }
       }
     },
+    "/api/v1/budget-grants": {
+      "get": {
+        "tags": [
+          "Operator actions"
+        ],
+        "summary": "Budget grant history",
+        "description": "Returns the append-only budget grant ledger, newest id first, including revoked rows. `issue` matches an issue id or identifier. The route does not require a bearer token.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "issue",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetGrantListResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Operator actions"
+        ],
+        "summary": "Grant extra sessions to one issue",
+        "description": "Appends one grant of extra sessions for an issue Sortie has already seen. The body is `{\"issue\",\"sessions\",\"reason\",\"approved_by\",\"source\"}` where source is `api` or `cli` and defaults to `api`. `approved_by` names the person who approved the grant. Requires a loopback client and `Authorization: Bearer` matching a configured admin token hash. A non-loopback client is `403` `grants_not_loopback` even when the bearer is valid. Off, with `403` `grants_disabled`, until a hash is configured. A reason and an approver are required. Amounts above the per-grant or per-issue active bounds are `400`. A grant does not raise agent.max_cost_usd.",
+        "parameters": [
+          {
+            "description": "Bearer token whose SHA-256 is configured on the daemon. The response records the key id, never the token.",
+            "in": "header",
+            "name": "Authorization",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetGrantResponse"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/budget-grants/{id}": {
+      "delete": {
+        "tags": [
+          "Operator actions"
+        ],
+        "summary": "Revoke a budget grant",
+        "description": "Soft-revokes one grant. The row stays in the ledger and leaves the active sum. The body is `{\"reason\",\"approved_by\"}`. Requires a loopback client and the same bearer as the grant route. A non-loopback client is `403` `grants_not_loopback`. A grant that is already revoked is `409`.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Bearer token whose SHA-256 is configured on the daemon.",
+            "in": "header",
+            "name": "Authorization",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetGrantResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/events": {
       "get": {
         "tags": [
@@ -1453,9 +1693,15 @@
           "display_identifier": {
             "type": "string"
           },
+          "effective_sessions": {
+            "type": "integer"
+          },
           "exhausted_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "granted_sessions": {
+            "type": "integer"
           },
           "issue_id": {
             "type": "string"
@@ -1483,6 +1729,15 @@
           },
           "rule_name": {
             "type": "string"
+          },
+          "session_grant_text": {
+            "type": "string"
+          },
+          "session_grants": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetGrantNoteResponse"
+            },
+            "type": "array"
           },
           "stage_lineage": {
             "anyOf": [
@@ -1586,6 +1841,123 @@
           "stage_position",
           "status_text",
           "status_text_full"
+        ],
+        "type": "object"
+      },
+      "BudgetGrantListResponse": {
+        "properties": {
+          "grants": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/BudgetGrantResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "grants"
+        ],
+        "type": "object"
+      },
+      "BudgetGrantNoteResponse": {
+        "properties": {
+          "amount": {
+            "type": "number"
+          },
+          "approved_by": {
+            "type": "string"
+          },
+          "granted_by": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "amount",
+          "approved_by",
+          "granted_by",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "BudgetGrantResponse": {
+        "properties": {
+          "amount": {
+            "type": "number"
+          },
+          "approved_by": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "granted_by": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "issue_id": {
+            "type": "string"
+          },
+          "issue_identifier": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "revoke_approved_by": {
+            "type": "string"
+          },
+          "revoke_reason": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revoked_by": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "issue_id",
+          "issue_identifier",
+          "kind",
+          "amount",
+          "reason",
+          "approved_by",
+          "granted_by",
+          "created_at",
+          "source",
+          "revoked_at"
         ],
         "type": "object"
       },
@@ -2610,6 +2982,12 @@
               }
             ]
           },
+          "effective_sessions": {
+            "type": "integer"
+          },
+          "granted_sessions": {
+            "type": "integer"
+          },
           "history": {
             "anyOf": [
               {
@@ -2720,6 +3098,15 @@
                 "type": "null"
               }
             ]
+          },
+          "session_grant_text": {
+            "type": "string"
+          },
+          "session_grants": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetGrantNoteResponse"
+            },
+            "type": "array"
           },
           "status": {
             "type": "string"
@@ -4741,6 +5128,9 @@
           "display_identifier": {
             "type": "string"
           },
+          "effective_sessions": {
+            "type": "integer"
+          },
           "estimated_cost_usd": {
             "anyOf": [
               {
@@ -4750,6 +5140,9 @@
                 "type": "null"
               }
             ]
+          },
+          "granted_sessions": {
+            "type": "integer"
           },
           "issue_cost_status": {
             "type": "string"
@@ -4859,6 +5252,15 @@
           },
           "self_review_iteration": {
             "type": "integer"
+          },
+          "session_grant_text": {
+            "type": "string"
+          },
+          "session_grants": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetGrantNoteResponse"
+            },
+            "type": "array"
           },
           "session_id": {
             "type": "string"

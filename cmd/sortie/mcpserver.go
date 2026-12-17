@@ -313,6 +313,15 @@ func buildBudgetQuery(store budgetSource) budget.BudgetQueryFunc {
 		var status pricing.CostStatus
 		usage.UsedUSD, status = pricing.IssueCost(recordedOf(completed), session, spendComplete)
 		usage.UsedUSDComplete = status == pricing.CostEstimated
+		if reader, ok := store.(interface {
+			ActiveIssueGrants(context.Context, string) (storage.IssueGrantView, error)
+		}); ok {
+			view, err := reader.ActiveIssueGrants(ctx, issueID)
+			if err != nil {
+				return budget.BudgetUsage{}, err
+			}
+			usage.GrantedSessions = view.Sessions
+		}
 		return usage, nil
 	}
 }

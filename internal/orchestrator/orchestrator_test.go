@@ -132,6 +132,7 @@ type stubStore struct {
 	noEscalationRecords
 	noUsageLimitHolds
 	unsupportedReactionObservationStore
+	budgetGrantStub
 
 	mu              sync.Mutex
 	runHistories    []storage.RunHistory
@@ -9778,7 +9779,7 @@ func TestHandleTick_BudgetHoldNoticeOnce(t *testing.T) {
 		"Recorded: " + entry.ExhaustedAt.Format(time.RFC3339) + "\n" +
 		"Ceiling: session budget (agent.max_sessions)\n" +
 		"Sessions: 5 of 3\n" +
-		"Raising agent.max_sessions raises this ceiling."
+		"Raising agent.max_sessions, or adding a budget grant, raises this ceiling."
 	if calls[0].Text != want {
 		t.Errorf("commentCalls[0].Text =\n%q\nwant\n%q", calls[0].Text, want)
 	}

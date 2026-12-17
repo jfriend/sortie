@@ -277,13 +277,14 @@ var table = map[string]parts{
 	"attn_budget_money": {
 		reason: "Money budget reached",
 		why: "The issue has used {{if .AtLeast}}at least {{end}}{{usd .Used}} of its budget of {{usd .Budget}} in estimated cost" +
+			"{{if .GrantPhrase}} ({{.GrantPhrase}}){{end}}" +
 			"{{if .Stopped}}, and a budget ceiling stopped {{plural .Stopped \"session\" \"sessions\"}} mid-run{{end}}.",
 		clears: "Clears on the next poll tick after `agent.max_cost_usd` is raised above what the issue has used or is removed, " + budgetLeaves,
 	},
 	"attn_budget_sessions": {
 		reason: "Session budget reached",
-		why:    "The issue has used {{plural .UsedSessions \"session\" \"sessions\"}} of its budget of {{count .BudgetSessions}}.",
-		clears: "Clears on the next poll tick after `agent.max_sessions` is raised above {{count .UsedSessions}} or is removed, " + budgetLeaves,
+		why:    "The issue has used {{plural .UsedSessions \"session\" \"sessions\"}} of its budget of {{count .BudgetSessions}}{{if .GrantPhrase}} ({{.GrantPhrase}}){{end}}.",
+		clears: "Clears on the next poll tick after `agent.max_sessions` is raised above {{count .UsedSessions}} or is removed, or after a budget grant raises the ceiling, " + budgetLeaves,
 	},
 	"attn_reload": {
 		reason: "{{.File}} failed to load",

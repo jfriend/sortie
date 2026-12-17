@@ -258,6 +258,53 @@ var apiRoutes = []apiRoute{
 		),
 	},
 	{
+		pattern:     "/api/v1/budget-grants",
+		tag:         tagActions,
+		summary:     "Budget grant history",
+		description: "Returns the append-only budget grant ledger, newest id first, including revoked rows. `issue` matches an issue id or identifier. The route does not require a bearer token.",
+		method:      http.MethodGet,
+		query:       []string{"issue"},
+		params:      map[string]apiParam{"issue": textParam},
+		responses: slices.Concat(
+			jsonResponses(reflect.TypeFor[budgetGrantListResponse](), http.StatusOK),
+			errorResponses(http.StatusServiceUnavailable),
+		),
+	},
+	{
+		pattern:     "/api/v1/budget-grants",
+		tag:         tagActions,
+		summary:     "Grant extra sessions to one issue",
+		description: "Appends one grant of extra sessions for an issue Sortie has already seen. The body is `{\"issue\",\"sessions\",\"reason\",\"approved_by\",\"source\"}` where source is `api` or `cli` and defaults to `api`. `approved_by` names the person who approved the grant. Requires a loopback client and `Authorization: Bearer` matching a configured admin token hash. A non-loopback client is `403` `grants_not_loopback` even when the bearer is valid. Off, with `403` `grants_disabled`, until a hash is configured. A reason and an approver are required. Amounts above the per-grant or per-issue active bounds are `400`. A grant does not raise agent.max_cost_usd.",
+		method:      http.MethodPost,
+		headers:     []string{"Authorization"},
+		params: map[string]apiParam{"Authorization": {
+			required:    true,
+			description: "Bearer token whose SHA-256 is configured on the daemon. The response records the key id, never the token.",
+			schema:      map[string]any{"type": "string"},
+		}},
+		responses: slices.Concat(
+			jsonResponses(reflect.TypeFor[budgetGrantResponse](), http.StatusCreated),
+			errorResponses(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError, http.StatusServiceUnavailable),
+		),
+	},
+	{
+		pattern:     "/api/v1/budget-grants/{id}",
+		tag:         tagActions,
+		summary:     "Revoke a budget grant",
+		description: "Soft-revokes one grant. The row stays in the ledger and leaves the active sum. The body is `{\"reason\",\"approved_by\"}`. Requires a loopback client and the same bearer as the grant route. A non-loopback client is `403` `grants_not_loopback`. A grant that is already revoked is `409`.",
+		method:      http.MethodDelete,
+		headers:     []string{"Authorization"},
+		params: map[string]apiParam{"Authorization": {
+			required:    true,
+			description: "Bearer token whose SHA-256 is configured on the daemon.",
+			schema:      map[string]any{"type": "string"},
+		}},
+		responses: slices.Concat(
+			jsonResponses(reflect.TypeFor[budgetGrantResponse](), http.StatusOK),
+			errorResponses(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError, http.StatusServiceUnavailable),
+		),
+	},
+	{
 		pattern:     "/api/v1/reactions/{identifier}/{kind}/check",
 		tag:         tagActions,
 		summary:     "Check a pending reaction now",

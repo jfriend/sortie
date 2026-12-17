@@ -90,9 +90,10 @@ func freezeIssueTokenBaseline(ctx context.Context, state *State, issueID string,
 		warnCeilingUnboundAtDispatch(log, state.MaxTokens, entry, err)
 	}
 
-	if err != nil && state.MaxCostUSD > 0 {
+	costCeiling := state.MaxCostUSD
+	if err != nil && costCeiling > 0 {
 		log.Warn("prior spend unknown, money ceiling bounds this session only",
-			slog.Float64("budget_usd", state.MaxCostUSD),
+			slog.Float64("budget_usd", costCeiling),
 		)
 	}
 

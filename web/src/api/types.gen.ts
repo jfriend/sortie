@@ -122,6 +122,10 @@ export interface BudgetExhaustedResponse {
   used_usd: number | null;
   used_usd_complete: boolean | null;
   budget_usd: number | null;
+  granted_sessions?: number;
+  effective_sessions?: number;
+  session_grants?: BudgetGrantNoteResponse[];
+  session_grant_text?: string;
   unmeasured_sessions: number | null;
   stopped_in_flight: number | null;
   exhausted_at: string;
@@ -132,6 +136,35 @@ export interface BudgetExhaustedResponse {
   configured_model?: string;
   status_text: string;
   status_text_full: string;
+}
+
+export interface BudgetGrantListResponse {
+  grants: BudgetGrantResponse[] | null;
+}
+
+export interface BudgetGrantNoteResponse {
+  id: number;
+  amount: number;
+  approved_by: string;
+  granted_by: string;
+  reason: string;
+}
+
+export interface BudgetGrantResponse {
+  id: number;
+  issue_id: string;
+  issue_identifier: string;
+  kind: string;
+  amount: number;
+  reason: string;
+  approved_by: string;
+  granted_by: string;
+  created_at: string;
+  source: string;
+  revoked_at: string | null;
+  revoked_by?: string;
+  revoke_reason?: string;
+  revoke_approved_by?: string;
 }
 
 export interface ChainGroup {
@@ -353,6 +386,10 @@ export interface IssueDetailResponse {
   pr_loop: Record<string, PrLoopStationResponse> | null;
   status_text: string;
   status_text_full: string;
+  granted_sessions?: number;
+  effective_sessions?: number;
+  session_grants?: BudgetGrantNoteResponse[];
+  session_grant_text?: string;
   next_outcomes: NextOutcomeResponse[] | null;
 }
 
@@ -771,6 +808,10 @@ export interface RunningEntryResponse {
   cost_status: string;
   issue_estimated_cost_usd: number | null;
   issue_cost_status: string;
+  granted_sessions?: number;
+  effective_sessions?: number;
+  session_grants?: BudgetGrantNoteResponse[];
+  session_grant_text?: string;
   status_text: string;
   status_text_full: string;
   dispatch_id: string;

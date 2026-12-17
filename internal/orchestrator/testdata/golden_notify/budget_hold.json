@@ -10,7 +10,7 @@
       {
         "op": "comment",
         "issue_id": "GOLD-1",
-        "text": "Sortie stopped dispatching this issue.\nRecorded: 2026-03-15T12:00:00Z\nCeiling: session budget (agent.max_sessions)\nSessions: 4 of 3\nRaising agent.max_sessions raises this ceiling."
+        "text": "Sortie stopped dispatching this issue.\nRecorded: 2026-03-15T12:00:00Z\nCeiling: session budget (agent.max_sessions)\nSessions: 4 of 3\nRaising agent.max_sessions, or adding a budget grant, raises this ceiling."
       }
     ]
   },

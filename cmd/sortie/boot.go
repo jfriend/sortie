@@ -15,6 +15,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/blockers"
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/grantauth"
 	"github.com/sortie-ai/sortie/internal/logging"
 	"github.com/sortie-ai/sortie/internal/notify/route"
 	"github.com/sortie-ai/sortie/internal/orchestrator"
@@ -84,6 +85,7 @@ type bootResult struct {
 	onceTimeout     time.Duration
 	effectiveLevel  slog.Level
 	effectiveFormat logging.Format
+	grantAuth       grantauth.Config
 }
 
 func boot(ctx context.Context, p bootParams) (bootResult, int) {
@@ -106,6 +108,9 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 	if len(p.args) > 0 && p.args[0] == "mcp-server" {
 		return bootResult{}, runMCPServer(ctx, p.args[1:], p.stdout, p.stderr)
 	}
+	if len(p.args) > 0 && p.args[0] == "grant" {
+		return bootResult{}, runGrant(ctx, p.args[1:], p.stdout, p.stderr)
+	}
 
 	fs := flag.NewFlagSet("sortie", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -125,6 +130,7 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 	})
 	timeout := fs.String("timeout", "", "With --once and --issue, overall deadline (default 15m; 0 waits until the issues are stable)")
 	port := fs.Int("port", defaultServerPort, "HTTP server port (0 to disable)")
+	grantTokensFile := fs.String("admin-grant-tokens-file", "", "JSON file of admin grant token hashes; replaces SORTIE_ADMIN_GRANT_TOKENS")
 	host := fs.String("host", defaultServerHost, "HTTP server bind address (IP address)")
 	envFile := fs.String("env-file", "", "Path to .env file for config overrides")
 	showVersion := fs.Bool("version", false, "Print program's version information and quit")
@@ -330,6 +336,17 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 		}
 	})
 
+	loadedGrants, err := grantauth.Load(os.Getenv, *grantTokensFile)
+	if err != nil {
+		logger.Error("admin grant token configuration error", slog.Any("error", err))
+		return bootResult{}, 1
+	}
+	if loadedGrants.Enabled() {
+		logger.Info("budget grants enabled", slog.Any("key_ids", loadedGrants.KeyIDs()))
+	} else {
+		logger.Info("budget grants disabled; no admin token hash is configured")
+	}
+
 	trackerMeta, _ := registry.Trackers.Meta(cfg.Tracker.Kind)
 	resolver := blockers.NewResolver(trackerAdapter, trackerMeta.BlockerSource, logger)
 
@@ -364,6 +381,7 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 		onceTimeout:     onceTimeout,
 		effectiveLevel:  effectiveLevel,
 		effectiveFormat: effectiveFormat,
+		grantAuth:       loadedGrants,
 	}, 0
 }
 

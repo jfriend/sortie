@@ -585,15 +585,29 @@ interface BudgetPanelProps {
   chained: boolean;
 }
 
+function grantCaption(
+  line: { base?: number; granted?: number; grantPhrase?: string },
+  format: (n: number) => string,
+): string | undefined {
+  if (line.base === undefined || line.granted === undefined) {
+    return undefined;
+  }
+  const who = line.grantPhrase ? ` ${line.grantPhrase}` : "";
+  return `${format(line.base)} + ${format(line.granted)}${who}`;
+}
+
 function BudgetPanel({ detail, state, chained }: BudgetPanelProps) {
   const figures = budgetOf(detail, state);
   const { sessions, tokens, money, cost } = figures;
   const tokensLine = tokensText(tokens);
   const moneyFigure = moneyBudgetFigure(figures);
+  const sessionCaption = grantCaption(sessions, fmtCount);
+  const moneyCaption = grantCaption(money, fmtMoney);
   const moneyText =
     moneyFigure === undefined || money.limit === null ? undefined : (
       <>
         <NotedFigure figure={moneyFigure} /> of {fmtMoney(money.limit)}
+        {moneyCaption === undefined ? undefined : ` (${moneyCaption})`}
       </>
     );
   const runs = detail.history?.runs ?? [];
@@ -605,7 +619,16 @@ function BudgetPanel({ detail, state, chained }: BudgetPanelProps) {
         {sessions.limit === null ? (
           <FigureLine name="Sessions">{`${fmtCount(sessions.used ?? 0)}, no budget`}</FigureLine>
         ) : (
-          <BudgetMeter name="Sessions" line={sessions} format={fmtCount} />
+          <BudgetMeter
+            name="Sessions"
+            line={sessions}
+            format={fmtCount}
+            text={
+              sessionCaption === undefined || sessions.used === null || sessions.limit === null
+                ? undefined
+                : `${fmtCount(sessions.used)} of ${fmtCount(sessions.limit)} (${sessionCaption})`
+            }
+          />
         )}
         <div className="flex flex-col gap-xxs">
           {tokensLine === undefined ? (

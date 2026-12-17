@@ -516,6 +516,13 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		orchestrator.PopulateAttentionAcknowledgements(state, attentionAcknowledgementRows, br.logger)
 	}
 
+	activeGrants, err := store.ListActiveBudgetGrants(ctx)
+	if err != nil {
+		br.logger.Warn("failed to load budget grants, starting with none", slog.Any("error", err))
+	} else {
+		orchestrator.PopulateIssueGrants(state, activeGrants)
+	}
+
 	agentCtor, err := registry.Agents.Get(br.cfg.Agent.Kind)
 	if err != nil {
 		br.logger.Error("unknown agent kind", slog.String("kind", br.cfg.Agent.Kind), slog.Any("error", err))
@@ -1029,6 +1036,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		FollowReactions:                   br.once && br.issueScope != nil,
 		OnceTimeout:                       br.onceTimeout,
 		PendingReactionRecovery:           pendingRecovery,
+		GrantBounds:                       br.grantAuth.Bounds,
 	})
 
 	var srv *server.Server
@@ -1046,6 +1054,10 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 			RetryNowFn:       o.RetryNowFunc(),
 			AcknowledgeFn:    o.AcknowledgeFunc(),
 			CheckNowFn:       o.CheckNowFunc(),
+			GrantAuth:        br.grantAuth,
+			GrantFn:          o.GrantFunc(),
+			RevokeGrantFn:    o.RevokeGrantFunc(),
+			ListGrantsFn:     o.ListGrantsFunc(),
 			WorkflowShapeFn:  o.WorkflowShape,
 			HealthFn:         o.Health,
 			Logger:           br.logger,

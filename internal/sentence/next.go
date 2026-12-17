@@ -7,6 +7,7 @@ import (
 
 	"github.com/sortie-ai/sortie/internal/orchestrator"
 	"github.com/sortie-ai/sortie/internal/pricing"
+	"github.com/sortie-ai/sortie/internal/storage"
 )
 
 // NextOutcome is one thing Sortie does next for an issue: the condition that
@@ -28,10 +29,14 @@ type Situation struct {
 // Spend is the issue's completed sessions and their summed uncached tokens,
 // the figures the session and token budget gates compare, and the issue's
 // estimated cost in USD, which the money budget gate compares.
+// GrantedSessions is the active session grants on top of the configured
+// session ceiling. Zero leaves that ceiling at the configured base. A grant
+// does not raise the money ceiling.
 type Spend struct {
-	Sessions int
-	Tokens   int64
-	CostUSD  float64
+	Sessions        int
+	Tokens          int64
+	CostUSD         float64
+	GrantedSessions int
 }
 
 // debounceWait is the Wait value of a review row that waits for comments to
@@ -188,7 +193,7 @@ func holdOf(s Situation, c Context, extra int) (budgetHold, bool) {
 		return budgetHold{money: true, sessions: sessions}, true
 	case agent.MaxTokens != nil && tokens >= int64(*agent.MaxTokens):
 		return budgetHold{tokens: true, sessions: sessions}, true
-	case agent.MaxSessions != nil && sessions >= *agent.MaxSessions:
+	case agent.MaxSessions != nil && sessions >= storage.EffectiveSessions(*agent.MaxSessions, s.Spend.GrantedSessions):
 		return budgetHold{sessions: sessions}, true
 	}
 	return budgetHold{}, false
@@ -204,18 +209,22 @@ func textOrHold(s Situation, c Context, extra int, data map[string]any, free, he
 	data["MoneyHold"] = hold.money
 	data["TokenHold"] = hold.tokens
 	data["Sessions"] = hold.sessions
-	setBudgets(data, c.Shape)
+	setBudgets(data, c.Shape, s.Spend)
 	return held
 }
 
 // setBudgets records the budgets the shape sets for the templates that name
-// them.
-func setBudgets(data map[string]any, shape *orchestrator.WorkflowShape) {
+// them. The session ceiling includes spend's active grants.
+func setBudgets(data map[string]any, shape *orchestrator.WorkflowShape, spend *Spend) {
 	if shape.Agent.MaxTokens != nil {
 		data["Budget"] = new(int64(*shape.Agent.MaxTokens))
 	}
 	if shape.Agent.MaxSessions != nil {
-		data["MaxSessions"] = *shape.Agent.MaxSessions
+		granted := 0
+		if spend != nil {
+			granted = spend.GrantedSessions
+		}
+		data["MaxSessions"] = storage.EffectiveSessions(*shape.Agent.MaxSessions, granted)
 	}
 }
 
@@ -294,7 +303,7 @@ func runPairs(s Situation, c Context) []outcomePair {
 	}
 	if shape.Agent.MaxTokens != nil && r.UsageArrival.ReportsAnyFigure() {
 		stops := outcomePair{condition: "next_if_tokens_reach", text: "next_token_stop", data: newData()}
-		setBudgets(stops.data, shape)
+		setBudgets(stops.data, shape, s.Spend)
 		pairs = append(pairs, stops)
 	}
 	return pairs

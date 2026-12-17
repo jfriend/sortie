@@ -158,7 +158,15 @@ type BudgetHeldFacts struct {
 	UsedUSD         *float64
 	UsedUSDComplete *bool
 	BudgetUSD       float64
-	ExhaustedAt     time.Time
+
+	// GrantedSessions is the active session grants on top of the configured
+	// base. The phrase names who approved them. Zero and empty leave the
+	// notice worded as it is with no grant. A grant does not raise the
+	// money ceiling.
+	GrantedSessions    int
+	SessionGrantPhrase string
+
+	ExhaustedAt time.Time
 }
 
 func (SessionStartedFacts) messageFacts()            {}
