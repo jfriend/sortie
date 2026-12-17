@@ -214,6 +214,7 @@ const (
 	scmKindAutoMerge       = "auto_merge"
 	scmKindBotReview       = "bot_review"
 	scmKindMergeConflicts  = "merge_conflicts"
+	scmKindPRRepair        = "pr_repair"
 	scmKindLabelCommands   = "label_commands"
 	scmKindMergeCompletion = "merge_completion"
 	scmKindCIFailure       = "ci_failure"
@@ -273,6 +274,7 @@ func activeSCMReactionKinds(cfg config.ServiceConfig) []scmReactionKind {
 		{name: scmKindAutoMerge, active: autoMergeRC.Provider != "", provider: autoMergeRC.Provider},
 		{name: scmKindBotReview, active: botReviewRC.Provider != "", provider: botReviewRC.Provider},
 		{name: scmKindMergeConflicts, active: mergeConflictRC.Provider != "", provider: mergeConflictRC.Provider},
+		{name: scmKindPRRepair, active: cfg.Reactions[scmKindPRRepair].Provider != "", provider: cfg.Reactions[scmKindPRRepair].Provider},
 		{name: scmKindLabelCommands, active: labelReviewActive || labelFixActive, provider: cfg.LabelCommands.Provider},
 		{name: scmKindMergeCompletion, active: mergeCompletionRC.Provider != "", provider: mergeCompletionRC.Provider},
 		{name: scmKindCIFailure, active: cfg.CIFeedback.Kind != "", provider: cfg.CIFeedback.Kind},
@@ -841,6 +843,34 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		}
 	}
 
+	var prRepair *orchestrator.PRRepairRuntime
+	if prRepairRC := br.cfg.Reactions[scmKindPRRepair]; prRepairRC.Provider != "" {
+		source, capable := scmAdapter.(domain.PRRepairSource)
+		if !capable {
+			br.logger.Error("pr_repair reaction needs an SCM provider that can read pull request repair state",
+				slog.String("provider", prRepairRC.Provider))
+			return 1
+		}
+		if br.cfg.Tracker.HandoffState == "" {
+			br.logger.Error("pr_repair reaction needs tracker.handoff_state")
+			return 1
+		}
+		prRepairConfig, prErr := orchestrator.BuildPRRepairConfig(prRepairRC, br.cfg.Tracker.Project)
+		if prErr != nil {
+			br.logger.Error("invalid pr_repair reaction config", slog.Any("error", prErr))
+			return 1
+		}
+		prRepair = orchestrator.NewPRRepairRuntime(prRepairConfig, source, store)
+		br.logger.Info("pr repair reaction enabled",
+			slog.String("provider", prRepairRC.Provider),
+			slog.String("repository", prRepairConfig.Owner+"/"+prRepairConfig.Repo),
+			slog.String("branch_prefix", prRepairConfig.BranchPrefix),
+			slog.Int("max_rounds", prRepairConfig.MaxRounds),
+			slog.Int("poll_interval_ms", prRepairConfig.PollIntervalMS),
+			slog.String("escalation_label", prRepairConfig.EscalationLabel),
+		)
+	}
+
 	recoveryEnabled := br.cfg.Tracker.HandoffState != "" && (ciProvider != nil || scmAdapter != nil)
 	recoveryOutcome := orchestrator.PendingReactionRecoveryResult{}
 	var recoveryErr error
@@ -1022,6 +1052,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		BotReviewConfigured:               botReviewConfigured,
 		MergeConflictConfig:               mergeConflictConfig,
 		MergeConflictReactionConfigured:   mergeConflictConfigured,
+		PRRepair:                          prRepair,
 		LabelReviewConfig:                 labelReviewConfig,
 		LabelReviewReactionConfigured:     labelReviewConfigured,
 		LabelFixConfig:                    labelFixConfig,

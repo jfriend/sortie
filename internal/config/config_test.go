@@ -1721,6 +1721,7 @@ func TestReactionsTriage(t *testing.T) {
 		}{
 			{"auto_merge", "auto_merge"},
 			{"merge_completion", "merge_completion"},
+			{"pr_repair", "pr_repair"},
 			{"unrecognized_future_key", "some_future_reaction"},
 		}
 
@@ -5191,7 +5192,7 @@ dispatch:
 func TestNewServiceConfig_ReactionEscalationNone(t *testing.T) {
 	t.Parallel()
 
-	for _, key := range []string{"ci_failure", "review_comments", "bot_review", "merge_conflicts", "auto_merge", "merge_completion"} {
+	for _, key := range []string{"ci_failure", "review_comments", "bot_review", "merge_conflicts", "auto_merge", "merge_completion", "pr_repair"} {
 		t.Run(key, func(t *testing.T) {
 			t.Parallel()
 

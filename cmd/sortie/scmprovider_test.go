@@ -13,10 +13,10 @@ func TestActiveSCMReactionKinds(t *testing.T) {
 
 	wantNames := []string{
 		"review_comments", "auto_merge", "bot_review", "merge_conflicts",
-		"label_commands", "merge_completion", "ci_failure",
+		"pr_repair", "label_commands", "merge_completion", "ci_failure",
 	}
 
-	t.Run("all seven kinds active on one provider", func(t *testing.T) {
+	t.Run("all eight kinds active on one provider", func(t *testing.T) {
 		t.Parallel()
 
 		cfg := config.ServiceConfig{
@@ -25,6 +25,7 @@ func TestActiveSCMReactionKinds(t *testing.T) {
 				"auto_merge":       {Provider: "gitea"},
 				"bot_review":       {Provider: "gitea"},
 				"merge_conflicts":  {Provider: "gitea"},
+				"pr_repair":        {Provider: "gitea"},
 				"merge_completion": {Provider: "gitea"},
 			},
 			LabelCommands: config.LabelCommandsConfig{Provider: "gitea", ReviewLabel: "sortie:review"},

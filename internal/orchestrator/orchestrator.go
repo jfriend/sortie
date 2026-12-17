@@ -216,6 +216,9 @@ type OrchestratorParams struct {
 
 	MergeConflictReactionConfigured bool
 
+	// PRRepair is the automatic PR repair pass. Nil leaves it off.
+	PRRepair *PRRepairRuntime
+
 	// LabelReviewConfig holds validated label-review configuration. Zero
 	// when LabelReviewReactionConfigured is false.
 	LabelReviewConfig LabelReviewReactionConfig
@@ -375,6 +378,7 @@ type Orchestrator struct {
 	botReviewReactionConfigured       bool
 	mergeConflictConfig               MergeConflictReactionConfig
 	mergeConflictReactionConfigured   bool
+	prRepair                          *PRRepairRuntime
 	labelReviewConfig                 LabelReviewReactionConfig
 	labelReviewReactionConfigured     bool
 	labelFixConfig                    LabelFixReactionConfig
@@ -551,6 +555,7 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 		botReviewReactionConfigured:       params.BotReviewConfigured,
 		mergeConflictConfig:               params.MergeConflictConfig,
 		mergeConflictReactionConfigured:   params.MergeConflictReactionConfigured,
+		prRepair:                          params.PRRepair,
 		labelReviewConfig:                 params.LabelReviewConfig,
 		labelReviewReactionConfigured:     params.LabelReviewReactionConfigured,
 		labelFixConfig:                    params.LabelFixConfig,
@@ -1190,6 +1195,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		MergeConflictConfig:               o.mergeConflictConfig,
 		MergeConflictPendingTTL:           time.Duration(o.mergeConflictConfig.WatchWindowMS) * time.Millisecond,
 		MergeConflictReactionConfigured:   o.mergeConflictReactionConfigured,
+		PRRepair:                          o.prRepair,
 		LabelReviewConfig:                 o.labelReviewConfig,
 		LabelReviewReactionConfigured:     o.labelReviewReactionConfigured,
 		LabelFixConfig:                    o.labelFixConfig,

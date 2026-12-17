@@ -66,5 +66,15 @@ func ValidateReactionConfigs(cfg config.ServiceConfig) []registry.ValidationDiag
 		}
 	}
 
+	if rc, ok := cfg.Reactions[PRRepairConfigKey]; ok && rc.Provider != "" {
+		if _, err := BuildPRRepairConfig(rc, cfg.Tracker.Project); err != nil {
+			diags = append(diags, registry.ValidationDiag{
+				Severity: "error",
+				Check:    "reactions.pr_repair",
+				Message:  err.Error(),
+			})
+		}
+	}
+
 	return diags
 }

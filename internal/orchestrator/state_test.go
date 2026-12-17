@@ -2007,6 +2007,9 @@ func TestReactionKindPins(t *testing.T) {
 			{ReactionKindLabelReview, &LabelReviewReactionData{PRNumber: 6}, 6},
 			{ReactionKindLabelFix, &LabelFixReactionData{PRNumber: 7}, 7},
 			{ReactionKindMergeCompletion, &MergeCompletionReactionData{PRNumber: 8}, 8},
+			// PR repair keeps its state in SQLite, not in a pending entry, so
+			// it has no kind data and no pull request to read here.
+			{ReactionKindPRRepair, nil, 0},
 		}
 
 		covered := make(map[string]bool, len(tests))
