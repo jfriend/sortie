@@ -842,7 +842,7 @@ func (p *pumpState) promptErrorEvidence(turn *activeTurn, e *jsonrpc.Error) agen
 		turn.refusal = &refusal
 		return refusalEvidence(refusal, message)
 	case verdict.Transient:
-		return responseErrorEvidence(message)
+		return providerTransientEvidence(message)
 	case e.Code == errorCodeAuthRequired:
 		return agentcore.TurnEvidence{
 			Terminal:          agentcore.TerminalFailure,
@@ -853,6 +853,14 @@ func (p *pumpState) promptErrorEvidence(turn *activeTurn, e *jsonrpc.Error) agen
 		return refusalEvidence(*turn.refusal, message)
 	}
 	return responseErrorEvidence(message)
+}
+
+func providerTransientEvidence(message string) agentcore.TurnEvidence {
+	return agentcore.TurnEvidence{
+		Terminal:          agentcore.TerminalFailure,
+		TerminalErrorKind: domain.ErrProviderTransient,
+		TerminalMessage:   message,
+	}
 }
 
 func responseErrorEvidence(message string) agentcore.TurnEvidence {

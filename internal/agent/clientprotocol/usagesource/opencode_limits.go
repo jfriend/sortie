@@ -24,13 +24,17 @@ const (
 	OpenCodeQuotaError            = "provider.quota"
 	OpenCodeBudgetLimitError      = "provider.budget-limit"
 	OpenCodeModelBudgetLimitError = "provider.model-budget-limit"
+
+	// OpenCodeRateLimitError is a throttle. It is a transient provider
+	// failure, not a usage-limit refusal.
+	OpenCodeRateLimitError = "provider.rate-limit"
 )
 
 // OpenCodeRefusal reports whether name, matched exactly, is a usage-limit refusal and
 // returns the limit it ends a turn with. Every refusal is model-only: one
 // configuration reaches models of several providers, and the refusal comes
 // from the provider serving the run's model. A throttle such as
-// provider.rate-limit is not a refusal.
+// [OpenCodeRateLimitError] is not a refusal.
 func OpenCodeRefusal(name string) (domain.UsageLimit, bool) {
 	switch name {
 	case OpenCodeFreeLimitError, OpenCodeQuotaError, OpenCodeBudgetLimitError, OpenCodeModelBudgetLimitError:

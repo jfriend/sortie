@@ -256,10 +256,11 @@ func TestAgentErrorKind_RetryClassification(t *testing.T) {
 		{"turn_token_limit", ErrTurnTokenLimit, false, BackoffNone},
 		{"turn_request_limit", ErrTurnRequestLimit, true, BackoffExponential},
 		{"credential_unverified", ErrCredentialUnverified, true, BackoffExponential},
+		{"provider_transient", ErrProviderTransient, true, BackoffExponential},
 	}
 
-	if len(tests) != 15 {
-		t.Errorf("expected 15 agent error kinds, got %d", len(tests))
+	if len(tests) != 16 {
+		t.Errorf("expected 16 agent error kinds, got %d", len(tests))
 	}
 
 	for _, tt := range tests {

@@ -29,6 +29,7 @@ func TestRunOutcomeOf(t *testing.T) {
 		{"failed", "", RunOutcomeFailed},
 		{"failed", "blocked", RunOutcomeFailed},
 		{"ci_failed", "", RunOutcomeFailed},
+		{"provider_transient", "", RunOutcomeFailed},
 		{"unrecognized", "", RunOutcomeFailed},
 	}
 

@@ -14,7 +14,7 @@
   "negative": [
     {"name": "kiro default engine throttled after retries", "capture": "kiro_v2_monthly.jsonl", "command": "kiro-cli acp", "wantKind": "response_error"},
     {"name": "kiro default engine without capacity", "capture": "kiro_v2_capacity.jsonl", "command": "kiro-cli acp", "wantKind": "response_error"},
-    {"name": "kiro v3 client throttle", "capture": "kiro_v3_throttle.jsonl", "command": "kiro-cli acp", "wantKind": "response_error"},
+    {"name": "kiro v3 client throttle", "capture": "kiro_v3_throttle.jsonl", "command": "kiro-cli acp", "wantKind": "provider_transient"},
     {"name": "event of another error type", "capture": "copilot_quota.jsonl", "command": "copilot --acp --stdio", "edits": [{"frame": "sessionEvent", "old": "\"errorType\":\"quota\"", "new": "\"errorType\":\"query\""}]},
     {"name": "event of another session", "capture": "copilot_quota.jsonl", "command": "copilot --acp --stdio", "edits": [{"frame": "sessionEvent", "old": "7a02266e-564a-4c78-ae4b-e3cf394f6ded", "new": "other-session"}]},
     {"name": "launch not named for the runtime sends no opt-in", "capture": "copilot_quota.jsonl", "command": "protocol-agent --acp --stdio"},

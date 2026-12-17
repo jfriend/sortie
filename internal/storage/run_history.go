@@ -95,7 +95,7 @@ type RunHistory struct {
 	Workspace      string
 	StartedAt      string
 	CompletedAt    string
-	Status         string // "succeeded", "failed", "cancelled", "ci_failed", "needs_person", "budget_stopped", or "usage_limited".
+	Status         string // "succeeded", "failed", "cancelled", "ci_failed", "needs_person", "budget_stopped", "usage_limited", or "provider_transient".
 	Error          *string
 	WorkflowFile   string // Base filename; empty for a run stored before the field existed.
 	TurnsCompleted int
@@ -329,8 +329,9 @@ type IssueTokenUsage struct {
 	UncachedTokens int64
 
 	// Sessions is the count agent.max_sessions compares: every row except
-	// ci_failed and usage_limited. Only RunHistoryStore.TokenUsageByIssue and
-	// the session-budget queries fill it consistently with that definition.
+	// ci_failed, usage_limited, and provider_transient. Only
+	// RunHistoryStore.TokenUsageByIssue and the session-budget queries fill
+	// it consistently with that definition.
 	Sessions int
 	// Runs counts every row. Only TokenUsageByIssue fills it.
 	Runs               int

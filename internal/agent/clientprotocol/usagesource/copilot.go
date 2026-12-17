@@ -45,6 +45,7 @@ func init() {
 		},
 		UsageUpdateBeforeRequest: true,
 		InitializeMeta:           copilotInitializeMeta(),
+		PromptError:              promptProviderVerdict,
 		TurnNotification:         copilotTurnNotification,
 		OtherToolCall:            copilotOtherToolCall,
 	})

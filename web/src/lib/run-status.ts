@@ -47,6 +47,7 @@ const RUN_STATUSES: Record<string, { word: string; mark: Mark | null }> = {
   needs_person: { word: "Needed input", mark: "stopped" },
   budget_stopped: { word: "Stopped at a budget", mark: "stopped" },
   usage_limited: { word: "Usage limit reached", mark: "stopped" },
+  provider_transient: { word: "Provider unavailable", mark: "failed" },
   cancelled: { word: "Cancelled", mark: "cancelled" },
 };
 

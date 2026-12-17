@@ -1877,6 +1877,25 @@ func TestCountRunHistoryByIssue(t *testing.T) {
 		}
 	})
 
+	t.Run("provider_transient row is not counted", func(t *testing.T) {
+		t.Parallel()
+		s := openTestStore(t)
+		migrateOrFatal(t, s)
+
+		for i, status := range []string{"failed", "provider_transient", "provider_transient"} {
+			run := newTestRun(i + 1)
+			run.IssueID = "ISS-TRANSIENT"
+			run.Status = status
+			run.TurnsCompleted = i
+			appendOrFatal(t, s, run)
+		}
+
+		count, err := s.CountRunHistoryByIssue(context.Background(), "ISS-TRANSIENT")
+		if err != nil || count != 1 {
+			t.Errorf("CountRunHistoryByIssue(ISS-TRANSIENT) = %d, %v, want 1, nil", count, err)
+		}
+	})
+
 	t.Run("usage_limited row is not counted", func(t *testing.T) {
 		t.Parallel()
 		s := openTestStore(t)
@@ -2181,6 +2200,45 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 		_, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-A"}, 3)
 		if err == nil {
 			t.Fatal("expected error from closed DB, got nil")
+		}
+	})
+
+	t.Run("provider_transient rows do not exhaust the session budget", func(t *testing.T) {
+		t.Parallel()
+		s := openTestStore(t)
+		migrateOrFatal(t, s)
+
+		run := newTestRun(1)
+		run.IssueID = "ISS-TRANSIENT-BUDGET"
+		run.Status = "failed"
+		appendOrFatal(t, s, run)
+		for i := 2; i <= 4; i++ {
+			run := newTestRun(i)
+			run.IssueID = "ISS-TRANSIENT-BUDGET"
+			run.Status = "provider_transient"
+			appendOrFatal(t, s, run)
+		}
+
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-TRANSIENT-BUDGET"}, 2)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(result) != 0 {
+			t.Errorf("result = %v, want empty (1 failed session + provider_transient rows < 2)", result)
+		}
+
+		for i := 5; i <= 6; i++ {
+			run := newTestRun(i)
+			run.IssueID = "ISS-TRANSIENT-BUDGET"
+			run.Status = "succeeded"
+			appendOrFatal(t, s, run)
+		}
+		result, err = s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-TRANSIENT-BUDGET"}, 3)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := result["ISS-TRANSIENT-BUDGET"]; got != 3 {
+			t.Errorf("result[ISS-TRANSIENT-BUDGET] = %d, want 3 (failed and succeeded only)", got)
 		}
 	})
 

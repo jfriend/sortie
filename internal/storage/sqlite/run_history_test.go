@@ -799,7 +799,7 @@ func TestUsedSessionsMatchesSessionBudget(t *testing.T) {
 	ctx := context.Background()
 	const issueID = "ISS-BUDGET-PARITY"
 
-	statuses := []string{"succeeded", "ci_failed", "failed", "usage_limited"}
+	statuses := []string{"succeeded", "ci_failed", "failed", "usage_limited", "provider_transient"}
 	for i, status := range statuses {
 		run := newTestRun(i + 1)
 		run.IssueID = issueID
@@ -824,8 +824,8 @@ func TestUsedSessionsMatchesSessionBudget(t *testing.T) {
 	if usage.Sessions != 2 {
 		t.Errorf("Sessions = %d, want 2 (succeeded and failed only)", usage.Sessions)
 	}
-	if usage.Runs != 4 {
-		t.Errorf("Runs = %d, want 4 (every row)", usage.Runs)
+	if usage.Runs != 5 {
+		t.Errorf("Runs = %d, want 5 (every row)", usage.Runs)
 	}
 }
 

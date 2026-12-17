@@ -68,18 +68,21 @@ func init() {
 
 // opencodePromptError reads the error name the runtime copies from its session
 // error into data. The error code is a generic internal-error code and is not
-// read. Only a console-metered name takes a console window's reset: a quota
-// refusal can come from a provider the console does not meter.
+// read as a refusal. A named quota refusal outranks a transient status. Only a
+// console-metered name takes a console window's reset: a quota refusal can
+// come from a provider the console does not meter.
 func opencodePromptError(e jsonrpc.Error) PromptVerdict {
 	name, ok := jsonString(jsonMember(e.Data, "errorName"))
 	if !ok {
-		return PromptVerdict{}
+		return promptProviderVerdict(e)
 	}
-	limit, ok := OpenCodeRefusal(name)
-	if !ok {
-		return PromptVerdict{}
+	if limit, refusal := OpenCodeRefusal(name); refusal {
+		return PromptVerdict{Refusal: &Refusal{Name: name, Limit: limit, WindowReset: OpenCodeConsoleMetered(name)}}
 	}
-	return PromptVerdict{Refusal: &Refusal{Name: name, Limit: limit, WindowReset: OpenCodeConsoleMetered(name)}}
+	if name == OpenCodeRateLimitError {
+		return PromptVerdict{Transient: true}
+	}
+	return promptProviderVerdict(e)
 }
 
 // opencodeReadRecords returns the records of the session's export, in message

@@ -157,7 +157,7 @@ func isTerminalVerificationError(err error) bool {
 	if !errors.As(err, &agentErr) {
 		return false
 	}
-	if agentErr.Kind == domain.ErrCredentialUnverified || agentErr.Kind == domain.ErrUsageLimit {
+	if agentErr.Kind == domain.ErrCredentialUnverified || agentErr.Kind == domain.ErrUsageLimit || agentErr.Kind == domain.ErrProviderTransient {
 		return true
 	}
 	return !agentErr.Kind.RetryClassification().Retryable

@@ -61,6 +61,7 @@
   - A refusal that reports no usable reset time takes the ordinary exponential backoff and records no hold.
   - The hold lifts when its reset passes, or earlier when a run of the kind that started after the hold began exits normally.
   - A run refused before it produced output does not count toward `agent.max_sessions`; every other refusal counts, so an issue the agent cannot finish still reaches the ceiling.
+  - A run that failed on a transient provider error (HTTP 429 or 5xx) before it completed a turn is recorded `provider_transient` and does not count toward `agent.max_sessions`. Its retry uses the ordinary exponential backoff, capped by `agent.max_retry_backoff_ms`. A transient failure after a completed turn, and a non-transient error, count.
 
 - Failed read of an instance spend window (Section 8.4):
   - Log one warning naming the window and the error on each evaluation that fails.
