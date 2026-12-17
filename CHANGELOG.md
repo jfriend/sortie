@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Per-issue session budget (`agent.max_sessions`) and the `used_sessions` figure no longer count `ci_failed` run-history rows; those rows record a CI verdict, not an agent session. History `run_count` still counts every row.
+
 ## [1.33.0] - 2026-12-17
 
 ### Added

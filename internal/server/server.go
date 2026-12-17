@@ -314,7 +314,9 @@ type PassActivity struct {
 
 // IssueRunTotals is one issue's spend over all of its runs.
 type IssueRunTotals struct {
-	// Usage counts runs and prices spend per agent kind.
+	// Runs counts every run_history row for the issue.
+	Runs int
+	// Usage counts agent sessions against the budget and prices spend per agent kind.
 	Usage orchestrator.SnapshotIssueUsage
 	// Tokens sums each token class over the measured runs.
 	Tokens domain.TokenUsage

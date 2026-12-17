@@ -324,7 +324,12 @@ type IssueTokenUsage struct {
 	// from cancelling another row's spend. Cache writes stay counted.
 	UncachedTokens int64
 
+	// Sessions is the count agent.max_sessions compares: every row except
+	// ci_failed and usage_limited. Only RunHistoryStore.TokenUsageByIssue and
+	// the session-budget queries fill it consistently with that definition.
 	Sessions           int
+	// Runs counts every row. Only TokenUsageByIssue fills it.
+	Runs               int
 	UnmeasuredSessions int
 
 	// StoppedInFlight counts rows recording a session a budget ceiling

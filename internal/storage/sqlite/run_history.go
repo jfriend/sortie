@@ -660,12 +660,21 @@ func (s *Store) RecordRunStageResult(ctx context.Context, runID int64, targetRul
 	return nil
 }
 
-// CountRunHistoryByIssue returns the number of entries for the issue, or
-// (0, nil) when none exist. Rows with status "usage_limited" are not counted.
+// sessionBudgetRow matches run_history rows that count as agent sessions for
+// agent.max_sessions. Both exclusions are by name so a status added later still
+// counts unless it is one of these.
+const sessionBudgetRow = `status NOT IN ('ci_failed', 'usage_limited')`
+
+// sessionBudgetCount sums sessionBudgetRow rows in a grouped or filtered query.
+const sessionBudgetCount = `COALESCE(SUM(CASE WHEN ` + sessionBudgetRow + ` THEN 1 ELSE 0 END), 0)`
+
+// CountRunHistoryByIssue returns the number of agent sessions for the issue, or
+// (0, nil) when none exist. Rows with status "ci_failed" or "usage_limited" are
+// not counted.
 func (s *Store) CountRunHistoryByIssue(ctx context.Context, issueID string) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM run_history WHERE issue_id = ? AND status <> 'usage_limited'`, issueID,
+		`SELECT `+sessionBudgetCount+` FROM run_history WHERE issue_id = ?`, issueID,
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count run history by issue %q: %w", issueID, err)
@@ -775,10 +784,10 @@ func (s *Store) ResetHandoffAbsenceSequence(ctx context.Context, issueID string)
 	return nil
 }
 
-// QueryBudgetExhaustedIssues returns, for each candidate whose entry count
-// meets or exceeds maxSessions, that count keyed by issue ID. Rows with
-// status "usage_limited" are not counted. Returns an empty non-nil map when
-// none qualify or candidateIDs is empty.
+// QueryBudgetExhaustedIssues returns, for each candidate whose agent-session
+// count meets or exceeds maxSessions, that count keyed by issue ID. Rows with
+// status "ci_failed" or "usage_limited" are not counted. Returns an empty
+// non-nil map when none qualify or candidateIDs is empty.
 func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []string, maxSessions int) (map[string]int, error) {
 	if len(candidateIDs) == 0 {
 		return map[string]int{}, nil
@@ -794,7 +803,7 @@ func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []s
 	args = append(args, maxSessions)
 
 	query := fmt.Sprintf( //nolint:gosec // placeholders is "?,?,..." built from len(candidateIDs); no user data in format string
-		`SELECT issue_id, COUNT(*) FROM run_history WHERE issue_id IN (%s) AND status <> 'usage_limited' GROUP BY issue_id HAVING COUNT(*) >= ?`,
+		`SELECT issue_id, `+sessionBudgetCount+` FROM run_history WHERE issue_id IN (%s) GROUP BY issue_id HAVING `+sessionBudgetCount+` >= ?`,
 		placeholders,
 	)
 
@@ -895,7 +904,7 @@ const costAggregates = `COALESCE(SUM(CASE WHEN cost_status IN ('estimated', 'par
 // the usage statements. Its columns scan into TotalTokens, UncachedTokens,
 // Sessions, UnmeasuredSessions, StoppedInFlight, and UnaccountedTurns in that
 // order.
-const usageAggregates = `COALESCE(SUM(total_tokens), 0), COALESCE(SUM(MAX(total_tokens - cache_read_tokens, 0)), 0), COUNT(*), SUM(CASE WHEN tokens_measured = 0 THEN 1 ELSE 0 END),
+const usageAggregates = `COALESCE(SUM(total_tokens), 0), COALESCE(SUM(MAX(total_tokens - cache_read_tokens, 0)), 0), ` + sessionBudgetCount + `, SUM(CASE WHEN tokens_measured = 0 THEN 1 ELSE 0 END),
 		SUM(CASE WHEN status = 'budget_stopped' THEN 1 ELSE 0 END), COALESCE(SUM(unaccounted_turns), 0)`
 
 // TokenUsageByIssue returns the summed total_tokens and uncached tokens, row
@@ -910,10 +919,11 @@ func (s *Store) TokenUsageByIssue(ctx context.Context, issueID string) (storage.
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COALESCE(SUM(total_tokens), 0),
 			COALESCE(SUM(MAX(total_tokens - cache_read_tokens, 0)), 0),
-			COUNT(*),
+			`+sessionBudgetCount+`,
 			SUM(CASE WHEN tokens_measured = 0 THEN 1 ELSE 0 END),
 			SUM(CASE WHEN status = 'budget_stopped' THEN 1 ELSE 0 END),
 			COALESCE(SUM(unaccounted_turns), 0),
+			COUNT(*),
 			COALESCE(SUM(CASE WHEN tokens_measured = 1 THEN cache_read_tokens ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN tokens_measured = 1 THEN cache_write_tokens ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN tokens_measured = 1 THEN output_tokens ELSE 0 END), 0),
@@ -921,7 +931,7 @@ func (s *Store) TokenUsageByIssue(ctx context.Context, issueID string) (storage.
 			`+costAggregates+`
 		FROM run_history WHERE issue_id = ?`, issueID,
 	).Scan(&usage.TotalTokens, &usage.UncachedTokens, &usage.Sessions, &unmeasured, &stoppedInFlight, &unaccounted,
-		&usage.CacheReadTokens, &usage.CacheWriteTokens, &usage.OutputTokens, &usage.InputTokens,
+		&usage.Runs, &usage.CacheReadTokens, &usage.CacheWriteTokens, &usage.OutputTokens, &usage.InputTokens,
 		&usage.RecordedCostUSD, &usage.PricedSessions, &usage.PartialSessions, &usage.UnpricedSessions)
 	if err != nil {
 		return storage.IssueTokenUsage{}, fmt.Errorf("token usage by issue %q: %w", issueID, err)
