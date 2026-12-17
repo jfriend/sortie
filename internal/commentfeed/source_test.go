@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/readiness"
 )
 
 type fakePosting struct {
@@ -25,6 +26,29 @@ type sourceOutcome struct {
 	ids   []string
 	next  domain.CommentReadPoint
 	calls []string
+}
+
+func TestTrackerSource_ReadDropsReadinessComment(t *testing.T) {
+	t.Parallel()
+
+	log := &callLog{}
+	comments := []domain.Comment{
+		comment("c1", "a", ""),
+		{ID: "c2", Author: "bot", Body: readiness.Marker + "\n**Issue readiness: 0/5 (not_ready)**"},
+	}
+	source := NewTrackerSource(TrackerSourceParams{
+		Tracker: &fakeTracker{log: log, comments: comments},
+		Store:   &fakeStore{log: log},
+		Posting: &fakePosting{log: log},
+		Logger:  quiet,
+	})
+	read, err := source.Read(t.Context(), "i1", "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(read.Comments) != 1 || read.Comments[0].ID != "c1" {
+		t.Fatalf("comments = %+v, want only c1", read.Comments)
+	}
 }
 
 func TestTrackerSource_Read(t *testing.T) {

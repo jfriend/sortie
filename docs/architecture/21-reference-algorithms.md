@@ -559,6 +559,10 @@ function dispatch_issue(issue, state, attempt, release, posted, dispatch_read):
     resume_session_id = resume_session_for(release.session_id,
       (release.agent_kind, release.template_id), (agent_kind, template_id))
 
+  // Report only. The score never changes this function's result, the
+  // prompt, or the issue. A failure is logged and the dispatch continues.
+  note_issue_readiness(issue)
+
   worker = spawn_worker(
     fn -> run_agent_attempt(issue, attempt, attempt_settings.settings, parent_orchestrator_pid, park_context, resume_session_id, dispatch_read) end
   )

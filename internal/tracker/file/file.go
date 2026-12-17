@@ -38,6 +38,7 @@ func init() {
 // Compile-time interface satisfaction checks.
 var (
 	_ domain.TrackerAdapter      = (*FileAdapter)(nil)
+	_ domain.CommentUpdater      = (*FileAdapter)(nil)
 	_ domain.CommentChangeReader = (*FileAdapter)(nil)
 )
 
@@ -493,6 +494,36 @@ func (a *FileAdapter) postComment(issueID, body string) (string, error) {
 	})
 	a.mu.Unlock()
 	return commentID, nil
+}
+
+// UpdateComment replaces the body of a comment this adapter posted.
+// A comment that exists only in the fixture file is not editable.
+func (a *FileAdapter) UpdateComment(_ context.Context, commentID, text string) error {
+	return trackermetrics.Track(a.metrics, "update_comment", func() error {
+		if commentID == "" {
+			return &domain.TrackerError{
+				Kind:    domain.ErrTrackerPayload,
+				Message: "comment id is empty",
+			}
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for issueID, comments := range a.commentOverrides {
+			for i := range comments {
+				if comments[i].ID != commentID {
+					continue
+				}
+				comments[i].Body = text
+				comments[i].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				a.commentOverrides[issueID] = comments
+				return nil
+			}
+		}
+		return &domain.TrackerError{
+			Kind:    domain.ErrTrackerNotFound,
+			Message: fmt.Sprintf("comment not found: %s", commentID),
+		}
+	})
 }
 
 // SetMetrics configures the metrics recorder for tracker API call

@@ -215,6 +215,27 @@ type TrackerAdapter interface {
 	SetTrackerStates(current func() TrackerStates)
 }
 
+// CommentUpdater is the optional capability to replace the body of a
+// comment Sortie already posted. Adapters that implement it edit the
+// readiness comment in place. An adapter that does not keeps the first
+// readiness comment and does not post a second one.
+type CommentUpdater interface {
+	// UpdateComment replaces the body of the comment commentID identifies.
+	// commentID is the identity [TrackerAdapter.CommentIssue] returned and
+	// that [TrackerAdapter.FetchIssueComments] reports for that comment.
+	//
+	// Returns a [*TrackerError] on failure:
+	//   - [ErrTrackerTransport]: network or server failure.
+	//   - [ErrTrackerAuth]: insufficient permissions.
+	//   - [ErrTrackerAPI]: non-success response (rate limit, unexpected status).
+	//   - [ErrTrackerNotFound]: the comment does not exist.
+	//   - [ErrTrackerPayload]: the comment id is empty, or the response is malformed.
+	//
+	// When ctx is canceled or its deadline is exceeded, implementations
+	// may return ctx.Err() directly.
+	UpdateComment(ctx context.Context, commentID string, text string) error
+}
+
 // ProjectLinker is the optional capability a tracker adapter implements
 // when the project it reads has a web page a person can open.
 type ProjectLinker interface {

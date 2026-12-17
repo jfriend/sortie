@@ -14,6 +14,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/notify/route"
 	"github.com/sortie-ai/sortie/internal/pricing"
 	"github.com/sortie-ai/sortie/internal/prompt"
+	"github.com/sortie-ai/sortie/internal/readiness"
 	"github.com/sortie-ai/sortie/internal/storage"
 )
 
@@ -140,6 +141,18 @@ type HandleRetryTimerParams struct {
 	// Metrics records retry timer instrumentation. If nil, defaults to
 	// [domain.NoopMetrics].
 	Metrics domain.Metrics
+
+	// Readiness is the report-only check run immediately before a retry
+	// dispatch. The zero value is off, so a caller that leaves it unset
+	// dispatches exactly as before.
+	Readiness config.ReadinessConfig
+
+	// ReadinessPosted remembers the last readiness comment per issue.
+	// Nil skips that memory and still posts when the comment is new.
+	ReadinessPosted *readinessCache
+
+	// ReadinessScorer overrides the heuristic scorer. Nil uses it.
+	ReadinessScorer readiness.Scorer
 
 	// HostPool is the SSH host pool. May be nil (local mode).
 	HostPool *HostPool
@@ -930,6 +943,16 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		PreviousOutcome: lineage.PreviousOutcome,
 	})
 	dispatchCtx = withDispatchCommentRead(dispatchCtx, nonNilComments(issue.Comments))
+	noteIssueReadiness(dispatchCtx, readinessNote{
+		Issue:   issue,
+		Config:  params.Readiness,
+		Tracker: params.TrackerAdapter,
+		Logger:  log,
+		Metrics: metrics,
+		WG:      &state.TrackerOpsWg,
+		Posted:  params.ReadinessPosted,
+		Scorer:  params.ReadinessScorer,
+	})
 	DispatchIssue(dispatchCtx, state, issue, &attempt, host, params.MakeWorkerFn(resumeSessionID, host, agentKind, templateID, popped.ReactionKind, adapter, attemptSettings))
 	if entry := state.Running[issue.ID]; entry != nil {
 		entry.WorkflowFile = params.WorkflowFile

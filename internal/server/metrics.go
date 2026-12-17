@@ -44,6 +44,7 @@ type PromMetrics struct {
 	mergeConflictEscalationsTotal *prometheus.CounterVec
 	dispatchRuleMatchTotal        *prometheus.CounterVec
 	candidateHoldsTotal           *prometheus.CounterVec
+	issueReadinessTotal           *prometheus.CounterVec
 	budgetExhaustionsTotal        *prometheus.CounterVec
 	runsStoppedByBudgetTotal      *prometheus.CounterVec
 
@@ -274,6 +275,12 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		Help:      "Candidates the dispatch loop held, by reason.",
 	}, []string{"reason"})
 
+	issueReadinessTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "sortie",
+		Name:      "issue_readiness_total",
+		Help:      "Report-only issue readiness scores, by verdict.",
+	}, []string{"verdict"})
+
 	budgetExhaustionsTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "sortie",
 		Name:      "budget_exhaustions_total",
@@ -344,6 +351,7 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		mergeConflictEscalationsTotal,
 		dispatchRuleMatchTotal,
 		candidateHoldsTotal,
+		issueReadinessTotal,
 		budgetExhaustionsTotal,
 		runsStoppedByBudgetTotal,
 		budgetExhaustedIssues,
@@ -387,6 +395,7 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		mergeConflictEscalationsTotal:  mergeConflictEscalationsTotal,
 		dispatchRuleMatchTotal:         dispatchRuleMatchTotal,
 		candidateHoldsTotal:            candidateHoldsTotal,
+		issueReadinessTotal:            issueReadinessTotal,
 		budgetExhaustionsTotal:         budgetExhaustionsTotal,
 		runsStoppedByBudgetTotal:       runsStoppedByBudgetTotal,
 		selfReviewIterationsTotal:      selfReviewIterationsTotal,
@@ -601,6 +610,11 @@ func (p *PromMetrics) IncDispatchRuleMatch(layer, rule string) {
 		rule = "<none>"
 	}
 	p.dispatchRuleMatchTotal.WithLabelValues(layer, rule).Inc()
+}
+
+// IncIssueReadiness increments the report-only readiness counter.
+func (p *PromMetrics) IncIssueReadiness(verdict string) {
+	p.issueReadinessTotal.WithLabelValues(verdict).Inc()
 }
 
 // IncCandidateHolds increments the counter of candidates the dispatch

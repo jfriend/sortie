@@ -127,6 +127,23 @@ var knownFieldsRegistry = map[string]SectionSchema{
 			{Name: "exclude_authors", Type: FieldStringList},
 		},
 	},
+	"readiness": {
+		Fields: []FieldDef{
+			{Name: "enabled", Type: FieldBool},
+			{Name: "comment", Type: FieldBool},
+			{Name: "thresholds", Type: FieldMap, Nested: []FieldDef{
+				{Name: "ready", Type: FieldNumber},
+				{Name: "borderline", Type: FieldNumber},
+			}},
+			{Name: "criteria", Type: FieldMap, Nested: []FieldDef{
+				{Name: "acceptance", Type: FieldMap},
+				{Name: "files", Type: FieldMap},
+				{Name: "test_plan", Type: FieldMap},
+				{Name: "scope", Type: FieldMap},
+				{Name: "questions", Type: FieldMap},
+			}},
+		},
+	},
 	"reactions": {
 		Fields:           []FieldDef{},
 		AllowDynamicKeys: true,

@@ -25,6 +25,7 @@
   - [2.10 `dispatch` — Rule-based Routing](#210-dispatch--rule-based-routing)
   - [2.11 `notifications` (operator notification backends)](#211-notifications-operator-notification-backends)
   - [2.12 `comment_feed` (issue comment feed)](#212-comment_feed-issue-comment-feed)
+  - [2.13 `readiness` (report-only issue readiness)](#213-readiness-report-only-issue-readiness)
 - [3. Environment Variable Overrides](#3-environment-variable-overrides)
   - [3.1 Source Precedence](#31-source-precedence)
   - [3.2 Curated Variable List](#32-curated-variable-list)
@@ -148,6 +149,7 @@ self_review: # Self-review verification loop (optional)
 dispatch: # Rule-based dispatch routing
 notifications: # Operator notification backends (notify_operator tool)
 comment_feed: # Issue comment feed (optional)
+readiness: # Report-only issue readiness check (optional; on by default)
 ```
 
 **Unknown top-level keys are ignored** by the core schema for forward compatibility. They are collected into an `Extensions` map and made available to consumers (e.g., `server`, `worker`, adapter-specific blocks like `claude-code`).
@@ -2015,6 +2017,72 @@ A reload applies to runs that start after it. A run reads the block once, when i
 
 ---
 
+### 2.13 `readiness` (report-only issue readiness)
+
+Just before Sortie dispatches an issue, on every lane, every dispatch rule, and every agent kind, it scores the issue and may post one comment. The score never blocks, delays, labels, parks, changes state, or changes the prompt or the dispatch. Omitting the key turns the check on and turns the comment on.
+
+```yaml
+readiness: # optional; every key is optional
+  enabled: true
+  comment: true
+  thresholds:
+    ready: 4
+    borderline: 2.5
+  criteria:
+    acceptance:
+      headings: []
+      patterns: []
+    files:
+      patterns: []
+    test_plan:
+      headings: []
+      patterns: []
+    scope:
+      max_body_chars: 8000
+      max_checklist_items: 15
+      max_areas: 6
+      patterns: []
+    questions:
+      markers: []
+      patterns: []
+```
+
+The score reads the title, the body, and the labels, plus comments when the dispatch already loaded them. It does not fetch comments in order to score, and it skips its own comment. Each criterion is pass (1), partial (0.5), or fail (0):
+
+| Criterion | Pass | Partial | Fail |
+| --- | --- | --- | --- |
+| Acceptance criteria | An Acceptance criteria, Done when, or Definition of done heading with outcomes under it, or two or more checklist items | A heading with nothing under it, or a single checklist item | Neither |
+| Files or areas | A path, a `package`/`module`/`component`/`directory`/`folder`/`service` name, or a file with a recognized extension | Only a general area, such as backend or dashboard | Nothing named |
+| Test plan | A test-plan heading with text under it, or a verification command such as `go test` or `make test` | The word test or verify, and no command | Neither |
+| Scope size | A short body, few checklist items, few paths, and no "and also" or "epic" | One "and also", or a body, list, or path count past half the limit | Past a limit, two or more "and also", or the word "epic" |
+| No open questions | No question mark and no marker | One question mark and no marker | A marker (TBD, TODO, FIXME, open question, unclear, to be decided, to be determined, decide) or two or more question marks |
+
+Question marks and markers inside fenced code, inline code, and URLs do not count. A score at or above `ready` (default 4) is `ready`. A score at or above `borderline` (default 2.5) and below that is `borderline`. Anything lower is `not_ready`.
+
+`criteria` adds to those checks. A heading or pattern under acceptance, files, or test plan is another way to pass. A pattern under scope, or a marker or pattern under questions, is another way to fail. Nothing in `criteria` turns a built-in check off.
+
+With `comment: true` (the default), Sortie posts one comment. The issue comment feed leaves that comment out, so it never enters a prompt. It starts with the hidden marker `<!-- sortie:readiness -->`, then the score, the verdict, a table of the five criteria, and a short list of what would make the issue ready. The comment says it is report-only and does not affect dispatch. A later dispatch edits that comment instead of posting another, and skips the tracker call when the text is unchanged. The call has a three-second deadline and does not delay dispatch. `comment: false` still scores, logs, and counts the verdict.
+
+A scoring error, a tracker error, and a panic are logged at warning and the dispatch continues. The score is an info log, `issue readiness`, and a Prometheus counter `sortie_issue_readiness_total` labeled by verdict. Nothing is stored in the database.
+
+GitHub and the file tracker edit the comment in place. A tracker that cannot edit keeps the first comment and does not post a second one.
+
+#### Validation and reload
+
+`sortie validate` checks the block offline, whether or not the check is enabled. These are errors on the key named:
+
+- `readiness` is not a map.
+- `enabled` or `comment` is not a boolean.
+- Any unknown key under `readiness`.
+- `thresholds.ready` or `thresholds.borderline` is not a finite number from 0 to 5, or ready is below borderline.
+- A scope limit is not an integer greater than 0.
+- A headings, patterns, or markers list is not a list, or holds a blank or non-string entry.
+- A pattern does not compile as a regular expression.
+
+An absent, null, or empty `readiness` takes every default. A reload applies at the next dispatch (see [per-field reload behavior](#72-per-field-reload-behavior)).
+
+---
+
 ## 3. Environment Variable Overrides
 
 Sortie supports a curated set of `SORTIE_*` environment variables that override YAML front matter values. This enables twelve-factor app deployment patterns: operators inject secrets, endpoint URLs, and tuning parameters via environment rather than committing them to a workflow file.
@@ -2189,6 +2257,7 @@ For path fields (`workspace.root`, `db_path`), tilde (`~`) expansion still appli
 | `reactions.*` (including `reactions.label_commands`) | No override variables exist; reaction configuration comes from WORKFLOW.md |
 | `dispatch.*`                           | No override variables exist; rule definitions and template paths come from WORKFLOW.md |
 | `comment_feed.*`                       | No override variables exist; the feed's configuration comes from WORKFLOW.md |
+| `readiness.*`                          | No override variables exist; the readiness check's configuration comes from WORKFLOW.md |
 | `self_review.*`                        | Verification commands are security-sensitive privileged configuration that must come from the version-controlled WORKFLOW.md |
 | Extensions (`server`, `worker`, `token_rates`, the rest of `price_table`, etc.) | Extension-defined; would couple core env parsing to extensions. `price_table.fetch` is the one extension field with an override, `SORTIE_PRICE_TABLE_FETCH` |
 | `logging.level` (via extensions)       | Resolved from `--log-level` flag; not part of typed config layer |
@@ -6032,6 +6101,7 @@ Sortie watches `WORKFLOW.md` for filesystem changes and automatically re-reads a
 | `notifications` (agent messages)       | Future sessions. The `sortie mcp-server` sidecar re-reads `WORKFLOW.md` at each session start, so backend and cap changes apply to sessions started after the reload, not to in-flight sessions. |
 | `notifications` (events Sortie produces) | The next event. Sortie routes each event against the configuration in force when it decides to send it, so a change to `events` or to a destination applies to the next event and never to one already routed. A reload whose destinations for these events cannot be built, such as an unknown `kind` or a required secret that resolved to an empty string, is rejected and the previous configuration stays in force. The `escalation: comment` of a reaction other than `ci_failure` keeps the value read at startup. |
 | `comment_feed.*`                       | Future worker attempts, not in-flight sessions. A run reads the block once, when it starts, so a reload applies to runs that start after it. |
+| `readiness.*`                          | The next dispatch. The poll tick and the retry timer read the block when they are about to start a run. |
 | `server.port`                          | **No effect** — requires restart.                                                              |
 | `server.host`                          | **No effect** — requires restart.                                                              |
 | `logging.level`                        | **No effect** — requires restart.                                                              |
@@ -6419,6 +6489,11 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `comment_feed.authors`                  | string           | `members`                    | _(none)_                                        | `members` or `all`; `members` delivers comments from people with write access, plus `include_authors` |
 | `comment_feed.include_authors`          | `[string]`       | `[]` (empty)                 | _(none)_                                        | Author identities delivered without a kind or access check; exact, case-sensitive match |
 | `comment_feed.exclude_authors`          | `[string]`       | `[]` (empty)                 | _(none)_                                        | Author identities never delivered; wins over `include_authors` |
+| `readiness.enabled`                     | boolean          | `true`                       | _(none)_                                        | Turns on the report-only score before every dispatch |
+| `readiness.comment`                     | boolean          | `true`                       | _(none)_                                        | Posts or edits the one readiness comment; `false` still scores |
+| `readiness.thresholds.ready`            | number           | `4`                          | _(none)_                                        | Score at or above this is ready; 0 to 5, and at least borderline |
+| `readiness.thresholds.borderline`       | number           | `2.5`                        | _(none)_                                        | Score at or above this and below ready is borderline |
+| `readiness.criteria.*`                  | see [§2.13](#213-readiness-report-only-issue-readiness) | built-in checks | _(none)_                         | Extra headings, patterns, markers, and scope limits; additions, not replacements |
 | **Extensions**                          |                  |                              |                                          |                                                                                        |
 | `server.port`                           | integer          | `7678`                       | —                                        | CLI `--port` overrides; `0` disables server                                    |
 | `server.host`                           | string (IP)      | `127.0.0.1`                  | —                                        | CLI `--host` overrides                                                         |

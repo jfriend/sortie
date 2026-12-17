@@ -188,6 +188,12 @@ type Metrics interface {
 	// (sortie_dispatch_rule_match_total{layer,rule} counter).
 	IncDispatchRuleMatch(layer string, rule string)
 
+	// IncIssueReadiness increments the report-only readiness counter.
+	// verdict is "ready", "borderline", or "not_ready"
+	// (sortie_issue_readiness_total{verdict} counter).
+	// Called once per scored dispatch. A scoring failure increments nothing.
+	IncIssueReadiness(verdict string)
+
 	// IncCandidateHolds increments the counter of candidates the
 	// dispatch loop held. reason is "blocked_by",
 	// "blockers_unresolved", "blockers_not_read",
@@ -271,6 +277,7 @@ func (*NoopMetrics) IncAutoMergeReactions(string)                          {}
 func (*NoopMetrics) IncMergeConflictChecks(string)                         {}
 func (*NoopMetrics) IncMergeConflictEscalations(string)                    {}
 func (*NoopMetrics) IncDispatchRuleMatch(string, string)                   {}
+func (*NoopMetrics) IncIssueReadiness(string)                              {}
 func (*NoopMetrics) IncCandidateHolds(string)                              {}
 func (*NoopMetrics) IncBudgetExhaustions(string)                           {}
 func (*NoopMetrics) IncRunsStoppedByBudget(string)                         {}
