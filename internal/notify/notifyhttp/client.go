@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"time"
@@ -92,9 +93,7 @@ func cloneHeaders(headers map[string]string) map[string]string {
 		return nil
 	}
 	cloned := make(map[string]string, len(headers))
-	for name, value := range headers {
-		cloned[name] = value
-	}
+	maps.Copy(cloned, headers)
 	return cloned
 }
 

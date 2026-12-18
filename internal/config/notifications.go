@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -226,8 +227,7 @@ func validateWebhookAuth(field string, secret, headers any, resolved map[string]
 }
 
 func webhookAuthError(field string, err error) error {
-	var auth *notifyhttp.AuthError
-	if errors.As(err, &auth) {
+	if auth, ok := errors.AsType[*notifyhttp.AuthError](err); ok {
 		path := field
 		if auth.Field != "" {
 			path += "." + auth.Field
@@ -245,9 +245,7 @@ func cloneHeaderValues(headers any) any {
 		return headers
 	}
 	cloned := make(map[string]any, len(entry))
-	for name, value := range entry {
-		cloned[name] = value
-	}
+	maps.Copy(cloned, entry)
 	return cloned
 }
 
