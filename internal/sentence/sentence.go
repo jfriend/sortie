@@ -679,6 +679,7 @@ func selectHold(h *orchestrator.SnapshotHold, c Context) (string, map[string]any
 		"State":     strings.TrimSpace(slot.State),
 		"Used":      slot.Used,
 		"Limit":     slot.Limit,
+		"Rule":      strings.TrimSpace(slot.Rule),
 		"HasReset":  h.ResetsAt.After(c.Now),
 		"ResetsIn":  secondsUntil(c.Now, h.ResetsAt),
 		"AgentKind": h.AgentKind,
@@ -693,6 +694,14 @@ func selectHold(h *orchestrator.SnapshotHold, c Context) (string, map[string]any
 		return "hold_agent_slots_state", data
 	case h.Reason == orchestrator.SkipAgentSlotsFull:
 		return "hold_agent_slots_global", data
+	case h.Reason == orchestrator.SkipWIPLimit && slot.Scope == orchestrator.SlotScopeOpenPRs && slot.Rule != "":
+		return "hold_wip_open_prs_rule", data
+	case h.Reason == orchestrator.SkipWIPLimit && slot.Scope == orchestrator.SlotScopeOpenPRs:
+		return "hold_wip_open_prs", data
+	case h.Reason == orchestrator.SkipWIPLimit && slot.Rule != "":
+		return "hold_wip_in_flight_rule", data
+	case h.Reason == orchestrator.SkipWIPLimit:
+		return "hold_wip_in_flight", data
 	}
 	return holdTemplates[h.Reason], data
 }

@@ -68,6 +68,9 @@ func TestFor(t *testing.T) {
 	slots := func(slot orchestrator.SnapshotSlotHold) Entry {
 		return holding(orchestrator.SnapshotHold{Reason: orchestrator.SkipAgentSlotsFull, Slot: &slot})
 	}
+	wip := func(slot orchestrator.SnapshotSlotHold) Entry {
+		return holding(orchestrator.SnapshotHold{Reason: orchestrator.SkipWIPLimit, Slot: &slot})
+	}
 	spend := func(reason orchestrator.SkipReason, resetsAt time.Time) Entry {
 		return holding(orchestrator.SnapshotHold{Reason: reason, ResetsAt: resetsAt})
 	}
@@ -204,6 +207,10 @@ func TestFor(t *testing.T) {
 		{name: "held, blockers not reached on this poll", entry: holding(orchestrator.SnapshotHold{Reason: orchestrator.SkipBlockersNotRead}), short: "Blockers not read on this poll"},
 		{name: "held, blocker list incomplete", entry: holding(orchestrator.SnapshotHold{Reason: orchestrator.SkipBlockersIncomplete}), short: "Blocker list incomplete"},
 		{name: "held by the global slot limit", entry: slots(orchestrator.SnapshotSlotHold{Scope: orchestrator.SlotScopeGlobal, Used: 1, Limit: 1}), short: "No free agent slot: 1 of 1 running"},
+		{name: "held by the in-flight limit", entry: wip(orchestrator.SnapshotSlotHold{Scope: orchestrator.SlotScopeInFlight, Used: 3, Limit: 3}), short: "In-flight limit: 3 of 3"},
+		{name: "held by a rule in-flight limit", entry: wip(orchestrator.SnapshotSlotHold{Scope: orchestrator.SlotScopeInFlight, Rule: "bugs", Used: 1, Limit: 1}), short: "In-flight limit for bugs: 1 of 1"},
+		{name: "held by the open pull request limit", entry: wip(orchestrator.SnapshotSlotHold{Scope: orchestrator.SlotScopeOpenPRs, Used: 4, Limit: 4}), short: "Open pull request limit: 4 of 4"},
+		{name: "held by a rule open pull request limit", entry: wip(orchestrator.SnapshotSlotHold{Scope: orchestrator.SlotScopeOpenPRs, Rule: "bugs", Used: 2, Limit: 2}), short: "Open pull request limit for bugs: 2 of 2"},
 		{
 			name:  "held by a per-state slot limit",
 			entry: slots(orchestrator.SnapshotSlotHold{Scope: orchestrator.SlotScopeState, State: "In Progress", Used: 2, Limit: 2}),

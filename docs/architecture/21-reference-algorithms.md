@@ -186,6 +186,12 @@ on_tick(state, once):
       if once != null:
         once.defer_from(issue, sorted, slot)            // this candidate and every later one wait for capacity
       break
+    if wip_blocks(state, ""):                            // workflow-wide in-flight, else open pull requests
+      hold_eligible(rest, wip_limit)                     // retries and reaction continuations are not in this loop
+      log_wip_deferral()                                 // one Info record; one counter sample per eligible candidate
+      if once != null:
+        once.defer_from(issue, sorted, slot)
+      break
 
     if should_dispatch(issue, state):
       # A candidate that failed a gate of its own keeps that reason; this
@@ -200,6 +206,12 @@ on_tick(state, once):
       # The model is the one the dispatch is configured with, not the runtime's
       # default when the settings name none.
       (agent_kind, template_id, rule_name) = resolve_rule(issue, state.dispatch_cfg, hop_route_of(state, issue.id), state.default_agent_kind, state.default_template_id)
+      if wip_blocks(state, rule_name):                   // that rule's cap; an empty name has none of its own
+        hold(issue, wip_limit)
+        log_wip_deferral()
+        if once != null:
+          once.defer(issue.id, slot)                     // the run waits for capacity, as a full agent slot does
+        continue
       model = configured_model(state.cfg, (agent_kind, rule_name))
       held, hold = usage_limit_gate(state, agent_kind, model, own_retry=false, grace=state.poll_interval_ms, now())
       if held:

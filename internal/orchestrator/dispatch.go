@@ -275,6 +275,7 @@ const (
 	// The reasons below describe a hold only. [EvaluateCandidate] never
 	// returns them and the candidate-hold counter never receives them.
 	SkipAgentSlotsFull      SkipReason = "agent_slots_full"
+	SkipWIPLimit            SkipReason = "wip_limit"
 	SkipSSHHostsFull        SkipReason = "ssh_hosts_full"
 	SkipStageHopUnconfirmed SkipReason = "stage_hop_unconfirmed"
 	SkipUsageLimit          SkipReason = "usage_limit"
@@ -286,6 +287,7 @@ const (
 func HoldReasons() []SkipReason {
 	return []SkipReason{
 		SkipAgentSlotsFull,
+		SkipWIPLimit,
 		SkipSSHHostsFull,
 		SkipBlockersNotRead,
 		SkipBlockersUnresolved,

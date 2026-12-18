@@ -43,6 +43,17 @@ type DispatchConfig struct {
 	// Partials lists the files dispatch.partials selects, in load order,
 	// each file once. Empty when the key is absent.
 	Partials []DispatchPartial
+
+	// MaxInFlightIssues is dispatch.max_in_flight_issues. Nil when the key
+	// is absent or null, which starts as many new issues as the other limits
+	// allow. Zero starts none. A running session, a retry, and a pending
+	// reaction are not new issues.
+	MaxInFlightIssues *int
+
+	// MaxOpenPRs is dispatch.max_open_prs. Nil when the key is absent or
+	// null. Zero starts no new issue while the count of tracked pull
+	// requests is read. The same exemptions as MaxInFlightIssues apply.
+	MaxOpenPRs *int
 }
 
 // DispatchPartial is one file that dispatch.partials selects.
@@ -76,6 +87,13 @@ type DispatchRule struct {
 	// Match holds the per-key predicates evaluated with AND across
 	// keys and OR within a key. A zero Match matches every issue.
 	Match DispatchMatch
+
+	// MaxInFlightIssues is the rule's max_in_flight_issues. Nil when the key
+	// is absent or null. A rule that sets it, or MaxOpenPRs, must have a name.
+	MaxInFlightIssues *int
+
+	// MaxOpenPRs is the rule's max_open_prs. Nil when the key is absent or null.
+	MaxOpenPRs *int
 
 	// Selection holds the agent kind and template path overrides.
 	// Either field may be empty; missing fields fall through to the
@@ -169,12 +187,14 @@ const defaultRuleName = "default"
 
 // ruleKeyAllowed enumerates the closed set of recognized per-rule keys.
 var ruleKeyAllowed = map[string]bool{
-	"name":     true,
-	"stage":    true,
-	"next":     true,
-	"match":    true,
-	"agent":    true,
-	"template": true,
+	"name":                 true,
+	"stage":                true,
+	"next":                 true,
+	"match":                true,
+	"agent":                true,
+	"template":             true,
+	"max_in_flight_issues": true,
+	"max_open_prs":         true,
 }
 
 // StageLabelsEqual reports whether two stage labels name the same label.
@@ -408,6 +428,14 @@ func BuildDispatchConfig(raw map[string]any, workflowDir string, agentKindProbe 
 	if err != nil {
 		return DispatchConfig{}, err
 	}
+	inFlight, err := parseOptionalNonNegativeInt(dispatchMap["max_in_flight_issues"], "dispatch.max_in_flight_issues")
+	if err != nil {
+		return DispatchConfig{}, err
+	}
+	openPRs, err := parseOptionalNonNegativeInt(dispatchMap["max_open_prs"], "dispatch.max_open_prs")
+	if err != nil {
+		return DispatchConfig{}, err
+	}
 
 	defaultSel, err := parseDispatchDefault(dispatchMap["default"], agentKindProbe)
 	if err != nil {
@@ -453,6 +481,8 @@ func BuildDispatchConfig(raw map[string]any, workflowDir string, agentKindProbe 
 		MaxConsecutiveHops:        maxHops,
 		MaxConsecutiveHopsWritten: dispatchMap["max_consecutive_hops"] != nil,
 		Partials:                  partials,
+		MaxInFlightIssues:         inFlight,
+		MaxOpenPRs:                openPRs,
 	}, nil
 }
 
@@ -565,6 +595,21 @@ func parseDispatchRule(index int, elem any, agentKindProbe func(kind string) boo
 		}
 	}
 
+	inFlight, err := parseOptionalNonNegativeInt(ruleMap["max_in_flight_issues"], ruleField+".max_in_flight_issues")
+	if err != nil {
+		return DispatchRule{}, nil, err
+	}
+	openPRs, err := parseOptionalNonNegativeInt(ruleMap["max_open_prs"], ruleField+".max_open_prs")
+	if err != nil {
+		return DispatchRule{}, nil, err
+	}
+	if (inFlight != nil || openPRs != nil) && name == "" {
+		return DispatchRule{}, nil, &ConfigError{
+			Field:   ruleField,
+			Message: "a rule that sets max_in_flight_issues or max_open_prs must have a name",
+		}
+	}
+
 	match, err := parseDispatchMatch(ruleMap["match"], ruleField+".match")
 	if err != nil {
 		return DispatchRule{}, nil, err
@@ -576,13 +621,32 @@ func parseDispatchRule(index int, elem any, agentKindProbe func(kind string) boo
 	}
 
 	return DispatchRule{
-		Name:       name,
-		Stage:      stage,
-		Next:       next,
-		Match:      match,
-		Selection:  selection,
-		IsCatchAll: stage == "" && isEmptyMatch(match),
+		Name:              name,
+		Stage:             stage,
+		Next:              next,
+		Match:             match,
+		Selection:         selection,
+		IsCatchAll:        stage == "" && isEmptyMatch(match),
+		MaxInFlightIssues: inFlight,
+		MaxOpenPRs:        openPRs,
 	}, blockKeys, nil
+}
+
+// parseOptionalNonNegativeInt reads an optional integer limit. An absent key
+// and a null value are unlimited. Zero is a limit that admits nothing new.
+// A negative value and a value that is not an integer are configuration errors.
+func parseOptionalNonNegativeInt(raw any, field string) (*int, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	n, err := coerceInt(raw)
+	if err != nil {
+		return nil, &ConfigError{Field: field, Message: integerFaultMessage(err, fmt.Sprintf("invalid integer value: %v", raw))}
+	}
+	if n < 0 {
+		return nil, &ConfigError{Field: field, Message: "must be non-negative"}
+	}
+	return &n, nil
 }
 
 // parseStageLabel reads a rule's optional stage key. present reports

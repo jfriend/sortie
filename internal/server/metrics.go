@@ -18,6 +18,9 @@ type PromMetrics struct {
 	sessionsRunning       prometheus.Gauge
 	sessionsRetrying      prometheus.Gauge
 	slotsAvailable        prometheus.Gauge
+	issuesInFlight        prometheus.Gauge
+	openPullRequests      prometheus.Gauge
+	wipDeferralsTotal     *prometheus.CounterVec
 	activeSessionsElapsed prometheus.Gauge
 
 	tokensTotal                   *prometheus.CounterVec
@@ -93,6 +96,24 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		Name:      "slots_available",
 		Help:      "Remaining dispatch slots.",
 	})
+
+	issuesInFlight := prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "sortie",
+		Name:      "issues_in_flight",
+		Help:      "Running sessions, retrying issues, and pending pull request reactions.",
+	})
+
+	openPullRequests := prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "sortie",
+		Name:      "open_pull_requests",
+		Help:      "Distinct open pull requests tracked on a running session, a retry, or a pending reaction.",
+	})
+
+	wipDeferralsTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "sortie",
+		Name:      "wip_deferrals_total",
+		Help:      "New-issue dispatches deferred because a work-in-progress limit was full.",
+	}, []string{"kind", "scope"})
 
 	activeSessionsElapsed := prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: "sortie",
@@ -336,6 +357,9 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		sessionsRunning,
 		sessionsRetrying,
 		slotsAvailable,
+		issuesInFlight,
+		openPullRequests,
+		wipDeferralsTotal,
 		activeSessionsElapsed,
 		tokensTotal,
 		agentRuntimeTotal,
@@ -382,6 +406,9 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		sessionsRunning:                sessionsRunning,
 		sessionsRetrying:               sessionsRetrying,
 		slotsAvailable:                 slotsAvailable,
+		issuesInFlight:                 issuesInFlight,
+		openPullRequests:               openPullRequests,
+		wipDeferralsTotal:              wipDeferralsTotal,
 		activeSessionsElapsed:          activeSessionsElapsed,
 		tokensTotal:                    tokensTotal,
 		agentRuntimeTotal:              agentRuntimeTotal,
@@ -443,6 +470,21 @@ func (p *PromMetrics) SetRetryingSessions(n int) {
 // SetAvailableSlots records the remaining dispatch slots.
 func (p *PromMetrics) SetAvailableSlots(n int) {
 	p.slotsAvailable.Set(float64(n))
+}
+
+// SetInFlightIssues records running sessions, retrying issues, and pending reactions.
+func (p *PromMetrics) SetInFlightIssues(n int) {
+	p.issuesInFlight.Set(float64(n))
+}
+
+// SetOpenPullRequests records the distinct pull requests Sortie is tracking.
+func (p *PromMetrics) SetOpenPullRequests(n int) {
+	p.openPullRequests.Set(float64(n))
+}
+
+// IncWIPDeferrals counts one new issue deferred by a work-in-progress limit.
+func (p *PromMetrics) IncWIPDeferrals(kind, scope string) {
+	p.wipDeferralsTotal.WithLabelValues(kind, scope).Inc()
 }
 
 // SetActiveSessionsElapsed records the sum of wall-clock elapsed seconds

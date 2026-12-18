@@ -1107,6 +1107,8 @@ reactions:
 ```yaml
 dispatch:
   max_consecutive_hops: 10 # optional; positive integer; per-issue ceiling on automatic stage hops; at least the hops of the longest chain
+  max_in_flight_issues: 4 # optional; non-negative integer; absent or null is unlimited; 0 starts no new issue
+  max_open_prs: 4 # optional; non-negative integer; distinct pull requests Sortie is tracking
   partials: # optional; paths or glob patterns relative to the WORKFLOW.md directory; files whose define blocks every prompt template can call
     - ./partials/*.md
   rules: # ordered list; optional; a rule with a stage label is selected by that label, the others first-match-wins
@@ -1122,6 +1124,8 @@ dispatch:
         title: ["[docs]", "wip:"] # string or list; whole words; case-insensitive
       agent: <kind>    # optional; overrides the agent kind for matching issues
       template: ./prompts/bug.md # optional; path relative to the WORKFLOW.md directory
+      max_in_flight_issues: 2 # optional; non-negative integer; requires name; counts this rule only
+      max_open_prs: 2 # optional; non-negative integer; requires name; this rule's tracked pull requests
       <kind>: # optional; settings block for the agent kind this rule runs
         model: <model>
         effort: <level>
@@ -1135,21 +1139,25 @@ dispatch:
 | Field | Type | Required | Default | Description |
 | ----- | ---- | -------- | ------- | ----------- |
 | `max_consecutive_hops` | integer | No | the larger of `10` and the hops of the longest chain | Per-issue ceiling on consecutive automatic stage hops. Must be greater than `0` and at least the number of hops in the longest chain. Absent or null takes the default. See [Stage chains](#stage-chains). |
+| `max_in_flight_issues` | integer | No | unlimited | Workflow-wide cap on running sessions plus retrying issues plus pending reactions. Absent or null is unlimited. `0` starts no new issue. A negative value is rejected. A retry and a reaction continuation are not held. See [Work in progress](#work-in-progress). |
+| `max_open_prs` | integer | No | unlimited | Workflow-wide cap on distinct pull requests Sortie is tracking. Absent or null is unlimited. `0` starts no new issue. The same exemption applies. See [Work in progress](#work-in-progress). |
 | `partials` | list of strings | No | _(none)_ | Files whose define blocks every prompt template can call with `{{ template "name" . }}`. Each entry is a path or a glob pattern relative to the `WORKFLOW.md` directory. Absent, null, and an empty list select no file. See [Partials](#partials). |
 | `rules` | list of rule objects | No | _(none)_ | Dispatch rules. A rule with `stage` is selected by its label first; the other rules are evaluated in YAML order and the first match wins. |
 | `default` | map | No | _(none)_ | Fallback selection when no rule matches. Keys: `agent`, `template`. |
 
-Each rule in `dispatch.rules` is a map with the following keys. A rule must carry at least one of `match`, `stage`, `agent`, `template`, or a settings block; `next` alone does not count. A key that names a registered agent kind is the rule's settings block; any other key is unrecognized and fails the load.
+Each rule in `dispatch.rules` is a map with the following keys. A rule must carry at least one of `match`, `stage`, `agent`, `template`, or a settings block; `next`, `max_in_flight_issues`, and `max_open_prs` alone do not count. A key that names a registered agent kind is the rule's settings block; any other key is unrecognized and fails the load.
 
 | Field | Type | Required | Default | Description |
 | ----- | ---- | -------- | ------- | ----------- |
-| `name` | string | With a settings block, `stage`, or `next` | _(absent)_ | Operator-supplied identifier used in logs, in run history, and to find the rule again after a reload. Must match `^[a-z][a-z0-9_-]*$` when present, and must not be `default`, the name run history and statistics give the `dispatch.default` selection, when the rule carries a settings block. Names are unique. |
+| `name` | string | With a settings block, `stage`, `next`, or a work-in-progress limit | _(absent)_ | Operator-supplied identifier used in logs, in run history, and to find the rule again after a reload. Must match `^[a-z][a-z0-9_-]*$` when present, and must not be `default`, the name run history and statistics give the `dispatch.default` selection, when the rule carries a settings block. Names are unique. |
 | `stage` | string | No | _(absent)_ | Label that selects this rule. An issue that carries the label runs on the rule wherever it sits in the list. Compared case-insensitively against the adapter-normalized label set; no glob characters and no `$VAR` resolution. A rule with `stage` cannot carry `match` and must have a `name`. See [Stage labels](#stage-labels). |
 | `next` | string | No | _(absent)_ | Name of the rule a successful run advances the issue to. The named rule must exist, must differ from this rule, and must carry `stage`. The rule that carries `next` must have a `name` and may be any rule, with or without `stage`. See [Stage chains](#stage-chains). |
 | `match` | map | No | _(absent)_ | Predicate block. On a rule without `stage`, an absent or empty block matches every issue (catch-all). |
 | `agent` | string | No | _(fallback)_ | Agent adapter kind for matching issues. Falls through to `dispatch.default.agent`, then to `agent.kind`. |
 | `template` | string | No | _(fallback)_ | Prompt template path (relative to `WORKFLOW.md` directory). Falls through to `dispatch.default.template`, then to the Markdown body. |
 | `<kind>` | map | No | _(absent)_ | Settings block named for the agent kind the rule runs: the rule's `agent`, else `dispatch.default.agent`, else `agent.kind`. Holds the keys that kind's top-level block accepts. See [Rule settings blocks](#rule-settings-blocks). |
+| `max_in_flight_issues` | integer | No | unlimited | This rule's cap on entries that carry its name. Does not raise the workflow-wide cap. Requires `name`. |
+| `max_open_prs` | integer | No | unlimited | This rule's cap on tracked pull requests attributed to its name. Requires `name`. |
 
 The `match` block accepts only these keys:
 
@@ -1163,6 +1171,18 @@ The `match` block accepts only these keys:
 | `title` | string or list | Whole-word phrase (any element) | Matches when any phrase appears in the issue title as whole words, ignoring letter case. A phrase has no wildcards. See [Title phrases](#title-phrases). |
 
 The `dispatch.default` block accepts only `agent` and `template`, with the same types and fallback behavior as the per-rule fields. It carries no settings block: a key that names an agent kind fails the load, and the top-level block of each kind holds the default settings.
+
+#### Work in progress
+
+`max_in_flight_issues` and `max_open_prs` hold new issues back from the poll tick. They do not hold a retry or a reaction continuation, and they do not change `agent.max_concurrent_agents`.
+
+In flight is the sum of running sessions, retrying issues, and pending reactions. A pending reaction on an issue that also has a running session counts in both. The workflow-wide key counts every entry. A rule's key counts the entries whose rule name is that rule. Work with an empty rule name is bounded only by the workflow-wide cap.
+
+Open pull requests are the distinct pull requests Sortie already has in memory: a running continuation, a retry continuation, or a pending reaction's recorded pull request. The identity is owner, repository, and number. One pull request counts once in the workflow-wide total and once for each rule that has an entry naming it. A pull request Sortie is not tracking is not counted. A running session that has not recorded a pull request does not count toward `max_open_prs`.
+
+Absent and null are unlimited. `0` starts no new issue of that kind. A negative value and a value that is not an integer fail the load. A rule that sets either key must have a `name`. When the workflow-wide cap and a rule cap are both set, a new issue must be under both. An in-flight cap is reported when both are full.
+
+A candidate the cap holds is served with hold reason `wip_limit`. The tick logs `dispatch deferred by work-in-progress limit` at info, with `setting`, `scope` (`global` or `rule`), `rule_name`, `used`, `limit`, and `deferred`. `GET /api/v1/state` serves the usage and the limits under `wip`. A reload applies on the next poll tick.
 
 #### Stage labels
 
@@ -2492,7 +2512,7 @@ The readiness checks keep their meaning. `workflow` passes while a configuration
 
 #### `GET /api/v1/state` — Runtime Snapshot
 
-Returns the system-wide runtime state including running sessions, retry queue, budget-exhausted and parked issues, pending pull request reactions, issues between stages, the eligible issues Sortie holds back from dispatch (`held`), one entry per active issue in a stable order (`active`), the list of what needs a person (`attention`) with the time a person acknowledged each item, aggregate token/runtime totals, the usage windows each agent kind reported (`rate_limits`, keyed by agent kind: each member holds `reported_at` and `windows`, each window holds `label`, `used_percent`, `status`, `resets_at`, `reported_at`, and `amount`, a window past its reset time is not served, and a share, status, or reset the report did not carry is `null`). `amount` holds `used`, `limit`, and `unit` for a window the agent counts in its own unit, such as credits, and is `null` for a window without one. Sortie never converts the unit, and a window that reports an amount and no share serves their ratio as `used_percent`, and the effective workflow shape (`config`), which names the tracker kind and project. It also names the Sortie version and the time the process started, and carries the `health` block, the health of Sortie's own checks.
+Returns the system-wide runtime state including running sessions, retry queue, budget-exhausted and parked issues, pending pull request reactions, issues between stages, work-in-progress usage and limits (`wip`), the eligible issues Sortie holds back from dispatch (`held`), one entry per active issue in a stable order (`active`), the list of what needs a person (`attention`) with the time a person acknowledged each item, aggregate token/runtime totals, the usage windows each agent kind reported (`rate_limits`, keyed by agent kind: each member holds `reported_at` and `windows`, each window holds `label`, `used_percent`, `status`, `resets_at`, `reported_at`, and `amount`, a window past its reset time is not served, and a share, status, or reset the report did not carry is `null`). `amount` holds `used`, `limit`, and `unit` for a window the agent counts in its own unit, such as credits, and is `null` for a window without one. Sortie never converts the unit, and a window that reports an amount and no share serves their ratio as `used_percent`, and the effective workflow shape (`config`), which names the tracker kind and project. It also names the Sortie version and the time the process started, and carries the `health` block, the health of Sortie's own checks.
 
 ```json
 {
@@ -2508,6 +2528,13 @@ Returns the system-wide runtime state including running sessions, retry queue, b
     "between_stages": 1,
     "held": 1,
     "attention": 3
+  },
+  "wip": {
+    "in_flight": {"used": 4, "limit": null},
+    "open_prs": {"used": 2, "limit": 4},
+    "rules": [
+      {"rule_name": "bugs", "in_flight": {"used": 1, "limit": 2}, "open_prs": {"used": 1, "limit": null}}
+    ]
   },
   "running": [
     {
@@ -3570,6 +3597,9 @@ A session whose `usage_arrival` is `none` contributes nothing to the token total
 | `dispatch.chains` | array of arrays of strings | Each stage chain the `next` links form, as rule names in `next` order, in the order of the rules that start them. A chain starts at a rule that carries `next` and that no `next` names, and ends at a rule without `next`. Chains that share a tail list it in each chain. A rule that carries no `next` and that no `next` names belongs to no chain. `[]` when no rule carries `next`. |
 | `dispatch.max_consecutive_hops` | integer or `null` | The value `dispatch.max_consecutive_hops` writes. `null` when the key is absent. |
 | `dispatch.hop_ceiling` | integer | The limit a worker exit compares with an issue's hop count: the written `dispatch.max_consecutive_hops`, or the larger of `10` and the hops of the longest chain. With no chain no hop occurs, and the value is the ceiling a reload that adds `next` would apply. |
+| `dispatch.max_in_flight_issues` | integer or absent | The workflow-wide in-flight cap when it is set. Omitted when it is not. `wip.in_flight.limit` is `null` in that case and is the member a client reads for the cap in force. |
+| `dispatch.max_open_prs` | integer or absent | The workflow-wide open-pull-request cap when it is set. Omitted when it is not. |
+| `dispatch.rules[].max_in_flight_issues`, `dispatch.rules[].max_open_prs` | integer or absent | The rule's caps when set. Omitted when not. |
 | `reactions` | object | A member per reaction kind the process applies, keyed as in `reactions` of WORKFLOW.md. `{}` when it applies none. Key order carries no meaning. |
 | `reactions.ci_failure` | object or absent | Present exactly while the CI check runs, which needs both a CI provider and a source-control adapter. Holds `max_retries`, `triage`, and the escalation members. |
 | `reactions.review_comments` | object or absent | Present when the reaction was configured at startup. Holds `max_continuation_turns`, `debounce_ms`, `poll_interval_ms`, `triage`, and the escalation members. |
@@ -5119,6 +5149,9 @@ The endpoint uses a dedicated `prometheus.Registry` (not the Go default global) 
 | `sortie_sessions_running`                       | Gauge     | —                           | Number of agent sessions currently executing.                  |
 | `sortie_sessions_retrying`                      | Gauge     | —                           | Number of issues in the retry queue.                           |
 | `sortie_slots_available`                        | Gauge     | —                           | Remaining dispatch capacity under current concurrency limits.  |
+| `sortie_issues_in_flight`                       | Gauge     | —                           | Running sessions, retrying issues, and pending pull request reactions. |
+| `sortie_open_pull_requests`                     | Gauge     | —                           | Distinct pull requests tracked on a running session, a retry, or a pending reaction. |
+| `sortie_wip_deferrals_total`                    | Counter   | `kind`, `scope`             | New issues deferred by a work-in-progress limit. `kind` is `in_flight` or `open_prs`. `scope` is `global` or `rule`. |
 | `sortie_active_sessions_elapsed_seconds`        | Gauge     | —                           | Cumulative wall-clock elapsed time across running sessions.    |
 | `sortie_tokens_total`                           | Counter   | `type`, `model`             | Tokens consumed, by type (`input`, `output`, `cache_read`, `cache_write`) and by model. `cache_read` and `cache_write` are subsets of `input`, so summing across every `type` double-counts them. A run that spends tokens on several models counts each model's share under that model. |
 | `sortie_agent_runtime_seconds_total`            | Counter   | `model`                     | Cumulative agent-session wall-clock time for completed sessions, by model. Every model a settings block configures (`<none>` when a block configures none) and every model an earlier run reported or spent tokens on report `0` from start-up; a model none of these name gets its series when a run first reports it, so a query filtered to such a model returns no data before then and an alert on it uses `or vector(0)`. |
@@ -6240,6 +6273,7 @@ Sortie watches `WORKFLOW.md` for filesystem changes and automatically re-reads a
 | `claude-code.*`, `codex.*`, `agent-client-protocol.*` | Future worker attempts, not in-flight sessions. Each attempt resolves its kind's block when it starts. |
 | `dispatch.rules[].next`                | Future worker exits, not in-flight sessions. A reload that removes `next`, or the rule it names, makes the next exit take the handoff write. |
 | `dispatch.max_consecutive_hops`        | Future worker exits, not in-flight sessions. The count already kept for an issue is unchanged. |
+| `dispatch.max_in_flight_issues`, `dispatch.max_open_prs`, and the same keys on a rule | The next poll tick. A session already running, a retry, and a reaction continuation are not held by the new value. |
 | `dispatch.partials`                    | Future worker attempts, not in-flight sessions. Sortie reads every partial again on every load and does not watch the files, so an edit to a partial applies at the next tick's defensive reload, or at once when `WORKFLOW.md` is touched. |
 | `dispatch.rules[].<kind>` (rule settings block) | Future worker attempts of claims that hold the rule, not in-flight sessions. The rule's own selection (match, stage, agent, template) reaches future claims only. |
 | `notifications` (agent messages)       | Future sessions. The `sortie mcp-server` sidecar re-reads `WORKFLOW.md` at each session start, so backend and cap changes apply to sessions started after the reload, not to in-flight sessions. |
@@ -6289,6 +6323,7 @@ Before dispatching work, the orchestrator validates the workflow configuration. 
 | Every `next` names another rule that carries `stage` | `next` names no rule, names the rule that carries it, or names a rule without `stage`. |
 | No cycle of `next` links | Following `next` from a rule returns to a rule already on the path. The error shows the path of the loop, starting at its first rule in list order. |
 | `dispatch.max_consecutive_hops` is an integer, greater than `0`, at least the longest chain's hops | The value is not an integer, is zero or negative, or is below the number of hops in the longest chain. The error shows that chain. |
+| `dispatch.max_in_flight_issues` and `dispatch.max_open_prs`, on `dispatch` and on a rule, are non-negative integers when set | The value is not an integer, or is negative. A rule that sets either key and has no `name` fails as well. `0` is allowed. Absent and null are unlimited. |
 | `next` requires `tracker.handoff_state` | A rule carries `next` while `handoff_state` is empty. Checked entirely offline, with no tracker call. |
 | Every `match` key recognized | A `match` key is not one of `labels`, `issue_type`, `priority`, `identifier`, `assignee`, `title`. |
 | Every `title` key lists phrases | A `title` key is null, bare, or an empty list; its value is not a string or a list; a list element is not a string; or a phrase is empty or only white space. The errors and their fields are listed in [Section 9.2](#92-configuration-errors). |
@@ -6315,7 +6350,7 @@ An empty `tracker.active_states` draws the warning `tracker.active_states.empty`
 
 **Rule settings blocks in preflight.** Every adapter check that reads a settings block runs once for the top-level block of each kind the configuration reaches and again for each rule's resolved block, so a fault a rule inherits from the top-level block is reported for the top-level block and again for each rule that inherits it. A kind other than `agent.kind` whose every selector is a rule carrying that kind's block needs no top-level block, and its top-level block alone is not checked, because no attempt reads it alone. The same checks run for each attempt when it starts: an attempt whose resolved block fails an error-severity check starts no session (see [Freeze-on-dispatch](#freeze-on-dispatch)), which keeps a reload from carrying a bad block into a retry or a continuation that never passes the per-tick preflight.
 
-**Advisory warnings vs. configuration errors:** An unknown key placed directly under `dispatch` (alongside `partials`, `rules`, `default`, and `max_consecutive_hops`) produces an `unknown_sub_key` advisory warning and does not block startup. Unknown keys nested deeper are rejected as configuration errors that fail the load: an unrecognized key inside a rule map (`dispatch.rules[*]`) that does not name a registered agent kind, inside `dispatch.default`, or inside a `match` block. The key that names a rule's own agent kind is its settings block and draws no `unknown_sub_key` warning. The asymmetry matters: a typo like `lables:` inside `match`, or a stray key on a rule, is caught as an error so it cannot silently disable a rule, while a typo at the top `dispatch` level is flagged as a warning without preventing startup.
+**Advisory warnings vs. configuration errors:** An unknown key placed directly under `dispatch` (alongside `partials`, `rules`, `default`, `max_consecutive_hops`, `max_in_flight_issues`, and `max_open_prs`) produces an `unknown_sub_key` advisory warning and does not block startup. Unknown keys nested deeper are rejected as configuration errors that fail the load: an unrecognized key inside a rule map (`dispatch.rules[*]`) that does not name a registered agent kind, inside `dispatch.default`, or inside a `match` block. The key that names a rule's own agent kind is its settings block and draws no `unknown_sub_key` warning. The asymmetry matters: a typo like `lables:` inside `match`, or a stray key on a rule, is caught as an error so it cannot silently disable a rule, while a typo at the top `dispatch` level is flagged as a warning without preventing startup.
 
 **Template analysis in `sortie validate`.** `sortie validate` analyzes every prompt template of the workflow: the Markdown body, the default template, and each rule template. The analysis follows a call into a define block when the call passes the root data (`.` outside every `range` and `with` body, or `$`), so a variable that a partial reads and the data does not hold is reported as `unknown_var`. Each template warning starts with the file and the line that hold it, in the form `<file> (line <n>): <message>`, and a warning that sits in a partial names the partial. A define block of a partial that no prompt template calls draws an `unused_partial` warning, one for each such block. Template warnings never change the result or the exit status. A workflow that fails to load reports the load error and no template warnings.
 
@@ -6449,6 +6484,9 @@ These errors are raised during typed config construction from the parsed front m
 | `config: dispatch.max_consecutive_hops: invalid integer value: <val>` | Non-integer value. | Use a plain integer, or remove the key for the default. |
 | `config: dispatch.max_consecutive_hops: must be greater than 0` | `0` or a negative value. | Use a positive integer, or remove the key for the default. |
 | `config: dispatch.max_consecutive_hops: must be at least <n>, the number of hops in the longest stage chain (<path>)` | The value is below the hops of the longest chain, `<path>`. | Raise the value to at least `<n>`, or shorten the chain. |
+| `config: dispatch.max_in_flight_issues: invalid integer value: <val>` | The workflow-wide value is not an integer. The same message is used for `dispatch.max_open_prs` and for either key on a rule. | Use a non-negative integer, or remove the key. |
+| `config: dispatch.max_in_flight_issues: must be non-negative` | The value is negative. The same message is used for `dispatch.max_open_prs` and for either key on a rule. | Use `0` or a positive integer, or remove the key. |
+| `config: dispatch.rules[<i>]: a rule that sets max_in_flight_issues or max_open_prs must have a name` | A rule sets a work-in-progress limit and has no `name`. | Give the rule a `name`. |
 | `config: dispatch.rules[<i>].next: next requires tracker.handoff_state, the state a stage ends on when a hop is not made` | A rule carries `next` and `tracker.handoff_state` is unset. | Set `tracker.handoff_state`. |
 | `config: dispatch.rules[<i>].<key>: settings block for agent kind "<key>", but this rule runs agent kind "<kind>"` | A rule carries a block named for a kind other than the one it runs. The message ends with `, taken from dispatch.default.agent` or `, taken from agent.kind` when the rule has no `agent`. It also appears after `agent.kind`, `dispatch.default.agent`, or a rule's `agent` changed under an existing block. | Name the block for the rule's kind, or set the rule's `agent` to the block's kind. |
 | `config: dispatch.rules[<i>].<kind>: a rule's settings block must hold the kind's settings as keys, got <shape>; write {} for an empty block` | A rule's block is not a map. `<shape>` is `no value` for a bare `<kind>:` line. | Write the settings as keys under the block, or `{}` for an empty block. |
@@ -6642,6 +6680,10 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `self_review.max_diff_bytes`            | integer          | `102400`                     | —                                        | Diff truncation limit                                                                  |
 | `self_review.reviewer`                  | string           | `"same"`                     | —                                        | Only `"same"` in v1                                                                    |
 | `dispatch.partials`                     | `[string]`       | `[]` (empty)                 | —                                        | Paths or glob patterns relative to the `WORKFLOW.md` directory; files whose define blocks every prompt template can call; read again on every load |
+| `dispatch.max_in_flight_issues`         | integer          | unlimited                    | —                                        | Non-negative; `0` starts no new issue; absent or null is unlimited; next poll tick |
+| `dispatch.max_open_prs`                 | integer          | unlimited                    | —                                        | Non-negative; distinct tracked pull requests; next poll tick |
+| `dispatch.rules[].max_in_flight_issues` | integer          | unlimited                    | —                                        | The rule's in-flight cap; requires `name`; next poll tick |
+| `dispatch.rules[].max_open_prs`         | integer          | unlimited                    | —                                        | The rule's open-pull-request cap; requires `name`; next poll tick |
 | `notifications`                         | `[map]`          | _(absent)_                   | —                                        | Destination list; `notify_operator` is registered only when an entry receives `agent.message` |
 | `notifications[].kind`                  | string           | _(required)_                 | —                                        | Destination discriminator; v1: `webhook`, `slack`, `telegram`, `discord`, and the built-in `tracker_comment`  |
 | `notifications[].events`                | `[string]`       | `[agent.message]` for every backend kind; _(required)_ for `tracker_comment` | — | Event types the entry receives; names from the closed catalog, none repeated; omitting it on a backend kind is deprecated; `agent.message` is rejected on `tracker_comment` |

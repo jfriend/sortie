@@ -2885,6 +2885,48 @@
             "title": "Refinement Gate",
             "description": "Refinement sessions by result (started, refined, open_question, parked, failed, released) and branch-history lines removed from a refined spec. The gate is off unless a workflow arms it.",
             "type": "timeseries"
+        },
+        {
+            "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+            "fieldConfig": {
+                "defaults": { "color": { "mode": "palette-classic" } },
+                "overrides": []
+            },
+            "gridPos": { "h": 8, "w": 12, "x": 0, "y": 133 },
+            "id": 46,
+            "options": {
+                "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+                "tooltip": { "mode": "multi", "sort": "desc" }
+            },
+            "targets": [
+                {
+                    "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+                    "editorMode": "code",
+                    "expr": "sortie_issues_in_flight",
+                    "legendFormat": "in flight",
+                    "range": true,
+                    "refId": "A"
+                },
+                {
+                    "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+                    "editorMode": "code",
+                    "expr": "sortie_open_pull_requests",
+                    "legendFormat": "open pull requests",
+                    "range": true,
+                    "refId": "B"
+                },
+                {
+                    "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+                    "editorMode": "code",
+                    "expr": "sum(rate(sortie_wip_deferrals_total[5m])) by (kind, scope)",
+                    "legendFormat": "{{kind}} {{scope}}",
+                    "range": true,
+                    "refId": "C"
+                }
+            ],
+            "title": "Work in progress",
+            "description": "Issues in flight, open pull requests Sortie is tracking, and new issues deferred by a work-in-progress limit.",
+            "type": "timeseries"
         }
     ],
     "refresh": "30s",

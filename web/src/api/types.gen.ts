@@ -338,7 +338,7 @@ export interface HoldBlockerResponse {
 }
 
 export interface HoldResponse {
-  reason: "agent_slots_full" | "ssh_hosts_full" | "blockers_not_read" | "blockers_unresolved" | "blockers_incomplete" | "blocked_by" | "daily_spend_ceiling" | "weekly_spend_ceiling" | "monthly_spend_ceiling" | "stage_hop_unconfirmed" | "usage_limit" | "park_comments_unread";
+  reason: "agent_slots_full" | "wip_limit" | "ssh_hosts_full" | "blockers_not_read" | "blockers_unresolved" | "blockers_incomplete" | "blocked_by" | "daily_spend_ceiling" | "weekly_spend_ceiling" | "monthly_spend_ceiling" | "stage_hop_unconfirmed" | "usage_limit" | "park_comments_unread";
   held_since: string;
   blockers: HoldBlockerResponse[] | null;
   slot: HoldSlotResponse | null;
@@ -353,6 +353,7 @@ export interface HoldResponse {
 export interface HoldSlotResponse {
   scope: string;
   state?: string;
+  rule_name?: string;
   used: number;
   limit: number;
 }
@@ -896,6 +897,8 @@ export interface ShapeDispatch {
   chains: string[][] | null;
   max_consecutive_hops: number | null;
   hop_ceiling: number;
+  max_in_flight_issues?: number;
+  max_open_prs?: number;
 }
 
 export interface ShapeLabelCommands {
@@ -966,6 +969,8 @@ export interface ShapeRule {
   next?: string;
   agent_kind: string;
   usage_arrival: string;
+  max_in_flight_issues?: number;
+  max_open_prs?: number;
 }
 
 export interface ShapeSelection {
@@ -1158,6 +1163,7 @@ export interface StateResponse {
   spend_ceiling?: SpendCeilingResponse;
   config?: ConfigResponse;
   health?: StateHealthResponse;
+  wip: WIPAccount;
 }
 
 export interface Summary {
@@ -1276,6 +1282,23 @@ export interface VendorAmountResponse {
 export interface VerdictCount {
   verdict: string;
   runs: number;
+}
+
+export interface WIPAccount {
+  in_flight: WIPLevel;
+  open_prs: WIPLevel;
+  rules: WIPRuleAccount[] | null;
+}
+
+export interface WIPLevel {
+  used: number;
+  limit: number | null;
+}
+
+export interface WIPRuleAccount {
+  rule_name: string;
+  in_flight: WIPLevel;
+  open_prs: WIPLevel;
 }
 
 export interface WorkflowHealthResponse {

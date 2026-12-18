@@ -10,27 +10,32 @@ import (
 	"github.com/sortie-ai/sortie/internal/redact"
 )
 
-// SlotScope names which agent slot limit held a candidate.
+// SlotScope names which capacity limit held a candidate.
 type SlotScope string
 
 const (
-	SlotScopeGlobal SlotScope = "global"
-	SlotScopeState  SlotScope = "state"
+	SlotScopeGlobal   SlotScope = "global"
+	SlotScopeState    SlotScope = "state"
+	SlotScopeInFlight SlotScope = "in_flight"
+	SlotScopeOpenPRs  SlotScope = "open_prs"
 )
 
-// SlotHold is the agent slot limit that held a candidate, as the pass read
-// it.
+// SlotHold is the capacity limit that held a candidate, as the pass read it.
+// State is the candidate's state for [SlotScopeState] and empty otherwise.
+// Rule is the dispatch rule for a per-rule work-in-progress limit and empty
+// for a workflow-wide limit or an agent slot limit.
 type SlotHold struct {
 	Scope SlotScope
-	State string // the candidate's state as read; empty for SlotScopeGlobal
+	State string
+	Rule  string
 	Used  int
 	Limit int
 }
 
 // HeldEntry is the hold the latest dispatch pass gave one candidate. Blockers
-// is set for [SkipBlockedBy] only, Slot for [SkipAgentSlotsFull] only,
-// ResetsAt for the spend reasons and [SkipUsageLimit] only, and AgentKind,
-// ModelOnly, and Model for [SkipUsageLimit] only.
+// is set for [SkipBlockedBy] only, Slot for [SkipAgentSlotsFull] and
+// [SkipWIPLimit] only, ResetsAt for the spend reasons and [SkipUsageLimit]
+// only, and AgentKind, ModelOnly, and Model for [SkipUsageLimit] only.
 type HeldEntry struct {
 	Identifier string
 	DisplayID  string
@@ -209,7 +214,8 @@ func snapshotHeld(state *State) []SnapshotHeldEntry {
 }
 
 // snapshotHold returns the view of one hold record. Blockers is non-nil
-// exactly for [SkipBlockedBy] and Slot exactly for [SkipAgentSlotsFull].
+// exactly for [SkipBlockedBy] and Slot exactly for [SkipAgentSlotsFull] and
+// [SkipWIPLimit].
 func snapshotHold(e *HeldEntry) SnapshotHold {
 	hold := SnapshotHold{
 		Reason:    e.Reason,
@@ -230,10 +236,11 @@ func snapshotHold(e *HeldEntry) SnapshotHold {
 			})
 		}
 	}
-	if e.Reason == SkipAgentSlotsFull && e.Slot != nil {
+	if (e.Reason == SkipAgentSlotsFull || e.Reason == SkipWIPLimit) && e.Slot != nil {
 		hold.Slot = &SnapshotSlotHold{
 			Scope: e.Slot.Scope,
 			State: redact.Mask(e.Slot.State),
+			Rule:  e.Slot.Rule,
 			Used:  e.Slot.Used,
 			Limit: e.Slot.Limit,
 		}

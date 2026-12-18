@@ -402,6 +402,26 @@ var table = map[string]parts{
 		long:   "All agent slots for {{.State}} are taken: {{count .Used}} of {{count .Limit}} under `agent.max_concurrent_agents_by_state`. Sortie dispatches the issue once one of those sessions ends or its issue leaves {{.State}}.",
 		clears: "Released when one of those sessions ends or its issue leaves {{.State}}.",
 	},
+	"hold_wip_in_flight": {
+		short:  "In-flight limit: {{count .Used}} of {{count .Limit}}",
+		long:   "Sortie starts no new issue while {{count .Used}} of {{count .Limit}} are in flight under `dispatch.max_in_flight_issues`. A session already running, a retry, and a pull request reaction keep going.",
+		clears: "Released when fewer issues are in flight.",
+	},
+	"hold_wip_in_flight_rule": {
+		short:  "In-flight limit for {{.Rule}}: {{count .Used}} of {{count .Limit}}",
+		long:   "Sortie starts no new issue on {{.Rule}} while {{count .Used}} of {{count .Limit}} are in flight under that rule's `max_in_flight_issues`. A session already running, a retry, and a pull request reaction keep going.",
+		clears: "Released when fewer issues are in flight on {{.Rule}}.",
+	},
+	"hold_wip_open_prs": {
+		short:  "Open pull request limit: {{count .Used}} of {{count .Limit}}",
+		long:   "Sortie starts no new issue while {{count .Used}} of {{count .Limit}} pull requests are open under `dispatch.max_open_prs`. A session already running, a retry, and a pull request reaction keep going.",
+		clears: "Released when fewer pull requests are open.",
+	},
+	"hold_wip_open_prs_rule": {
+		short:  "Open pull request limit for {{.Rule}}: {{count .Used}} of {{count .Limit}}",
+		long:   "Sortie starts no new issue on {{.Rule}} while {{count .Used}} of {{count .Limit}} pull requests are open under that rule's `max_open_prs`. A session already running, a retry, and a pull request reaction keep going.",
+		clears: "Released when fewer pull requests are open on {{.Rule}}.",
+	},
 	"hold_ssh_hosts": {
 		short:  "No free SSH host",
 		long:   "Every SSH host runs as many sessions as its per-host limit allows. Sortie dispatches the issue once a session on one of them ends.",

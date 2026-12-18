@@ -174,6 +174,8 @@ var knownFieldsRegistry = map[string]SectionSchema{
 		Fields: []FieldDef{
 			{Name: "rules", Type: FieldSequence},
 			{Name: "max_consecutive_hops", Type: FieldInt},
+			{Name: "max_in_flight_issues", Type: FieldInt},
+			{Name: "max_open_prs", Type: FieldInt},
 			{Name: "partials", Type: FieldStringList},
 			{Name: "default", Type: FieldMap, Nested: []FieldDef{
 				{Name: "agent", Type: FieldString},
