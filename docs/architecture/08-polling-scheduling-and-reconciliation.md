@@ -126,8 +126,9 @@ Work-in-progress limits, from `dispatch` and from a named rule:
 
 Optional SSH host limit:
 
-- When `worker.max_concurrent_agents_per_host` is set, each configured SSH host may run at most that many concurrent agents at once.
-- Hosts at that cap are skipped for new dispatch until capacity frees up.
+- When `worker.max_concurrent_agents_per_host` is set, each host in `worker.ssh_hosts` may run at most that many concurrent agents at once.
+- A named pool (`worker.pools`, Appendix A) has its own host list and its own `max_concurrent_per_host`. A candidate acquires from the pool its rule names. A rule that names no pool uses `worker.ssh_hosts`.
+- Hosts at that cap are skipped for new dispatch until capacity frees up. With no named pool, a full pool holds the candidate and every later eligible candidate. When at least one named pool is configured, a full pool holds only candidates that resolve to it; later candidates on another pool still dispatch.
 
 ### 8.4 Retry and Backoff
 

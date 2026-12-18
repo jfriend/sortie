@@ -696,6 +696,25 @@ func TestRunStatsConfigErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("a pool that sets neither local nor ssh hosts", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		wfPath := writeCustomWorkflowFile(t, dir, statsWorkflow("worker:\n  pools:\n    box: {}\n"))
+
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"stats", wfPath}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("run(stats) = %d, want 1; stderr: %s", code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("stdout = %q, want empty", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "worker.pools.box") {
+			t.Errorf("stderr = %q, want the pool field path", stderr.String())
+		}
+	})
+
 	t.Run("missing database file", func(t *testing.T) {
 		t.Parallel()
 

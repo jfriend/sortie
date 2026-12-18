@@ -686,6 +686,10 @@ func runStats(ctx context.Context, args []string, stdout io.Writer, stderr io.Wr
 		emitDiags(stdout, stderr, "text", mapManagerError(err), nil, nil)
 		return 1
 	}
+	if _, err := config.ParseWorkerPools(cfg.ExtensionSection("worker"), dispatch.Rules); err != nil {
+		emitDiags(stdout, stderr, "text", mapManagerError(err), nil, nil)
+		return 1
+	}
 
 	dbPath := resolveDBPath(cfg.DBPath, filepath.Dir(path))
 
