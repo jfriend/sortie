@@ -145,9 +145,9 @@ func (s *onceState) deferFor(issueID string, kind deferKind) {
 	s.deferred[issueID] = kind
 }
 
-func (s *onceState) deferAll(issues []domain.Issue, kind deferKind) {
+func (s *onceState) deferAll(issues []domain.Issue) {
 	for _, issue := range issues {
-		s.deferFor(issue.ID, kind)
+		s.deferFor(issue.ID, deferSlot)
 	}
 }
 

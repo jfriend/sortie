@@ -1308,12 +1308,12 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 				Reason: SkipAgentSlotsFull,
 				Slot:   &SlotHold{Scope: SlotScopeGlobal, Used: len(o.state.Running), Limit: o.state.MaxConcurrentAgents},
 			})
-			o.once.deferAll(input[i:], deferSlot)
+			o.once.deferAll(input[i:])
 			break
 		}
 		if o.hostPool.IsSSHEnabled() && !o.hostPool.HasCapacity() {
 			held.holdEligible(input[i:], o.state, activeSet, terminalSet, HeldEntry{Reason: SkipSSHHostsFull})
-			o.once.deferAll(input[i:], deferSlot)
+			o.once.deferAll(input[i:])
 			break
 		}
 		if !HasAvailableSlots(o.state, issue.State) {
@@ -1335,7 +1335,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 				Slot:   block.slot(),
 			})
 			o.recordWIP(block, input[i:], activeSet, terminalSet)
-			o.once.deferAll(input[i:], deferSlot)
+			o.once.deferAll(input[i:])
 			break
 		}
 
@@ -1414,7 +1414,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		if !ok {
 			held.hold(issue, HeldEntry{Reason: SkipSSHHostsFull})
 			held.holdEligible(input[i+1:], o.state, activeSet, terminalSet, HeldEntry{Reason: SkipSSHHostsFull})
-			o.once.deferAll(input[i:], deferSlot)
+			o.once.deferAll(input[i:])
 			break
 		}
 		attemptSettings := o.resolveAttemptSettings(cfg, resolution)

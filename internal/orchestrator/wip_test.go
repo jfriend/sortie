@@ -9,17 +9,15 @@ import (
 	"github.com/sortie-ai/sortie/internal/domain"
 )
 
-func intPtr(n int) *int { return &n }
-
 func TestWIPAccount_Counts(t *testing.T) {
 	t.Parallel()
 
 	state := NewState(5000, 4, 0, nil, AgentTotals{})
 	state.WIP = WIPPolicy{
-		MaxInFlightIssues: intPtr(5),
+		MaxInFlightIssues: new(5),
 		Rules: []WIPRuleLimit{
-			{Name: "bugs", MaxInFlightIssues: intPtr(2)},
-			{Name: "docs", MaxOpenPRs: intPtr(1)},
+			{Name: "bugs", MaxInFlightIssues: new(2)},
+			{Name: "docs", MaxOpenPRs: new(1)},
 		},
 	}
 	state.Running["run"] = &RunningEntry{
@@ -75,10 +73,10 @@ func TestWIPBlocks(t *testing.T) {
 		KindData: &CIReactionData{PRNumber: 4, Owner: "acme", Repo: "widgets"},
 	}
 	policy := WIPPolicy{
-		MaxInFlightIssues: intPtr(2),
-		MaxOpenPRs:        intPtr(1),
+		MaxInFlightIssues: new(2),
+		MaxOpenPRs:        new(1),
 		Rules: []WIPRuleLimit{
-			{Name: "bugs", MaxInFlightIssues: intPtr(1), MaxOpenPRs: intPtr(1)},
+			{Name: "bugs", MaxInFlightIssues: new(1), MaxOpenPRs: new(1)},
 			{Name: "docs"},
 		},
 	}
@@ -96,12 +94,12 @@ func TestWIPBlocks(t *testing.T) {
 	}
 	openOnly := policy
 	openOnly.MaxInFlightIssues = nil
-	openOnly.Rules = []WIPRuleLimit{{Name: "bugs", MaxOpenPRs: intPtr(1)}}
+	openOnly.Rules = []WIPRuleLimit{{Name: "bugs", MaxOpenPRs: new(1)}}
 	block, blocked = wipBlocks(state, openOnly, "bugs")
 	if !blocked || block.Kind != wipKindOpenPRs || block.Used != 1 || block.Limit != 1 {
 		t.Errorf("wipBlocks(bugs open pull requests) = %+v, %t, want 1 of 1", block, blocked)
 	}
-	zero := WIPPolicy{MaxOpenPRs: intPtr(0)}
+	zero := WIPPolicy{MaxOpenPRs: new(0)}
 	block, blocked = wipBlocks(state, zero, "")
 	if !blocked || block.Kind != wipKindOpenPRs || block.Used != 1 || block.Limit != 0 {
 		t.Errorf("wipBlocks(zero) = %+v, %t, want the open pull request limit of 0", block, blocked)
@@ -120,7 +118,7 @@ func TestHandleTick_WIPLimit(t *testing.T) {
 		t.Parallel()
 		spy := &spyMetrics{}
 		h := wipHarness(t, func(cfg *config.ServiceConfig) {
-			cfg.Dispatch.MaxInFlightIssues = intPtr(1)
+			cfg.Dispatch.MaxInFlightIssues = new(1)
 		}, spy, candidate("id-1", "A-1"))
 		h.state.PendingReactions["pend:ci"] = &PendingReaction{
 			IssueID: "pend", Identifier: "P-1", Kind: ReactionKindCI, RuleName: "bugs",
@@ -160,7 +158,7 @@ func TestHandleTick_WIPLimit(t *testing.T) {
 		t.Parallel()
 		h := wipHarness(t, func(cfg *config.ServiceConfig) {
 			cfg.Dispatch.Rules = []config.DispatchRule{
-				{Name: "bugs", Match: config.DispatchMatch{Labels: []string{"bug"}}, MaxInFlightIssues: intPtr(1)},
+				{Name: "bugs", Match: config.DispatchMatch{Labels: []string{"bug"}}, MaxInFlightIssues: new(1)},
 				{Name: "docs", Match: config.DispatchMatch{Labels: []string{"docs"}}},
 			}
 		}, nil, candidate("bug-1", "B-1", "bug"), candidate("doc-1", "D-1", "docs"))
@@ -187,8 +185,8 @@ func TestHandleTick_WIPLimit(t *testing.T) {
 	t.Run("under the limit dispatches", func(t *testing.T) {
 		t.Parallel()
 		h := wipHarness(t, func(cfg *config.ServiceConfig) {
-			cfg.Dispatch.MaxInFlightIssues = intPtr(2)
-			cfg.Dispatch.MaxOpenPRs = intPtr(2)
+			cfg.Dispatch.MaxInFlightIssues = new(2)
+			cfg.Dispatch.MaxOpenPRs = new(2)
 		}, nil, candidate("id-1", "A-1"))
 		h.state.PendingReactions["pend:ci"] = &PendingReaction{
 			IssueID: "pend", Kind: ReactionKindCI,
@@ -209,7 +207,7 @@ func TestHandleTick_WIPLimit(t *testing.T) {
 		t.Parallel()
 		h := wipHarness(t, func(cfg *config.ServiceConfig) {
 			cfg.Dispatch.Rules = []config.DispatchRule{
-				{Name: "bugs", Match: config.DispatchMatch{Labels: []string{"bug"}}, MaxOpenPRs: intPtr(1)},
+				{Name: "bugs", Match: config.DispatchMatch{Labels: []string{"bug"}}, MaxOpenPRs: new(1)},
 				{Name: "docs", Match: config.DispatchMatch{Labels: []string{"docs"}}},
 			}
 		}, nil, candidate("bug-1", "B-1", "bug"), candidate("doc-1", "D-1", "docs"))
@@ -240,9 +238,9 @@ func TestHandleRetryTimer_WIPLimitDoesNotBlock(t *testing.T) {
 			const id = "ISS-WIP"
 			state := NewState(5000, 4, 0, nil, AgentTotals{})
 			state.WIP = WIPPolicy{
-				MaxInFlightIssues: intPtr(1),
-				MaxOpenPRs:        intPtr(1),
-				Rules:             []WIPRuleLimit{{Name: "bugs", MaxInFlightIssues: intPtr(1), MaxOpenPRs: intPtr(1)}},
+				MaxInFlightIssues: new(1),
+				MaxOpenPRs:        new(1),
+				Rules:             []WIPRuleLimit{{Name: "bugs", MaxInFlightIssues: new(1), MaxOpenPRs: new(1)}},
 			}
 			state.Running["other"] = &RunningEntry{
 				Issue: domain.Issue{ID: "other"}, RuleName: "bugs",
