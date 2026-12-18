@@ -107,7 +107,7 @@ func TestQueryBudgetExhaustedIssues_Grants(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("InsertBudgetGrant: %v", err)
 		}
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{issueID}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{issueID}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("QueryBudgetExhaustedIssues: %v", err)
 		}
@@ -129,7 +129,7 @@ func TestQueryBudgetExhaustedIssues_Grants(t *testing.T) {
 		if _, err := s.RevokeBudgetGrant(context.Background(), written.ID, "supervisor", "done", "alice", time.Now().UTC()); err != nil {
 			t.Fatalf("RevokeBudgetGrant: %v", err)
 		}
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{issueID}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{issueID}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("QueryBudgetExhaustedIssues: %v", err)
 		}
@@ -141,7 +141,7 @@ func TestQueryBudgetExhaustedIssues_Grants(t *testing.T) {
 	t.Run("zero grants keep the configured ceiling", func(t *testing.T) {
 		t.Parallel()
 		s := seed(t)
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{issueID}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{issueID}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("QueryBudgetExhaustedIssues: %v", err)
 		}

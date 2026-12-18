@@ -496,19 +496,36 @@ func PopulateStageHops(state *State, rows []storage.StageHop, log *slog.Logger) 
 // next.
 func StageChainAdvisories(cfg config.ServiceConfig) []config.Advisory {
 	chain := cfg.Dispatch.LongestChain()
-	if cfg.Agent.MaxSessions <= 0 || cfg.Agent.MaxSessions >= len(chain) {
+	if len(chain) == 0 {
 		return nil
 	}
 	path := strings.Join(chain, stageChainSeparator)
-	return []config.Advisory{{
-		Check: "dispatch.next.max_sessions",
-		Text: fmt.Sprintf("agent.max_sessions %d is smaller than the %d runs the longest stage chain needs (%s); an issue on it exhausts its session budget before the chain ends",
-			cfg.Agent.MaxSessions, len(chain), path),
-		Message: "agent.max_sessions is smaller than the longest stage chain needs",
-		Attrs: []slog.Attr{
-			slog.Int("max_sessions", cfg.Agent.MaxSessions),
-			slog.Int("chain_runs", len(chain)),
-			slog.String("chain_path", path),
-		},
-	}}
+	var out []config.Advisory
+	if cfg.Agent.MaxSessions > 0 && cfg.Agent.MaxSessions < len(chain) {
+		out = append(out, config.Advisory{
+			Check: "dispatch.next.max_sessions",
+			Text: fmt.Sprintf("agent.max_sessions %d is smaller than the %d runs the longest stage chain needs (%s); an issue on it exhausts its session budget before the chain ends",
+				cfg.Agent.MaxSessions, len(chain), path),
+			Message: "agent.max_sessions is smaller than the longest stage chain needs",
+			Attrs: []slog.Attr{
+				slog.Int("max_sessions", cfg.Agent.MaxSessions),
+				slog.Int("chain_runs", len(chain)),
+				slog.String("chain_path", path),
+			},
+		})
+	}
+	if cap, ok := cfg.Agent.SessionTypeCap(storage.SessionTypeImplementation); ok && cap < len(chain) {
+		out = append(out, config.Advisory{
+			Check: "dispatch.next.max_sessions_by_type",
+			Text: fmt.Sprintf("agent.max_sessions_by_type.implementation %d is smaller than the %d runs the longest stage chain needs (%s); an issue on it exhausts its implementation budget before the chain ends",
+				cap, len(chain), path),
+			Message: "agent.max_sessions_by_type.implementation is smaller than the longest stage chain needs",
+			Attrs: []slog.Attr{
+				slog.Int("max_sessions_by_type_implementation", cap),
+				slog.Int("chain_runs", len(chain)),
+				slog.String("chain_path", path),
+			},
+		})
+	}
+	return out
 }

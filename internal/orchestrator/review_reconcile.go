@@ -346,7 +346,7 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 		// Dispatch.
 		metrics.IncReviewChecks("dispatched")
 
-		scheduleReactionContinuation(ctx, state, params.Store, ScheduleRetryParams{
+		if !scheduleReactionContinuation(ctx, state, params.Store, ScheduleRetryParams{
 			IssueID:     pending.IssueID,
 			Identifier:  pending.Identifier,
 			DisplayID:   pending.DisplayID,
@@ -367,7 +367,11 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 			Logger:              entryLog,
 
 			IssueIdentity: pending.IssueIdentity,
-		}, params.OnRetryFire, now)
+		}, params.OnRetryFire, now) {
+			pending.PendingRetryAt = now.Add(pollInterval)
+			requeueReaction(state, key, pending, waitPollInterval)
+			continue
+		}
 
 		state.ReactionAttempts[rkey]++
 

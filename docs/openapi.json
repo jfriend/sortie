@@ -5681,6 +5681,12 @@
               }
             ]
           },
+          "max_sessions_by_type": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "max_tokens": {
             "anyOf": [
               {

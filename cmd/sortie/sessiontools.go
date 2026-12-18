@@ -62,6 +62,10 @@ type SessionToolParams struct {
 	// cost_budget.
 	MaxSessions int
 
+	// MaxSessionsByType is agent.max_sessions_by_type. Nil leaves the
+	// per-type fields out of cost_budget.
+	MaxSessionsByType map[string]int
+
 	// TokenWarningThreshold is the agent.token_warning_percent threshold,
 	// in tokens, reported by cost_budget. 0 omits the warning fields.
 	TokenWarningThreshold int
@@ -118,7 +122,9 @@ func BuildSessionToolRegistry(ctx context.Context, logger *slog.Logger, params S
 		} else {
 			store = openedStore
 			reg.Register(history.New(buildHistoryQuery(openedStore), params.IssueID))
-			reg.Register(budget.New(buildBudgetQuery(openedStore), params.IssueID, params.DispatchID, params.MaxTokens, params.MaxSessions, params.TokenWarningThreshold, params.MaxCostUSD))
+			costBudget := budget.New(buildBudgetQuery(openedStore), params.IssueID, params.DispatchID, params.MaxTokens, params.MaxSessions, params.TokenWarningThreshold, params.MaxCostUSD)
+			costBudget.SetSessionCaps(params.MaxSessionsByType)
+			reg.Register(costBudget)
 		}
 	}
 

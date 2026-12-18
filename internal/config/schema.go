@@ -98,6 +98,11 @@ var knownFieldsRegistry = map[string]SectionSchema{
 			{Name: "max_retry_backoff_ms", Type: FieldInt},
 			{Name: "max_concurrent_agents_by_state", Type: FieldMap},
 			{Name: "max_sessions", Type: FieldInt},
+			{Name: "max_sessions_by_type", Type: FieldMap, Nested: []FieldDef{
+				{Name: "implementation", Type: FieldInt},
+				{Name: "review", Type: FieldInt},
+				{Name: "fix", Type: FieldInt},
+			}},
 			{Name: "max_tokens", Type: FieldInt},
 			{Name: "max_cost_usd", Type: FieldNumber},
 			{Name: "max_daily_cost_usd", Type: FieldNumber},

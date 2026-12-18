@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/storage"
 )
 
 // maxBlockerReadsPerPass bounds how many per-issue blocker reads one
@@ -125,6 +126,12 @@ func ShouldDispatch(issue domain.Issue, state *State, activeStates, terminalStat
 		return false
 	}
 
+	// A spent implementation cap blocks a poll dispatch. A cap spent on
+	// another session type does not.
+	if sessionTypeBlocked(state, issue.ID, storage.SessionTypeImplementation) {
+		return false
+	}
+
 	// Parked issues are held out of dispatch until the release rule lifts
 	// the park, whatever the parking reason.
 	if _, parked := state.Parked[issue.ID]; parked {
@@ -175,6 +182,12 @@ func ShouldDispatchWithSets(issue domain.Issue, state *State, activeSet, termina
 
 	// Issues that exhausted their effort budget are blocked from dispatch.
 	if _, exhausted := state.BudgetExhausted[issue.ID]; exhausted {
+		return false
+	}
+
+	// A spent implementation cap blocks a poll dispatch. A cap spent on
+	// another session type does not.
+	if sessionTypeBlocked(state, issue.ID, storage.SessionTypeImplementation) {
 		return false
 	}
 
@@ -362,6 +375,9 @@ func passesEligibilityGates(issue domain.Issue, state *State, activeSet, termina
 		return false
 	}
 	if _, exhausted := state.BudgetExhausted[issue.ID]; exhausted {
+		return false
+	}
+	if sessionTypeBlocked(state, issue.ID, storage.SessionTypeImplementation) {
 		return false
 	}
 	if _, parked := state.Parked[issue.ID]; parked {
