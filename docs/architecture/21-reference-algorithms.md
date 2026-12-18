@@ -1253,6 +1253,14 @@ on_worker_exit(issue_id, reason, worker_result, state):
     claim_protected_for_incumbent = false
     stage_hop_made = false
 
+    # When the attempt's frozen guardrails.protected_paths is non-empty
+    # and this run is not a refinement, diff the workspace against its
+    # merge base and against the pre-session commit before any disposition
+    # below. A hit, or a diff that cannot be read, parks the issue with
+    # guardrails.escalation_label and returns. That park blocks the handoff,
+    # the stage hop, auto-merge, and every other exit-seeded reaction.
+    # A run with no workspace path skips the check.
+
     # Exactly one of six dispositions applies, evaluated in this order;
     # the first match wins and overrides every later one.
 

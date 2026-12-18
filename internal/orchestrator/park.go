@@ -18,6 +18,7 @@ import (
 const (
 	parkReasonAgentBlocked   = "agent_blocked"
 	parkReasonHandoffAbsence = "handoff_absence"
+	parkReasonProtectedPath  = "protected_path"
 
 	unparkTriggerStateChanged     = "state_changed"
 	unparkTriggerLabelRemoved     = "label_removed"

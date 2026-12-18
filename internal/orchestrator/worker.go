@@ -173,6 +173,11 @@ type WorkerResult struct {
 	// when capture succeeded or the frozen policy is off.
 	HandoffEvidenceBaselineError error
 
+	// ProtectedPaths is the guardrails snapshot taken when the attempt
+	// started. A reload during the run does not change it. The zero value
+	// checks nothing.
+	ProtectedPaths config.GuardrailsConfig
+
 	// AgentAdapter is the agent adapter kind used to dispatch this attempt:
 	// the rule-resolved kind, else the workflow-wide default.
 	AgentAdapter string
@@ -681,6 +686,7 @@ func applyUsageOffset(usage, offset domain.TokenUsage) domain.TokenUsage {
 func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, deps WorkerDeps) {
 	cfg := deps.ConfigFunc()
 	handoffEvidencePolicy := cfg.Tracker.HandoffEvidence.Effective()
+	protectedPaths := cfg.Guardrails.Clone()
 	tmpl := deps.PromptTemplateByIDFunc(deps.TemplateID)
 	attemptInt := normalizeAttempt(attempt)
 	logger := deps.Logger
@@ -857,6 +863,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		result.UsageByModel = maps.Clone(localUsageByModel)
 		result.UsageProvenance = slices.Clone(localProvenance)
 		result.ReportedAmounts = slices.Clone(localAmounts)
+		result.ProtectedPaths = protectedPaths
 		reported = true
 		deps.OnExit(issue.ID, result)
 	}

@@ -164,6 +164,12 @@ var knownFieldsRegistry = map[string]SectionSchema{
 		Fields:           []FieldDef{},
 		AllowDynamicKeys: true,
 	},
+	"guardrails": {
+		Fields: []FieldDef{
+			{Name: "protected_paths", Type: FieldStringList},
+			{Name: "escalation_label", Type: FieldString},
+		},
+	},
 	"dispatch": {
 		Fields: []FieldDef{
 			{Name: "rules", Type: FieldSequence},

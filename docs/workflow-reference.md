@@ -26,6 +26,7 @@
   - [2.11 `notifications` (operator notification backends)](#211-notifications-operator-notification-backends)
   - [2.12 `comment_feed` (issue comment feed)](#212-comment_feed-issue-comment-feed)
   - [2.13 `readiness` (report-only issue readiness)](#213-readiness-report-only-issue-readiness)
+  - [2.14 `guardrails` (protected paths)](#214-guardrails-protected-paths)
 - [3. Environment Variable Overrides](#3-environment-variable-overrides)
   - [3.1 Source Precedence](#31-source-precedence)
   - [3.2 Curated Variable List](#32-curated-variable-list)
@@ -150,6 +151,7 @@ dispatch: # Rule-based dispatch routing
 notifications: # Operator notification backends (notify_operator tool)
 comment_feed: # Issue comment feed (optional)
 readiness: # Report-only issue readiness check (optional; on by default)
+guardrails: # Protected paths the agent must not change (optional)
 ```
 
 **Unknown top-level keys are ignored** by the core schema for forward compatibility. They are collected into an `Extensions` map and made available to consumers (e.g., `server`, `worker`, adapter-specific blocks like `claude-code`).
@@ -2152,6 +2154,39 @@ An absent, null, or empty `readiness` takes every default. A reload applies at t
 
 ---
 
+### 2.14 `guardrails` (protected paths)
+
+`guardrails.protected_paths` names repository-relative globs the coding agent must not change. CI workflows, auth policy, and deployment manifests are the usual list. The check is off when the key is absent or the list is empty.
+
+```yaml
+guardrails:
+  protected_paths:
+    - ".github/workflows/**"
+    - "deploy/**/*.yaml"
+    - "auth/policy.json"
+  escalation_label: needs-human # optional; this is the default
+```
+
+Patterns use `/` separators. `*` and `?` match inside one path segment. `**` is a whole segment and matches across segments, including zero segments, so `.github/workflows/**` matches `.github/workflows` and everything under it. A pattern is anchored at the repository root: `*.yml` matches a top-level file and not `deploy/ci.yml`. `**/*.yml` matches both. Patterns are case-sensitive. An absolute path, a backslash, an empty segment, `..`, or a `**` that is not its own segment is rejected when the workflow is parsed.
+
+After a run, the orchestrator diffs the workspace against the merge base of `HEAD` and against the commit captured before the session, and it includes staged, unstaged, and untracked files. The merge base is the first ref that resolves, in this order: the branch upstream, `origin/HEAD`, `origin/main`, `origin/master`, `main`, `master`. A ref that is the current branch is skipped. When none of those refs exist, committed history has no merge base and only the pre-session commit and the worktree are compared.
+
+A rename counts both the old path and the new path. A symlink counts its own path and, when the target stays inside the repository, that target. A symlink whose target leaves the repository counts as a violation whenever the link path itself is protected, because the check cannot see the bytes the link names. A submodule change counts when any pattern matches the submodule path or could match a file inside it. The post-run check does not follow a symlink out of the repository and does not treat a link as a way to hide a protected path.
+
+When a protected path changed, or the diff cannot be read, the run is recorded as failed with a reason that lists the paths (or the inspection error). The exit does not hand the issue off, does not hop to a next stage, and does not seed auto-merge or any other exit reaction. It parks the issue and applies `escalation_label`, which defaults to `needs-human`. The park holds the issue out of dispatch until a person releases it. The policy is copied when the attempt starts, so a reload applies to the next attempt and not to the one already running. A refinement session is not checked. A run that never received a workspace path is not checked, because it has no tree to compare. A workspace that is not a Git work tree fails closed and parks.
+
+`sortie guard pre-push` is an optional advisory check for a Git `pre-push` hook. It loads the workflow, reads the hook's standard input, and exits 1 when a commit being pushed touches a protected path. It exits 0 when protected paths are not configured or the push does not touch one. Deleting a ref is skipped. A new remote ref is compared with the same merge-base search, and a missing base fails the hook rather than treating the push as clean. The hook does not inspect the worktree, only the commits being pushed. Installing it is optional. Skipping it, or not installing it, does not weaken the post-run check.
+
+```sh
+sortie guard pre-push --workflow /path/to/WORKFLOW.md
+```
+
+`--repo` selects the repository to inspect and defaults to the working directory, which is where Git runs the hook.
+
+**Validation.** `guardrails` must be a map. `protected_paths` must be a list of strings that pass the glob rules above. `escalation_label`, when set, must be a non-empty string. Any other key under `guardrails` is an error. There is no environment override and no `$VAR` indirection: the list is literal text from the workflow file.
+
+---
+
 ## 3. Environment Variable Overrides
 
 Sortie supports a curated set of `SORTIE_*` environment variables that override YAML front matter values. This enables twelve-factor app deployment patterns: operators inject secrets, endpoint URLs, and tuning parameters via environment rather than committing them to a workflow file.
@@ -2327,6 +2362,7 @@ For path fields (`workspace.root`, `db_path`), tilde (`~`) expansion still appli
 | `dispatch.*`                           | No override variables exist; rule definitions and template paths come from WORKFLOW.md |
 | `comment_feed.*`                       | No override variables exist; the feed's configuration comes from WORKFLOW.md |
 | `readiness.*`                          | No override variables exist; the readiness check's configuration comes from WORKFLOW.md |
+| `guardrails.*`                         | No override variable exists. Patterns and the escalation label are literal workflow text, so `$VAR` indirection does not apply. |
 | `self_review.*`                        | Verification commands are security-sensitive privileged configuration that must come from the version-controlled WORKFLOW.md |
 | Extensions (`server`, `worker`, `token_rates`, the rest of `price_table`, etc.) | Extension-defined; would couple core env parsing to extensions. `price_table.fetch` is the one extension field with an override, `SORTIE_PRICE_TABLE_FETCH` |
 | `logging.level` (via extensions)       | Resolved from `--log-level` flag; not part of typed config layer |
@@ -6194,6 +6230,7 @@ Sortie watches `WORKFLOW.md` for filesystem changes and automatically re-reads a
 | `notifications` (events Sortie produces) | The next event. Sortie routes each event against the configuration in force when it decides to send it, so a change to `events` or to a destination applies to the next event and never to one already routed. A reload whose destinations for these events cannot be built, such as an unknown `kind` or a required secret that resolved to an empty string, is rejected and the previous configuration stays in force. The `escalation: comment` of a reaction other than `ci_failure` keeps the value read at startup. |
 | `comment_feed.*`                       | Future worker attempts, not in-flight sessions. A run reads the block once, when it starts, so a reload applies to runs that start after it. |
 | `readiness.*`                          | The next dispatch. The poll tick and the retry timer read the block when they are about to start a run. |
+| `guardrails.*`                         | Future worker attempts, not in-flight sessions. The attempt copies the block when it starts, and the post-run check uses that copy. |
 | `server.port`                          | **No effect** — requires restart.                                                              |
 | `server.host`                          | **No effect** — requires restart.                                                              |
 | `logging.level`                        | **No effect** — requires restart.                                                              |
@@ -6430,6 +6467,12 @@ These errors are raised during typed config construction from the parsed front m
 | `config: tracker.no_change_state: "<val>" must equal tracker.handoff_state or name a member of tracker.terminal_states` | `no_change_state` is neither `handoff_state` nor a member of the `terminal_states` written in front matter. | Set `no_change_state` to the same value as `handoff_state`, or to one of the states listed in `terminal_states`.                     |
 | `config: tracker.handoff_evidence: expected string, got <type>`                 | `handoff_evidence` is not a string (e.g., integer, boolean, list).       | Ensure the value is a string, quoted if necessary.                                                                                   |
 | `config: tracker.handoff_evidence: must be one of observed, strict, or off`     | `handoff_evidence` is set to a value outside the closed set.             | Use `observed`, `strict`, or `off`. Omit the field to keep the default `observed`.                                                   |
+| `config: guardrails: expected a map, got <shape>`                                | `guardrails` is not a map.                                    | Write the protected-path list under a `guardrails` map, or omit the key.                                                            |
+| `config: guardrails.<key>: unknown key`                                          | `guardrails` contains a key other than `protected_paths` or `escalation_label`. | Remove the key.                                                                                                          |
+| `config: guardrails.protected_paths: expected list, got <type>`                  | `protected_paths` is not a list.                              | Write a list of glob patterns, or omit the key.                                                                                     |
+| `config: guardrails.protected_paths[<i>]: <reason>`                              | Pattern `<i>` is empty, absolute, contains `..` or a backslash, or is not a valid glob. | Use a repository-relative pattern such as `.github/workflows/**`.                                              |
+| `config: guardrails.escalation_label: expected a string, got <shape>`            | `escalation_label` is not a string.                           | Quote the label, or omit the key to use `needs-human`.                                                                               |
+| `config: guardrails.escalation_label: must not be empty`                         | `escalation_label` is empty or only white space.              | Name a label, or omit the key.                                                                                                       |
 | `config: tracker.in_progress_state: expected string, got <type>`                    | `in_progress_state` is not a string (e.g., integer, boolean, list).          | Ensure the value is a string, quoted if necessary.                                                                                   |
 | `config: tracker.in_progress_state: must not be empty`                              | `in_progress_state` is set to an explicit empty string.                      | Provide a valid state name, or omit the field entirely to disable dispatch-time transitions.                                         |
 | `config: tracker.in_progress_state: resolved to empty (check environment variable)` | `$VAR` reference resolved to an empty string (variable unset or empty).      | Set the referenced environment variable to a valid state name.                                                                       |
@@ -6598,6 +6641,8 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `readiness.gate.refine_agent.prompt`    | string           | _(empty)_                    | _(none)_                                        | Inline template text, or a path relative to the workflow file; empty uses the built-in prompt |
 | `readiness.gate.refine_agent.max_turns` | integer          | _(empty)_                    | _(none)_                                        | Turn limit of that session; required and greater than 0 when the gate is enabled |
 | `readiness.gate.refine_agent.max_cost_usd` | number        | _(empty)_                    | _(none)_                                        | Money budget of that session; required and greater than 0 when the gate is enabled |
+| `guardrails.protected_paths`            | `[string]`       | _(absent)_                   | _(none)_                                        | Repository-relative globs. Empty disables the post-run check. `*`, `?`, and `**` as described in [§2.14](#214-guardrails-protected-paths) |
+| `guardrails.escalation_label`           | string           | `needs-human`                | _(none)_                                        | Tracker label applied when a protected path changed. An omitted label uses `needs-human` |
 | **Extensions**                          |                  |                              |                                          |                                                                                        |
 | `server.port`                           | integer          | `7678`                       | —                                        | CLI `--port` overrides; `0` disables server                                    |
 | `server.host`                           | string (IP)      | `127.0.0.1`                  | —                                        | CLI `--host` overrides                                                         |
