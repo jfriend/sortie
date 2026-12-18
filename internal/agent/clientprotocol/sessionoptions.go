@@ -288,6 +288,28 @@ func modelFailure(model, optionID string, reason agentcore.NotAppliedReason, det
 	}
 }
 
+// resolveModelOptionValue maps the configured model to the offered opaque value
+// it names. A configured model the option offers verbatim is kept as written.
+// Otherwise a configured "<provider>/<model>" names an offered value that is a
+// JSON array of exactly two non-empty strings, the provider and the model, as
+// some runtimes encode model values. When nothing matches, the configured model
+// is returned unchanged, so the set reports it as not offered.
+func resolveModelOptionValue(configured string, offered []string) string {
+	if slices.Contains(offered, configured) {
+		return configured
+	}
+	for _, value := range offered {
+		var pair []string
+		if json.Unmarshal([]byte(value), &pair) != nil || len(pair) != 2 || pair[0] == "" || pair[1] == "" {
+			continue
+		}
+		if pair[0]+"/"+pair[1] == configured {
+			return value
+		}
+	}
+	return configured
+}
+
 // applyModel sets the configured model on the session's model option and
 // returns the option list in force afterwards. A model the session does not
 // confirm fails the start, because a run that silently uses another model
@@ -315,15 +337,16 @@ func applyModel(ctx context.Context, state *sessionState, logger *slog.Logger, s
 
 	// No fallback list: an answer without its own list must not pass on the
 	// opening list, which may already show the configured model as current.
+	value := resolveModelOptionValue(model, offeredValues(target))
 	var failure *domain.AgentError
-	updated, err := setSessionOption(ctx, state, sessionID, target, model, nil, func(reason agentcore.NotAppliedReason, detail ...slog.Attr) {
+	updated, err := setSessionOption(ctx, state, sessionID, target, value, nil, func(reason agentcore.NotAppliedReason, detail ...slog.Attr) {
 		failure = modelFailure(model, string(target.ID), reason, detail)
 	})
 	if err != nil {
 		return current, err
 	}
 	if failure == nil {
-		failure = unconfirmedModel(model, target.ID, updated)
+		failure = unconfirmedModel(model, value, target.ID, updated)
 	}
 	if failure != nil {
 		return current, failure
@@ -334,10 +357,12 @@ func applyModel(ctx context.Context, state *sessionState, logger *slog.Logger, s
 // unconfirmedModel fails a set the answer does not confirm: an answer that
 // lists no model option under the target's id, or lists it at another value,
 // leaves the model that runs unknown.
-func unconfirmedModel(model string, optionID sessionConfigId, updated []sessionConfigOption) *domain.AgentError {
+// value is the offered opaque value the configured model resolved to, which the
+// answer must report as current.
+func unconfirmedModel(model, value string, optionID sessionConfigId, updated []sessionConfigOption) *domain.AgentError {
 	for _, listed := range selectOptions(updated) {
 		if listed.ID == optionID {
-			if string(listed.CurrentValue) == model {
+			if string(listed.CurrentValue) == value {
 				return nil
 			}
 			return modelFailure(model, string(optionID), agentcore.NotAppliedOtherValue, []slog.Attr{slog.String("current", string(listed.CurrentValue))})
