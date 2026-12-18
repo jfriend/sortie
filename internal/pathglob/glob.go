@@ -28,14 +28,14 @@ func Validate(pattern string) error {
 	}
 	cleaned := path.Clean(pattern)
 	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return fmt.Errorf("must not contain ..")
+		return fmt.Errorf("must not contain a .. segment")
 	}
-	for _, seg := range strings.Split(pattern, "/") {
+	for seg := range strings.SplitSeq(pattern, "/") {
 		if seg == "" {
 			return fmt.Errorf("must not contain an empty path segment")
 		}
 		if seg == ".." {
-			return fmt.Errorf("must not contain ..")
+			return fmt.Errorf("must not contain a .. segment")
 		}
 		if strings.Contains(seg, "**") && seg != "**" {
 			return fmt.Errorf("** must be a whole path segment")
@@ -112,7 +112,7 @@ func CoversPrefix(pattern, prefix string) bool {
 
 func literalPrefix(pattern string) string {
 	var parts []string
-	for _, seg := range strings.Split(pattern, "/") {
+	for seg := range strings.SplitSeq(pattern, "/") {
 		if strings.ContainsAny(seg, "*?[") {
 			break
 		}

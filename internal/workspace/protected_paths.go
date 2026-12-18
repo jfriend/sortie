@@ -280,7 +280,7 @@ func untrackedEntries(ctx context.Context, dir string) ([]diffEntry, error) {
 		return nil, fmt.Errorf("list untracked files: %w", err)
 	}
 	var entries []diffEntry
-	for _, raw := range bytes.Split(out, []byte{0}) {
+	for raw := range bytes.SplitSeq(out, []byte{0}) {
 		if len(raw) == 0 {
 			continue
 		}
@@ -432,16 +432,16 @@ func symlinksInIndex(ctx context.Context, dir string) ([]linkTarget, error) {
 
 func symlinksFromRecords(ctx context.Context, dir string, out []byte, tree bool) ([]linkTarget, error) {
 	var links []linkTarget
-	for _, rec := range bytes.Split(out, []byte{0}) {
+	for rec := range bytes.SplitSeq(out, []byte{0}) {
 		if len(rec) == 0 {
 			continue
 		}
-		tab := bytes.IndexByte(rec, '\t')
-		if tab < 0 {
+		metaPart, pathPart, found := bytes.Cut(rec, []byte("\t"))
+		if !found {
 			return nil, fmt.Errorf("unrecognized git record %q", rec)
 		}
-		meta := strings.Fields(string(rec[:tab]))
-		rel, err := cleanRepoPath(string(rec[tab+1:]))
+		meta := strings.Fields(string(metaPart))
+		rel, err := cleanRepoPath(string(pathPart))
 		if err != nil {
 			return nil, err
 		}
@@ -503,7 +503,7 @@ func untrackedSymlinks(ctx context.Context, dir string) ([]linkTarget, error) {
 		return nil, fmt.Errorf("list untracked files: %w", err)
 	}
 	var links []linkTarget
-	for _, raw := range bytes.Split(out, []byte{0}) {
+	for raw := range bytes.SplitSeq(out, []byte{0}) {
 		if len(raw) == 0 {
 			continue
 		}
