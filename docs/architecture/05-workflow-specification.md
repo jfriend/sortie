@@ -967,7 +967,7 @@ Template input variables:
   - `previous` and `previous_outcome` are frozen with the dispatch selection, so a retry or reaction continuation renders the pair its first dispatch rendered, also after a restart.
 - `park` (object or null)
   - Always present as a key, so a template that references it never fails; null except on turn 1 of the first run after a person releases a park, which a label removal or a state change does.
-  - `reason` (string): `agent_blocked` or `handoff_absence`.
+  - `reason` (string): `agent_blocked`, `handoff_absence`, `protected_path`, or `question_timeout`.
   - `statement` (string): the stop statement of the run the park follows; empty when that run declared none.
   - `parked_at` and `released_at` (strings): RFC 3339 times in UTC, whole seconds.
   - `gesture` (string): `label_removed` or `state_changed`.

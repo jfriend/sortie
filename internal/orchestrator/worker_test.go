@@ -6139,7 +6139,7 @@ func TestRunWorkerAttempt_SessionToolRegistryFunc(t *testing.T) {
 			OnEvent:                func(_ string, _ domain.AgentEvent) {},
 			OnExit:                 ec.onExit,
 			Logger:                 discardLogger(),
-			SessionToolRegistryFunc: func(_ context.Context, _, _ string) (*domain.ToolRegistry, error) {
+			SessionToolRegistryFunc: func(_ context.Context, _, _, _ string) (*domain.ToolRegistry, error) {
 				return fakeAllToolsRegistry(), nil
 			},
 			AgentToolChannelFunc: func(string) bool { return true },
@@ -6201,7 +6201,7 @@ func TestRunWorkerAttempt_SessionToolRegistryFunc(t *testing.T) {
 			OnEvent:                func(_ string, _ domain.AgentEvent) {},
 			OnExit:                 ec.onExit,
 			Logger:                 discardLogger(),
-			SessionToolRegistryFunc: func(_ context.Context, _, _ string) (*domain.ToolRegistry, error) {
+			SessionToolRegistryFunc: func(_ context.Context, _, _, _ string) (*domain.ToolRegistry, error) {
 				return fakeAllToolsRegistry(), nil
 			},
 			AgentToolChannelFunc: func(string) bool { return true },
@@ -6254,7 +6254,7 @@ func TestRunWorkerAttempt_SessionToolRegistryFunc(t *testing.T) {
 			OnEvent:                func(_ string, _ domain.AgentEvent) {},
 			OnExit:                 ec.onExit,
 			Logger:                 discardLogger(),
-			SessionToolRegistryFunc: func(_ context.Context, _, _ string) (*domain.ToolRegistry, error) {
+			SessionToolRegistryFunc: func(_ context.Context, _, _, _ string) (*domain.ToolRegistry, error) {
 				return fakeAllToolsRegistry(), nil
 			},
 			AgentToolChannelFunc: func(string) bool { return true },
@@ -6316,7 +6316,7 @@ func TestRunWorkerAttempt_SessionToolRegistryFunc(t *testing.T) {
 			OnEvent:                func(_ string, _ domain.AgentEvent) {},
 			OnExit:                 ec.onExit,
 			Logger:                 logger,
-			SessionToolRegistryFunc: func(_ context.Context, _, _ string) (*domain.ToolRegistry, error) {
+			SessionToolRegistryFunc: func(_ context.Context, _, _, _ string) (*domain.ToolRegistry, error) {
 				return nil, errors.New("simulated builder failure")
 			},
 			AgentToolChannelFunc: func(string) bool { return true },

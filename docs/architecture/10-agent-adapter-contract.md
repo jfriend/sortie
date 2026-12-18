@@ -156,7 +156,7 @@ Every agent run is unattended: no person is present to grant a permission or ans
 
 Policy requirements:
 
-- Each deployment refuses a permission request rather than granting it, unless the operator of the `agent-client-protocol` kind declares approval, which grants it once under the rule above; a request for human input ends the attempt rather than stalling.
+- Each deployment refuses a permission request rather than granting it, unless the operator of the `agent-client-protocol` kind declares approval, which grants it once under the rule above; a request for human input ends the attempt rather than stalling. That rule is the runtime asking a person. When `questions.enabled` is true, `ask_operator` is a separate wait, bounded by `questions.timeout_ms`, and a timeout parks the issue instead of leaving the run stalled.
 - Approval requests and user-input-required events MUST NOT leave a run stalled indefinitely. A configuration value that would let the agent stop and wait for a person is refused before the run, rather than satisfied when it arrives mid-turn.
 - Where an adapter kind delivers the tool-registry execution channel (§10.4.3) per session and its runtime asks for consent before invoking a tool, a refusal makes the delivered tools uncallable, and the adapter reports that once per session rather than letting the turn end as an ordinary success.
 
@@ -209,6 +209,8 @@ Tools are classified by their dependency profile. The tier determines security p
 
 - `tracker_api` (Section 10.4.5)
 - `notify_operator` (Section 10.4.5)
+
+**Waiting on an operator.** `ask_operator` (Section 10.4.5) writes the `questions` table and waits for an answer. It is registered only when `questions.enabled` is true, and only for the `claude-code` and `agent-client-protocol` kinds.
 
 Future tools follow the same classification.
 
@@ -332,6 +334,32 @@ Result semantics: on success the tool returns `{"success": true, "data": {"deliv
 | `rate_limited` | Every one of the dispatch's `max_per_session` slots is occupied: counted, or held by a call still in flight (Section 9.5.3) |
 | `send_failed` | A backend returned a transport failure, a non-2xx response, or an unparseable response. The message is a redacted category and never echoes the URL, request body, or response body |
 | `backend_unavailable` | No backend could be resolved at execution time (defensive; normal operation gates registration on an entry that receives `agent.message`) |
+
+**`ask_operator`** asks a person a question and waits for the answer. The agent uses it when only a person can decide. The call stays open until an answer is stored, the wait elapses, or the call is cancelled. It does not end the attempt by itself.
+
+Availability: registered only when `questions.enabled` is true and the session's agent kind is `claude-code` or `agent-client-protocol`. Both the tool server and the first-turn advertisement use that kind, so a session is not offered a tool its server will not run. When the questions table is not present yet, or the database cannot be opened, the tool is omitted and the rest of the session tools stay. The tool server does not migrate the database.
+
+The input schema rejects unknown fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `question` | string | Yes | Non-empty question text |
+| `choices` | array of strings | No | Non-empty choices, when the answer is one of a list |
+| `context` | string | No | Extra text the operator needs and the question itself does not carry |
+
+The issue, the dispatch, and the session are taken from the session, not from the input. The question is stored before the wait. An answer written in the same process wakes the call. An answer written by another process is seen on the tool's next read of the row. Only one of answer, expiry, and cancellation is stored.
+
+Stall detection does not count the wait, up to `questions.timeout_ms`. After the call returns, the stall clock resumes from the resolution time. A timeout marks the question expired, returns the timeout result, and the coordinator parks the issue with `questions.needs_input_label` on its next reconciliation tick. The park follows the same label, label-removal, and state-change rules as every other park. Cancelling the call marks the question cancelled and does not park.
+
+On success the tool returns `{"success": true, "data": {"answer": "<text>", "answered_by": "<who>", "question_id": "<id>"}}`. On a domain failure it returns `{"success": false, "error": {"kind": "...", "message": "..."}}` with `error.kind` in the closed set below. The Go error return is reserved for an internal marshal failure.
+
+| `error.kind` | Condition |
+|---|---|
+| `invalid_input` | Input fails schema decode, carries unknown or trailing fields, has an empty question, or has an empty choice |
+| `timeout` | No answer arrived before `questions.timeout_ms` |
+| `cancelled` | The call was cancelled before an answer arrived |
+| `state_unavailable` | The session has no issue id |
+| `query_failed` | The question could not be stored or read |
 
 #### 10.4.6 Tools vs. agent-authored files
 
