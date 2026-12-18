@@ -921,6 +921,23 @@ type AutoMergeReactionConfig struct {
 	EscalationLabel string
 	MaxRetries      int
 	WatchWindowMS   int
+
+	// RequireApprovalForPaths are repository-relative globs. A changed
+	// file that matches one blocks auto-merge until the pull request
+	// carries an approving review.
+	RequireApprovalForPaths []string
+
+	// BlockPaths are repository-relative globs. A changed file that
+	// matches one blocks auto-merge regardless of reviews.
+	BlockPaths []string
+
+	// MaxChangedLines blocks auto-merge when additions plus deletions
+	// exceed it. Zero disables the limit.
+	MaxChangedLines int
+
+	// MaxChangedFiles blocks auto-merge when the number of changed
+	// files exceeds it. Zero disables the limit.
+	MaxChangedFiles int
 }
 
 // MergeConflictReactionData holds merge-conflict-specific fields for a
@@ -3055,6 +3072,10 @@ func BuildAutoMergeReactionConfig(rc config.ReactionConfig) (AutoMergeReactionCo
 		return AutoMergeReactionConfig{}, err
 	}
 	cfg.WatchWindowMS = window
+
+	if err := applyAutoMergeDiffConfig(&cfg, rc.Extra); err != nil {
+		return AutoMergeReactionConfig{}, err
+	}
 
 	return cfg, nil
 }

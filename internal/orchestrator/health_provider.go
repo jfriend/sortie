@@ -34,10 +34,21 @@ func observeRead(ctx context.Context, rec *healthRecord, err error) {
 // checking the token.
 func observeSCM(inner domain.SCMAdapter, rec *healthRecord) domain.SCMAdapter {
 	base := observedSCM{inner: inner, rec: rec}
-	if verifier, ok := inner.(AutoMergeScopeVerifier); ok {
+	verifier, hasVerifier := inner.(AutoMergeScopeVerifier)
+	reader, hasReader := inner.(PRChangedFilesReader)
+	switch {
+	case hasVerifier && hasReader:
+		return observedVerifyingFilesSCM{
+			observedVerifyingSCM: observedVerifyingSCM{observedSCM: base, verifier: verifier},
+			reader:               reader,
+		}
+	case hasVerifier:
 		return observedVerifyingSCM{observedSCM: base, verifier: verifier}
+	case hasReader:
+		return observedFilesSCM{observedSCM: base, reader: reader}
+	default:
+		return base
 	}
-	return base
 }
 
 // observeCI wraps inner so every status read it serves updates rec.
@@ -107,6 +118,32 @@ func (a observedVerifyingSCM) VerifyAutoMergeScopes(ctx context.Context, require
 	scopes, missing, err := a.verifier.VerifyAutoMergeScopes(ctx, requireContents)
 	observeRead(ctx, a.rec, err)
 	return scopes, missing, err
+}
+
+type observedFilesSCM struct {
+	observedSCM
+	reader PRChangedFilesReader
+}
+
+func (a observedFilesSCM) ListChangedFiles(ctx context.Context, prNumber int, owner, repo string) ([]domain.PRChangedFile, error) {
+	files, err := a.reader.ListChangedFiles(ctx, prNumber, owner, repo)
+	observeRead(ctx, a.rec, err)
+	return files, err
+}
+
+// observedVerifyingFilesSCM forwards both optional auto-merge
+// capabilities. Embedding both single-capability wrappers would promote
+// two observedSCM fields, so this type embeds one and copies the other
+// method.
+type observedVerifyingFilesSCM struct {
+	observedVerifyingSCM
+	reader PRChangedFilesReader
+}
+
+func (a observedVerifyingFilesSCM) ListChangedFiles(ctx context.Context, prNumber int, owner, repo string) ([]domain.PRChangedFile, error) {
+	files, err := a.reader.ListChangedFiles(ctx, prNumber, owner, repo)
+	observeRead(ctx, a.rec, err)
+	return files, err
 }
 
 type observedCI struct {

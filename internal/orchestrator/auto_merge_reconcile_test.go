@@ -1336,3 +1336,283 @@ func (s *scopeVerifierAdapter) VerifyAutoMergeScopes(_ context.Context, _ bool) 
 	}
 	return []string{"repo"}, nil, nil
 }
+
+// changedFilesSCM lists a fixed set of pull request files.
+type changedFilesSCM struct {
+	*controlledSCMAdapter
+	files []domain.PRChangedFile
+	err   error
+	calls int
+}
+
+func (s *changedFilesSCM) ListChangedFiles(context.Context, int, string, string) ([]domain.PRChangedFile, error) {
+	s.calls++
+	if s.err != nil {
+		return nil, s.err
+	}
+	if s.files == nil {
+		return []domain.PRChangedFile{}, nil
+	}
+	return s.files, nil
+}
+
+func diffGateParams(t *testing.T, store *reviewReconcileStore, scm domain.SCMAdapter, tracker *reviewTrackerStub, cfg AutoMergeReactionConfig) (ReconcileParams, *notifierSpy) {
+	t.Helper()
+	slack := &notifierSpy{}
+	params := autoMergeParams(store, scm, tracker)
+	cfg.Escalation = "label"
+	if cfg.EscalationLabel == "" {
+		cfg.EscalationLabel = "needs-human"
+	}
+	params.AutoMergeConfig = cfg
+	params.Router = mustRouter(t, tracker, spyLookup(slack), route.Inputs{Entries: []config.NotificationBackend{
+		subscribe("slack", domain.EventEscalationAutoMerge),
+	}})
+	return params, slack
+}
+
+func diffGateFacts(t *testing.T, slack *notifierSpy) domain.AutoMergeEscalationFacts {
+	t.Helper()
+	sent := slack.notifications()
+	if len(sent) != 1 {
+		t.Fatalf("escalation events = %d, want 1", len(sent))
+	}
+	facts, ok := sent[0].Message.Facts.(domain.AutoMergeEscalationFacts)
+	if !ok {
+		t.Fatalf("facts type = %T, want AutoMergeEscalationFacts", sent[0].Message.Facts)
+	}
+	return facts
+}
+
+func TestReconcileAutoMerge_NoDiffGatesMergesWithoutListing(t *testing.T) {
+	t.Parallel()
+
+	state := stateWithAutoMergePending(t, "AM-NG", 11)
+	scm := &changedFilesSCM{
+		controlledSCMAdapter: &controlledSCMAdapter{},
+		files:                []domain.PRChangedFile{{Path: "secrets/token", Additions: 10000}},
+	}
+	params := autoMergeParams(&reviewReconcileStore{}, scm, nil)
+	var merges int
+	scm.mergePRFn = func(context.Context, int, string, string, domain.MergeStrategy, string, string, string) (domain.MergeResult, error) {
+		merges++
+		return domain.MergeResult{SHA: "merged"}, nil
+	}
+
+	reconcileAutoMerge(state, params, discardLogger(), context.Background(), newAutoMergeMetricsSpy())
+	state.TrackerOpsWg.Wait()
+
+	if merges != 1 {
+		t.Errorf("MergePR calls = %d, want 1", merges)
+	}
+	if scm.calls != 0 {
+		t.Errorf("ListChangedFiles calls = %d, want 0 when no gate is configured", scm.calls)
+	}
+}
+
+func TestReconcileAutoMerge_DiffGates(t *testing.T) {
+	t.Parallel()
+
+	secret := []domain.PRChangedFile{{Path: "secrets/token", Additions: 10, Deletions: 1, ChangeType: "added"}}
+	workflow := []domain.PRChangedFile{{Path: ".github/workflows/ci.yml", Additions: 4, ChangeType: "added"}}
+	wide := []domain.PRChangedFile{
+		{Path: "a.go", Additions: 500},
+		{Path: "b.go", Additions: 400},
+	}
+
+	tests := []struct {
+		name     string
+		files    []domain.PRChangedFile
+		listErr  error
+		reader   bool
+		decision domain.ReviewDecision
+		cfg      AutoMergeReactionConfig
+		wantGate string
+	}{
+		{
+			name:     "block paths",
+			files:    secret,
+			reader:   true,
+			decision: domain.ReviewDecisionApproved,
+			cfg:      AutoMergeReactionConfig{BlockPaths: []string{"secrets/**"}},
+			wantGate: autoMergeGateBlockPaths,
+		},
+		{
+			name:     "line limit",
+			files:    wide,
+			reader:   true,
+			decision: domain.ReviewDecisionApproved,
+			cfg:      AutoMergeReactionConfig{MaxChangedLines: 800},
+			wantGate: autoMergeGateMaxLines,
+		},
+		{
+			name:     "file limit",
+			files:    wide,
+			reader:   true,
+			decision: domain.ReviewDecisionApproved,
+			cfg:      AutoMergeReactionConfig{MaxChangedFiles: 1},
+			wantGate: autoMergeGateMaxFiles,
+		},
+		{
+			name:     "approval required without a review",
+			files:    workflow,
+			reader:   true,
+			decision: domain.ReviewDecisionNotRequired,
+			cfg:      AutoMergeReactionConfig{RequireApprovalForPaths: []string{".github/**"}},
+			wantGate: autoMergeGateRequireApproval,
+		},
+		{
+			name:     "block and size together",
+			files:    []domain.PRChangedFile{{Path: "secrets/token", Additions: 900}},
+			reader:   true,
+			decision: domain.ReviewDecisionApproved,
+			cfg:      AutoMergeReactionConfig{BlockPaths: []string{"secrets/**"}, MaxChangedLines: 800},
+			wantGate: autoMergeGateBlockPaths + "," + autoMergeGateMaxLines,
+		},
+		{
+			name:     "adapter cannot list files",
+			reader:   false,
+			decision: domain.ReviewDecisionApproved,
+			cfg:      AutoMergeReactionConfig{BlockPaths: []string{"secrets/**"}},
+			wantGate: autoMergeGateFilesUnavailable,
+		},
+		{
+			name:     "file list fails",
+			reader:   true,
+			listErr:  &domain.SCMError{Kind: domain.ErrSCMTransport, Message: "connection refused"},
+			decision: domain.ReviewDecisionApproved,
+			cfg:      AutoMergeReactionConfig{MaxChangedFiles: 40},
+			wantGate: autoMergeGateFilesUnavailable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			state := stateWithAutoMergePending(t, "AM-DG", 12)
+			var merges int
+			base := &controlledSCMAdapter{
+				getReviewDecisionFn: func(context.Context, int, string, string) (domain.ReviewDecision, error) {
+					return tt.decision, nil
+				},
+				mergePRFn: func(context.Context, int, string, string, domain.MergeStrategy, string, string, string) (domain.MergeResult, error) {
+					merges++
+					return domain.MergeResult{SHA: "merged"}, nil
+				},
+			}
+			var scm domain.SCMAdapter = base
+			if tt.reader {
+				scm = &changedFilesSCM{controlledSCMAdapter: base, files: tt.files, err: tt.listErr}
+			}
+			tracker := &reviewTrackerStub{}
+			store := &reviewReconcileStore{}
+			params, slack := diffGateParams(t, store, scm, tracker, tt.cfg)
+
+			reconcileAutoMerge(state, params, discardLogger(), context.Background(), newAutoMergeMetricsSpy())
+			state.TrackerOpsWg.Wait()
+
+			if merges != 0 {
+				t.Errorf("MergePR calls = %d, want 0", merges)
+			}
+			rkey := ReactionKey("AM-DG", ReactionKindAutoMerge)
+			entry := assertEscalationBegan(t, state, rkey, EscalationTriggerDiffGate)
+			if !strings.Contains(entry.EscalationSubject, "abc123") || !strings.Contains(entry.EscalationSubject, tt.wantGate) {
+				t.Errorf("EscalationSubject = %q, want head abc123 and gate %q", entry.EscalationSubject, tt.wantGate)
+			}
+			if tracker.addLabelCalled != 1 || len(tracker.labels) != 1 || tracker.labels[0] != "needs-human" {
+				t.Errorf("labels = %v calls = %d, want one needs-human", tracker.labels, tracker.addLabelCalled)
+			}
+			facts := diffGateFacts(t, slack)
+			if facts.Gate != tt.wantGate || facts.PRNumber != 12 || facts.HeadSHA != "abc123" {
+				t.Errorf("facts = %+v, want gate %q on PR 12 at abc123", facts, tt.wantGate)
+			}
+
+			makeDue(t, state, rkey)
+			reconcileAutoMerge(state, params, discardLogger(), context.Background(), newAutoMergeMetricsSpy())
+			state.TrackerOpsWg.Wait()
+			if merges != 0 || tracker.addLabelCalled != 1 {
+				t.Errorf("second pass merges = %d labels = %d, want 0, 1", merges, tracker.addLabelCalled)
+			}
+		})
+	}
+}
+
+func TestReconcileAutoMerge_ApprovalReleasesPathHold(t *testing.T) {
+	t.Parallel()
+
+	state := stateWithAutoMergePending(t, "AM-AP", 13)
+	decision := domain.ReviewDecisionNotRequired
+	var merges int
+	scm := &changedFilesSCM{
+		controlledSCMAdapter: &controlledSCMAdapter{
+			getReviewDecisionFn: func(context.Context, int, string, string) (domain.ReviewDecision, error) {
+				return decision, nil
+			},
+			mergePRFn: func(context.Context, int, string, string, domain.MergeStrategy, string, string, string) (domain.MergeResult, error) {
+				merges++
+				return domain.MergeResult{SHA: "merged"}, nil
+			},
+		},
+		files: []domain.PRChangedFile{{Path: ".github/workflows/ci.yml", Additions: 3}},
+	}
+	tracker := &reviewTrackerStub{}
+	params, _ := diffGateParams(t, &reviewReconcileStore{}, scm, tracker, AutoMergeReactionConfig{
+		RequireApprovalForPaths: []string{".github/**"},
+		Strategy:                domain.StrategySquash,
+		RequireCI:               true,
+		PollIntervalMS:          60000,
+		MaxRetries:              5,
+	})
+
+	reconcileAutoMerge(state, params, discardLogger(), context.Background(), newAutoMergeMetricsSpy())
+	state.TrackerOpsWg.Wait()
+	rkey := ReactionKey("AM-AP", ReactionKindAutoMerge)
+	assertEscalationBegan(t, state, rkey, EscalationTriggerDiffGate)
+	if merges != 0 {
+		t.Fatalf("MergePR calls = %d, want 0 before approval", merges)
+	}
+
+	decision = domain.ReviewDecisionApproved
+	makeDue(t, state, rkey)
+	metrics := newAutoMergeMetricsSpy()
+	reconcileAutoMerge(state, params, discardLogger(), context.Background(), metrics)
+	state.TrackerOpsWg.Wait()
+
+	if merges != 1 || metrics.autoMerge["merged"] != 1 {
+		t.Errorf("after approval merges = %d metric = %d, want 1, 1", merges, metrics.autoMerge["merged"])
+	}
+	if _, ok := state.PendingReactions[rkey]; ok {
+		t.Error("pending entry remains after the approval released the hold")
+	}
+}
+
+func TestReconcileAutoMerge_BlockPathsIgnoresApproval(t *testing.T) {
+	t.Parallel()
+
+	state := stateWithAutoMergePending(t, "AM-BK", 14)
+	var merges int
+	scm := &changedFilesSCM{
+		controlledSCMAdapter: &controlledSCMAdapter{
+			mergePRFn: func(context.Context, int, string, string, domain.MergeStrategy, string, string, string) (domain.MergeResult, error) {
+				merges++
+				return domain.MergeResult{}, nil
+			},
+		},
+		files: []domain.PRChangedFile{{Path: "secrets/token", PreviousPath: "src/old.go", ChangeType: "renamed"}},
+	}
+	params, slack := diffGateParams(t, &reviewReconcileStore{}, scm, &reviewTrackerStub{}, AutoMergeReactionConfig{
+		BlockPaths: []string{"secrets/**"},
+	})
+
+	reconcileAutoMerge(state, params, discardLogger(), context.Background(), newAutoMergeMetricsSpy())
+	state.TrackerOpsWg.Wait()
+
+	if merges != 0 {
+		t.Errorf("MergePR calls = %d, want 0", merges)
+	}
+	facts := diffGateFacts(t, slack)
+	if facts.Gate != autoMergeGateBlockPaths || len(facts.Paths) != 1 || facts.Paths[0] != "secrets/token" {
+		t.Errorf("facts = %+v, want block_paths on secrets/token", facts)
+	}
+}

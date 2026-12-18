@@ -863,6 +863,10 @@ Additional fields (via Extra):
 | `delete_branch`    | boolean | `true`   | Requires restart | When `true`, the PR head branch is deleted after a successful merge. Failure to delete does not roll back the merge. |
 | `poll_interval_ms` | integer | `60000`  | Requires restart | Polling interval for the precondition state machine. Minimum: `30000` (30 sec).                           |
 | `watch_window_ms`  | integer | `1800000` | Requires restart | Bounds a pending entry's age, measured from the entry's creation. `0` removes the bound. Must be non-negative and must not exceed `9223372036854`. |
+| `require_approval_for_paths` | list of strings | _(empty)_ | Requires restart | Repository-relative globs. A changed file that matches blocks auto-merge until the pull request has an approving review. Empty disables the gate. |
+| `block_paths` | list of strings | _(empty)_ | Requires restart | Repository-relative globs. A changed file that matches, including a rename's previous path, blocks auto-merge regardless of reviews. Empty disables the gate. |
+| `max_changed_lines` | integer | `0` | Requires restart | Blocks auto-merge when additions plus deletions exceed this value. `0` disables the limit. |
+| `max_changed_files` | integer | `0` | Requires restart | Blocks auto-merge when the number of changed files exceeds this value. `0` disables the limit. |
 
 For a GitLab provider, `require_ci` reads the head pipeline the platform reports for the PR rather than a fetched check-run list, with one exception. A head pipeline the platform reports as `skipped` satisfies the gate, because that status is non-failing. A head pipeline the platform reports as `manual` is the exception, and the one case that costs a second request. GitLab reports `manual` both for a pipeline whose only remaining work is a manual job and for one that already carries a failed job beside it, so `require_ci` reads the commit statuses GitLab records for that pipeline and applies to them the same rule it applies to every other check. An untriggered manual job is not a failure, so a manual pipeline carrying no failed job satisfies the gate even though that job has not run; one carrying a failed job does not; one whose manual gate still holds later jobs at not-yet-started defers until they run. A project's "Pipelines must succeed" setting is the control that holds a merge on a pipeline that did not succeed.
 
@@ -878,7 +882,9 @@ For a GitLab provider one scope covers the whole API. `api` grants complete read
 
 **Cross-kind isolation:** Auto-merge success and failure cleanup scope mutation to the `merge` kind only. CI failure and review comment continuations on the same issue are unaffected by a successful merge or by escalation.
 
-**Escalation:** When `max_retries` is exhausted, or the forge refuses the merge call with an authentication or payload error, the orchestrator applies the configured escalation (`label`, `comment`, or `none`) and keeps the pending merge entry in the escalated state: it makes no further merge call, and the escalation ends on the facts under Escalation recurrence. Other reaction kinds on the same issue are preserved.
+**Diff and path gates:** `require_approval_for_paths`, `block_paths`, `max_changed_lines`, and `max_changed_files` are judged after the review and CI preconditions pass and before the merge call. A matching `block_paths` glob, a diff larger than a configured limit, or a matching `require_approval_for_paths` glob without an approving review blocks the merge, applies the configured escalation, and emits `escalation.auto_merge` naming the gate. An approving review releases a path-approval hold on a later pass. A `block_paths` match is not released by approval. When any of those gates is set and the adapter cannot list changed files, auto-merge fails closed and routes the issue for review. When none is set, the file list is not read and auto-merge behaves as before.
+
+**Escalation:** When `max_retries` is exhausted, the forge refuses the merge call with an authentication or payload error, or a diff gate blocks the merge, the orchestrator applies the configured escalation (`label`, `comment`, or `none`) and keeps the pending merge entry in the escalated state. A budget or refused escalation makes no further merge call and ends on the facts under Escalation recurrence. A diff-gate escalation is re-checked on each pass and ends when the gates no longer trip, which may then merge. Other reaction kinds on the same issue are preserved.
 
 **Success comment:** after a merge the orchestrator emits the `auto_merge.merged` event. The issue receives its comment when a `tracker_comment` entry in [`notifications`](#211-notifications-operator-notification-backends) lists `auto_merge.merged`. While the workflow has a tracker and no `tracker_comment` entry, the comment keeps posting without any entry and draws a deprecation warning; adding an entry that omits `auto_merge.merged` stops it.
 
@@ -1085,6 +1091,8 @@ reactions:
 - `strategy` for `auto_merge` must be `"merge"`, `"squash"`, or `"rebase"`.
 - `require_ci` and `delete_branch` for `auto_merge` must be boolean.
 - `poll_interval_ms` must be >= `30000` for `auto_merge`.
+- `require_approval_for_paths` and `block_paths` for `auto_merge` must be lists of repository-relative globs. An invalid glob is rejected with the field path.
+- `max_changed_lines` and `max_changed_files` for `auto_merge` must be non-negative. `0` disables the limit. A negative value is rejected with the field path.
 - `poll_interval_ms` must be >= `30000` for `bot_review`.
 - `max_continuation_turns` must be positive for `bot_review`.
 - `bot_usernames` for `bot_review` must be a list of strings.

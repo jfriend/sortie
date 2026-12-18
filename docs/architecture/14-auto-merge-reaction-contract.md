@@ -51,7 +51,7 @@ The loop drops an entry whose age, measured from the entry's creation, exceeds t
 
 The loop also drops an entry whose `GetMergeability` read reports the pull request already merged, whatever its mergeability: a pull request a person or a forge merged first reads `unknown` on some forges, and without this drop the merge call would never run and the entry would live until its watch window ends, or without end under `0`. The drop records the merged outcome with the `merge` path (Section 4.1.8), deletes the `merge`-kind attempt counter and fingerprint, and logs at INFO. It performs no escalation, emits no `auto_merge.merged` event, and deletes no branch.
 
-An entry whose escalation stands is spared by both the window and the token-scope preflight drop (§11C.9). Each due pass still reads the pull request for it, also after the preflight failed: a merged read ends the escalation and drops the entry as the drop above does, and a closed or missing pull request ends the escalation and drops the entry and its attempt counter. No other read changes the entry, and the pass makes no merge call.
+An entry whose escalation stands is spared by both the window and the token-scope preflight drop (§11C.9). Each due pass still reads the pull request for it, also after the preflight failed: a merged read ends the escalation and drops the entry as the drop above does, and a closed or missing pull request ends the escalation and drops the entry and its attempt counter. A `diff_gate` escalation is the exception: the pass keeps judging the gates and may merge in the same pass that finds them clear (§11C.12). Every other standing escalation makes no merge call, and no other read changes the entry.
 
 There is an intentional asymmetry between the YAML configuration key and the runtime kind value. The YAML key the operator sets in `WORKFLOW.md` is `reactions.auto_merge`. The runtime and persisted kind value used in `pending_reactions` map keys and in the `reaction_fingerprints` table's `kind` column is `"merge"`, not `"auto_merge"`. A reader who only sees the YAML key would expect the runtime kind to be `auto_merge`; it is `merge`.
 
@@ -69,7 +69,10 @@ The auto-merge reconcile loop evaluates the merge preconditions reported by `Get
 | Pending | `Mergeability` not in (`clean`, `unstable`) | Pending | Re-enqueue with poll interval. |
 | Pending | `ReviewDecision != APPROVED` and `!= NOT_REQUIRED` | Pending | Re-enqueue with poll interval. |
 | Pending | `require_ci == true` and `CI` is neither `success` nor the empty no-checks value | Pending | Re-enqueue with poll interval. |
-| Pending | All preconditions satisfied (`Mergeability` in (`clean`, `unstable`); `!Draft`; review and CI satisfied) | Merging | Call `SCMAdapter.MergePR`. |
+| Pending | All preconditions satisfied (`Mergeability` in (`clean`, `unstable`); `!Draft`; review and CI satisfied) and a configured diff gate trips, or the changed-file list cannot be read while a diff gate is configured | Escalated | Do not call `MergePR`. Escalate with trigger `diff_gate` (§11C.12). |
+| Pending | All preconditions satisfied and no diff gate trips | Merging | Call `SCMAdapter.MergePR`. |
+| Escalated (`diff_gate`) | The gates no longer trip | Merging | End the escalation and continue the pass, which may call `MergePR`. |
+| Escalated (`diff_gate`) | A gate still trips, or the file list still cannot be read | Escalated | Re-enqueue with the poll interval. Apply no second action while the subject is unchanged. |
 | Merging | Merge succeeded | Done | Record the merged outcome (Section 4.1.8); emit the `auto_merge.merged` event, whose body is the merge-success comment, to its subscribers (§11C.6); delete branch when `delete_branch == true`; clear fingerprint; increment `sortie_reactions_auto_merge_total{result="merged"}`. |
 | Merging | `ErrSCMConflict` ("already merged") | Done | Treat as idempotent success; same actions as merge succeeded. |
 | Merging | `ErrSCMConflict` (head SHA mismatch) | Pending | Re-enqueue with poll interval; next tick refreshes fingerprint. |
@@ -91,7 +94,7 @@ The count-based escalation check guards the comparison with `MaxRetries > 0`: th
 
 A configured `MaxRetries` of `0` disables count-based escalation rather than triggering it on the first attempt: the `> 0` guard keeps the comparison false no matter how large `reaction_attempts[issue_id:merge]` grows, so a `merge`-kind entry with no retry budget keeps retrying transient failures instead of escalating on them. This is the opposite of the sibling merge-conflict reaction, whose comparison (`attempts > MaxRetries`, §11E.5) carries no such guard, so a merge-conflict `MaxRetries` of `0` escalates on the first conflict detection (§11E.8). The same `0` literal therefore carries two incompatible meanings across these two adjacent `WORKFLOW.md` configuration blocks. An `ErrSCMAuth` or `ErrSCMPayload` failure still escalates immediately regardless of the configured `MaxRetries`, including when it is `0`.
 
-Every escalation emits the `escalation.auto_merge` event (Section 10.4.7) under every posture, in a detached goroutine with a 30-second timeout. The event body is a plain-text message identifying the PR number, the retry count, and that manual merge is required. Three escalation postures are available, set by the operator in `WORKFLOW.md`:
+Every escalation emits the `escalation.auto_merge` event (Section 10.4.7) under every posture, in a detached goroutine with a 30-second timeout. The event body is a plain-text message identifying the PR number, the retry count, and that manual merge is required. A `diff_gate` body names the gates, the matching paths, and, when the file list was read, the file and line counts, instead of the retry count. Three escalation postures are available, set by the operator in `WORKFLOW.md`:
 
 - `label`: applies the `needs-human` label to the tracker issue via `TrackerAdapter.AddLabel`. This is the default posture, and it is the posture an omitted `escalation` resolves to. The event reaches only destinations that subscribe to `escalation.auto_merge`, so the issue receives no comment unless a `tracker_comment` entry lists it.
 - `comment` (deprecated): applies no label; the `tracker_comment` destination receives the event through a subscription Sortie synthesizes from this value. The comment keeps posting and a deprecation advisory names the replacement: `escalation: none` plus `escalation.auto_merge` in the events of a `tracker_comment` entry (Section 5.3.10).
@@ -99,14 +102,15 @@ Every escalation emits the `escalation.auto_merge` event (Section 10.4.7) under 
 
 The merge-success comment is the `auto_merge.merged` event (§11C.5): a `tracker_comment` entry that lists it posts the comment, and a configuration with no `tracker_comment` entry keeps posting it through an implicit subscription that draws a deprecation advisory. A `tracker_comment` entry that omits `auto_merge.merged` posts no merge-success comment.
 
-Neither posture writes to the reaction attempt state. The escalation records on the `merge`-kind pending entry its time, its trigger, and its subject, and stores that record. The trigger is `budget_exhausted` for the count check and `refused` for `ErrSCMAuth` or `ErrSCMPayload`. The subject is the merge fingerprint (§11C.7) of the call that escalated, and empty for the count check. The configured action applies when the stored subject differs from this one or this one is empty, so one fingerprint gets one action however often its escalation ends and begins again. The `reaction_fingerprints` row is removed, the entry stays pending, and the `reaction_attempts[issue_id:merge]` counter stays in place.
+Neither posture writes to the reaction attempt state. The escalation records on the `merge`-kind pending entry its time, its trigger, and its subject, and stores that record. The trigger is `budget_exhausted` for the count check, `refused` for `ErrSCMAuth` or `ErrSCMPayload`, and `diff_gate` for a diff or path gate (§11C.12). The subject is the merge fingerprint (§11C.7) of the call that escalated, empty for the count check, and the head SHA plus the tripped gate names for `diff_gate`. The configured action applies when the stored subject differs from this one or this one is empty, so one fingerprint gets one action however often its escalation ends and begins again. The `reaction_fingerprints` row is removed, the entry stays pending, and the `reaction_attempts[issue_id:merge]` counter stays in place.
 
-What makes escalation terminal is a fact that ends it, and the escalation stands until one holds. The orchestrator stores the escalation, so it survives a restart with its time, trigger, subject, and counter (Section 14.3). While it stands, the entry makes no merge call, applies no action, and is never dropped by the watch window (§11C.4) or the token-scope preflight drop (§11C.9). The escalation ends on any of these facts, and on no other:
+What makes escalation terminal is a fact that ends it, and the escalation stands until one holds. The orchestrator stores the escalation, so it survives a restart with its time, trigger, subject, and counter (Section 14.3). While it stands, the entry makes no merge call, applies no action, and is never dropped by the watch window (§11C.4) or the token-scope preflight drop (§11C.9), except that a `diff_gate` escalation is re-judged on each pass and ends in the same pass that finds the gates clear, which may then merge. The escalation ends on any of these facts, and on no other:
 
 - The pull request merges, which the pass records as the merged outcome the drop in §11C.4 records, or the pull request closes, or the pull request is missing (`ErrSCMNotFound`).
 - The tracker issue reaches a terminal state.
 - A person moves the issue out of `tracker.handoff_state`, or releases its park so Sortie runs the issue again, while Sortie does not drive it (Section 8.5 Part B).
 - For a `budget_exhausted` escalation, the ceiling as the pass applies it no longer counts the stored tries as spent. This kind counts a counter as spent only under a ceiling above `0`, so a ceiling of `0`, or a ceiling above the count, ends the escalation.
+- For a `diff_gate` escalation, a later pass finds that no configured gate trips (§11C.12).
 
 The counter leaves with the entry on every one of these exits. Leaving the handoff state deletes it, so an entry re-created after a person's answer no longer starts at the ceiling and escalates on its first tick.
 
@@ -149,7 +153,7 @@ For the full preflight algorithm, see §6.3.
 
 ### 11C.10 Cross-kind isolation
 
-`postAutoMergeSuccess`, `escalateAutoMergeFailure`, and the drop of an entry whose pull request reads merged MUST NOT call any function that modifies state owned by a different reaction kind. Specifically, these paths MUST NOT call:
+`postAutoMergeSuccess`, `escalateAutoMergeFailure`, `blockAutoMergeForDiff`, and the drop of an entry whose pull request reads merged MUST NOT call any function that modifies state owned by a different reaction kind. Specifically, these paths MUST NOT call:
 
 - `CancelRetry`
 - `DeleteRetryEntry`
@@ -161,4 +165,19 @@ A failed auto-merge does NOT invalidate parallel `ci` or `review` reaction conti
 ### 11C.11 Relationship to the merge completion reaction
 
 Both the auto-merge and merge-completion (§11G) reactions observe the merge state of the same pull request through `GetMergeability`, but they act on it independently and neither one performs the other's job. The already-merged disposition in §11C.3 and §11C.5 (a merge rejection the adapter confirmed by re-read to be an already-completed merge, treated as idempotent success) takes the actions of a merge this reaction performed, including the `auto_merge.merged` event and the branch delete when `delete_branch == true`; its cleanup touches only the `merge`-kind pending entry and fingerprint, and it never calls `TrackerAdapter.TransitionIssue`, so it never moves the tracker issue. Closing the tracker issue is the merge-completion reaction's exclusive responsibility, and it runs as an independent reconcile pass that reaches the same conclusion by observing `PRMergeStatus.Merged` on its own polling schedule, whether the merge that satisfied it was performed by this reaction, by a human, or by a forge automation rule.
+
+### 11C.12 Diff and path gates
+
+`reactions.auto_merge` may name diff gates. All four keys are optional. When none is set, auto-merge behaves as it does with no gates. The gates are judged after review and CI are satisfied and before the merge fingerprint is written or `MergePR` is called. They are not rebuilt when `WORKFLOW.md` reloads.
+
+- `require_approval_for_paths`: a list of repository-relative globs, matched by the same rules as `guardrails.protected_paths`. If any changed path matches, auto-merge proceeds only when the review decision is `APPROVED`. `NOT_REQUIRED` does not release the hold.
+- `block_paths`: a list of the same globs. If any changed path matches, auto-merge is blocked regardless of reviews. A rename is judged on both its new path and its previous path.
+- `max_changed_lines`: a non-negative integer. Auto-merge is blocked when additions plus deletions across the file list exceed it. `0` or an omitted key disables the limit. A count equal to the limit does not block.
+- `max_changed_files`: a non-negative integer. Auto-merge is blocked when the number of changed files exceeds it. `0` or an omitted key disables the limit. A count equal to the limit does not block.
+
+An invalid glob or a negative limit fails configuration with an error that names the field path (`reactions.auto_merge.<key>`, and `[i]` for a list element).
+
+The changed-file list comes from the optional `PRChangedFilesReader` capability. The auto-merge path type-asserts the configured `SCMAdapter` the same way it type-asserts `AutoMergeScopeVerifier`. The GitHub adapter implements it by paging the pull request files route. An adapter that does not implement it, or a list call that fails, fails closed when any gate is configured: the pass does not merge, logs the pull request, head SHA, and gate `changed_files_unavailable`, and escalates. A later pass that reads the list and finds no gate tripped ends the hold and may merge.
+
+When a gate trips, the pass logs the pull request, head SHA, gate names, matching paths, and counts, and escalates with trigger `diff_gate`. The subject is the head SHA, a newline, and the gate names in the order `block_paths`, `max_changed_lines`, `max_changed_files`, `require_approval_for_paths`. The escalation event is `escalation.auto_merge`. Its body names the gates, the matching paths, and, when the list was read, the file and line counts. The label is the reaction's `escalation_label` (default `needs-human`) when `escalation` is `label`, which is the posture an omitted `escalation` resolves to. The same subject does not apply the action again. A new head or a different set of gates does. Each pass re-reads the review decision and the file list, so an approval releases a `require_approval_for_paths` hold and a later commit releases a size or `block_paths` hold that the new diff no longer trips. A `block_paths` match is not released by an approval.
 

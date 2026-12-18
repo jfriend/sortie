@@ -159,14 +159,18 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 			continue
 		}
 
-		if pending.escalationStands() {
-			if mergeStatus.Closed {
-				endEscalationAndCounter(ctx, state, params.Store, pending, entryLog)
-				entryLog.Info("auto_merge pr found closed, dropping escalated entry",
-					slog.Int("pr_number", autoMergeData.PRNumber),
-				)
-				continue
-			}
+		if pending.escalationStands() && mergeStatus.Closed {
+			endEscalationAndCounter(ctx, state, params.Store, pending, entryLog)
+			entryLog.Info("auto_merge pr found closed, dropping escalated entry",
+				slog.Int("pr_number", autoMergeData.PRNumber),
+			)
+			continue
+		}
+
+		// A diff-gate hold keeps being judged. A later approval or a
+		// smaller diff ends it on this pass and the merge may proceed.
+		// Every other standing escalation makes no merge call.
+		if pending.escalationStands() && pending.EscalationTrigger != EscalationTriggerDiffGate {
 			pending.PendingRetryAt = now.Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
@@ -260,6 +264,18 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 				slog.Int("pr_number", autoMergeData.PRNumber),
 			)
 			continue
+		}
+
+		if hold, blocked := readAutoMergeDiffHold(ctx, params, autoMergeData, reviewDecision); blocked {
+			blockAutoMergeForDiff(state, params, pending, autoMergeData, hold, mergeStatus.HeadSHA, now, pollInterval, entryLog, ctx, metrics)
+			continue
+		}
+		if pending.escalationStands() && pending.EscalationTrigger == EscalationTriggerDiffGate {
+			endEscalation(ctx, params.Store, pending, entryLog)
+			entryLog.Info("auto_merge diff gate cleared",
+				slog.Int("pr_number", autoMergeData.PRNumber),
+				slog.String("head_sha", mergeStatus.HeadSHA),
+			)
 		}
 
 		fingerprint := buildAutoMergeFingerprint(mergeStatus.HeadSHA, reviewDecision)
