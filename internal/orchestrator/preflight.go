@@ -219,9 +219,9 @@ func ValidateDispatchConfig(params PreflightParams) PreflightResult {
 		}
 	}
 
-	// worker.ssh_hosts is the one configuration key that can produce a
-	// remote session, which launches the remote command line of a kind.
-	remote := len(ParseWorkerConfig(cfg.ExtensionSection("worker"), cfg.ExtensionEnvRefPaths("worker")).SSHHosts) > 0
+	// A remote session, which launches the remote command line of a kind,
+	// comes from worker.ssh_hosts or from a named pool that lists SSH hosts.
+	remote := ParseWorkerConfig(cfg.ExtensionSection("worker"), cfg.ExtensionEnvRefPaths("worker")).ServesRemote()
 
 	// Adapter-specific agent config validation, for every distinct kind
 	// this configuration can reach. A registered kind the configuration

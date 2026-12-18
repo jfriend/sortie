@@ -865,6 +865,10 @@ Additional fields (via Extra):
 | `delete_branch`    | boolean | `true`   | Requires restart | When `true`, the PR head branch is deleted after a successful merge. Failure to delete does not roll back the merge. |
 | `poll_interval_ms` | integer | `60000`  | Requires restart | Polling interval for the precondition state machine. Minimum: `30000` (30 sec).                           |
 | `watch_window_ms`  | integer | `1800000` | Requires restart | Bounds a pending entry's age, measured from the entry's creation. `0` removes the bound. Must be non-negative and must not exceed `9223372036854`. |
+| `require_approval_for_paths` | list of strings | _(empty)_ | Requires restart | Repository-relative globs. A changed file that matches blocks auto-merge until the pull request has an approving review. Empty disables the gate. |
+| `block_paths` | list of strings | _(empty)_ | Requires restart | Repository-relative globs. A changed file that matches, including a rename's previous path, blocks auto-merge regardless of reviews. Empty disables the gate. |
+| `max_changed_lines` | integer | `0` | Requires restart | Blocks auto-merge when additions plus deletions exceed this value. `0` disables the limit. |
+| `max_changed_files` | integer | `0` | Requires restart | Blocks auto-merge when the number of changed files exceeds this value. `0` disables the limit. |
 
 For a GitLab provider, `require_ci` reads the head pipeline the platform reports for the PR rather than a fetched check-run list, with one exception. A head pipeline the platform reports as `skipped` satisfies the gate, because that status is non-failing. A head pipeline the platform reports as `manual` is the exception, and the one case that costs a second request. GitLab reports `manual` both for a pipeline whose only remaining work is a manual job and for one that already carries a failed job beside it, so `require_ci` reads the commit statuses GitLab records for that pipeline and applies to them the same rule it applies to every other check. An untriggered manual job is not a failure, so a manual pipeline carrying no failed job satisfies the gate even though that job has not run; one carrying a failed job does not; one whose manual gate still holds later jobs at not-yet-started defers until they run. A project's "Pipelines must succeed" setting is the control that holds a merge on a pipeline that did not succeed.
 
@@ -880,7 +884,9 @@ For a GitLab provider one scope covers the whole API. `api` grants complete read
 
 **Cross-kind isolation:** Auto-merge success and failure cleanup scope mutation to the `merge` kind only. CI failure and review comment continuations on the same issue are unaffected by a successful merge or by escalation.
 
-**Escalation:** When `max_retries` is exhausted, or the forge refuses the merge call with an authentication or payload error, the orchestrator applies the configured escalation (`label`, `comment`, or `none`) and keeps the pending merge entry in the escalated state: it makes no further merge call, and the escalation ends on the facts under Escalation recurrence. Other reaction kinds on the same issue are preserved.
+**Diff and path gates:** `require_approval_for_paths`, `block_paths`, `max_changed_lines`, and `max_changed_files` are judged after the review and CI preconditions pass and before the merge call. A matching `block_paths` glob, a diff larger than a configured limit, or a matching `require_approval_for_paths` glob without an approving review blocks the merge, applies the configured escalation, and emits `escalation.auto_merge` naming the gate. An approving review releases a path-approval hold on a later pass. A `block_paths` match is not released by approval. When any of those gates is set and the adapter cannot list changed files, auto-merge fails closed and routes the issue for review. When none is set, the file list is not read and auto-merge behaves as before.
+
+**Escalation:** When `max_retries` is exhausted, the forge refuses the merge call with an authentication or payload error, or a diff gate blocks the merge, the orchestrator applies the configured escalation (`label`, `comment`, or `none`) and keeps the pending merge entry in the escalated state. A budget or refused escalation makes no further merge call and ends on the facts under Escalation recurrence. A diff-gate escalation is re-checked on each pass and ends when the gates no longer trip, which may then merge. Other reaction kinds on the same issue are preserved.
 
 **Success comment:** after a merge the orchestrator emits the `auto_merge.merged` event. The issue receives its comment when a `tracker_comment` entry in [`notifications`](#211-notifications-operator-notification-backends) lists `auto_merge.merged`. While the workflow has a tracker and no `tracker_comment` entry, the comment keeps posting without any entry and draws a deprecation warning; adding an entry that omits `auto_merge.merged` stops it.
 
@@ -1087,6 +1093,8 @@ reactions:
 - `strategy` for `auto_merge` must be `"merge"`, `"squash"`, or `"rebase"`.
 - `require_ci` and `delete_branch` for `auto_merge` must be boolean.
 - `poll_interval_ms` must be >= `30000` for `auto_merge`.
+- `require_approval_for_paths` and `block_paths` for `auto_merge` must be lists of repository-relative globs. An invalid glob is rejected with the field path.
+- `max_changed_lines` and `max_changed_files` for `auto_merge` must be non-negative. `0` disables the limit. A negative value is rejected with the field path.
 - `poll_interval_ms` must be >= `30000` for `bot_review`.
 - `max_continuation_turns` must be positive for `bot_review`.
 - `bot_usernames` for `bot_review` must be a list of strings.
@@ -1147,7 +1155,7 @@ dispatch:
 | `rules` | list of rule objects | No | _(none)_ | Dispatch rules. A rule with `stage` is selected by its label first; the other rules are evaluated in YAML order and the first match wins. |
 | `default` | map | No | _(none)_ | Fallback selection when no rule matches. Keys: `agent`, `template`. |
 
-Each rule in `dispatch.rules` is a map with the following keys. A rule must carry at least one of `match`, `stage`, `agent`, `template`, or a settings block; `next`, `max_in_flight_issues`, and `max_open_prs` alone do not count. A key that names a registered agent kind is the rule's settings block; any other key is unrecognized and fails the load.
+Each rule in `dispatch.rules` is a map with the following keys. A rule must carry at least one of `match`, `stage`, `agent`, `template`, or a settings block; `next`, `max_in_flight_issues`, `max_open_prs`, and `worker_pool` alone do not count. A key that names a registered agent kind is the rule's settings block; any other key is unrecognized and fails the load.
 
 | Field | Type | Required | Default | Description |
 | ----- | ---- | -------- | ------- | ----------- |
@@ -1160,6 +1168,7 @@ Each rule in `dispatch.rules` is a map with the following keys. A rule must carr
 | `<kind>` | map | No | _(absent)_ | Settings block named for the agent kind the rule runs: the rule's `agent`, else `dispatch.default.agent`, else `agent.kind`. Holds the keys that kind's top-level block accepts. See [Rule settings blocks](#rule-settings-blocks). |
 | `max_in_flight_issues` | integer | No | unlimited | This rule's cap on entries that carry its name. Does not raise the workflow-wide cap. Requires `name`. |
 | `max_open_prs` | integer | No | unlimited | This rule's cap on tracked pull requests attributed to its name. Requires `name`. |
+| `worker_pool` | string | No | the default pool | Name of a pool under `worker.pools`. Absent uses the pool built from `worker.ssh_hosts`. Requires `name`. An unknown name fails the load. See [Named host pools](#named-host-pools). |
 
 The `match` block accepts only these keys:
 
@@ -3424,7 +3433,7 @@ The `hold` object of a held row and of a between-stages row has these members.
 | `blockers_not_read`                                           | The pass reads the blockers of a limited number of issues in turn and did not reach this one. |
 | `blockers_incomplete`                                         | The tracker declared the blocker list incomplete. |
 | `agent_slots_full`                                            | The global agent slot limit or the limit of the issue's state is taken. |
-| `ssh_hosts_full`                                              | Every SSH host runs as many sessions as its per-host limit allows. |
+| `ssh_hosts_full`                                              | Every SSH host of the candidate's pool runs as many sessions as its per-host limit allows. With no named pool, later candidates are held too. |
 | `daily_spend_ceiling`, `weekly_spend_ceiling`, `monthly_spend_ceiling` | A spend window holds dispatch. |
 | `stage_hop_unconfirmed`                                       | The read that should confirm the issue's stage move failed or did not show the hop's label. |
 | `usage_limit`                                                 | The agent provider refused a session because the account's usage limit is reached, and Sortie starts no session of the issue's agent kind (on that model alone, for a hold with `model_only`) until it resets. |
@@ -3617,8 +3626,14 @@ A session whose `usage_arrival` is `none` contributes nothing to the token total
 | `agent.max_cost_usd` | number or `null` | `agent.max_cost_usd` when positive. `null` means no money ceiling. The same display rule applies against a running row's `budget_usd`. |
 | `agent.max_concurrent_agents` | integer | `agent.max_concurrent_agents`. |
 | `agent.max_concurrent_agents_by_state` | object | The per-state caps, keyed by lowercase state with positive values. `{}` when none. |
-| `worker.ssh_hosts` | array of strings | The configured SSH hosts, each once, in the order written. `[]` in local mode. The launch mode is remote exactly when this list is non-empty, because with hosts configured every dispatch takes one. |
-| `worker.max_concurrent_agents_per_host` | integer or `null` | The per-host cap when hosts are configured and the cap is positive. `null` otherwise. |
+| `worker.ssh_hosts` | array of strings | The configured SSH hosts of the default pool, each once, in the order written. `[]` in local mode. The default pool is remote exactly when this list is non-empty. A rule that names a pool uses that pool instead. |
+| `worker.max_concurrent_agents_per_host` | integer or `null` | The per-host cap of the default pool when its hosts are configured and the cap is positive. `null` otherwise. |
+| `worker.pools` | array of objects or absent | Named host pools, in name order. Omitted when `worker.pools` is not configured. |
+| `worker.pools[].name` | string | The pool name. |
+| `worker.pools[].local` | boolean | `true` when the pool runs on the orchestrator host. |
+| `worker.pools[].ssh_hosts` | array of strings or absent | The pool's hosts, each once, in the order written. Omitted for a local pool. |
+| `worker.pools[].max_concurrent_per_host` | integer or absent | The pool's per-host cap when it is positive. Omitted otherwise. |
+| `dispatch.rules[].worker_pool` | string or absent | The pool the rule names. Omitted when the rule uses the default pool. |
 | `dispatch.rules` | array of objects | The dispatch rules in configuration order, which is the order match rules are tried; a rule selected by its stage label is chosen ahead of them. `[]` when there are none. |
 | `dispatch.rules[].name` | string or absent | The rule's name. Omitted when it has none. |
 | `dispatch.rules[].selected_by` | string | `stage` for a rule that carries a stage label, `catch_all` for a rule with no `match` block, and `match` otherwise. |
@@ -5201,7 +5216,7 @@ The endpoint uses a dedicated `prometheus.Registry` (not the Go default global) 
 | `sortie_poll_duration_seconds`                  | Histogram | —                           | Wall-clock time per poll cycle.                                |
 | `sortie_worker_duration_seconds`                | Histogram | `exit_type`                 | Worker session wall-clock time.                                |
 | `sortie_build_info`                             | Gauge     | `version`, `go_version`     | Always `1`; carries build metadata as labels.                  |
-| `sortie_ssh_host_usage`                         | Gauge     | `host`                      | Current session count per SSH host.                            |
+| `sortie_ssh_host_usage`                         | Gauge     | `host`                      | Current session count per SSH host, including hosts of named pools. A host listed in more than one pool is the sum. |
 | `sortie_budget_exhaustions_total`               | Counter   | `reason`                    | Issue entries into the per-issue budget-exhausted set (`money_budget`, `token_budget`, `session_budget`). |
 | `sortie_budget_exhausted_issues`                | Gauge     | `reason`                    | Issues currently held out of dispatch by a per-issue budget ceiling.                     |
 
@@ -5249,7 +5264,43 @@ worker:
 
 When `worker.ssh_hosts` is configured, Sortie dispatches agent runs to remote hosts over SSH using the system `ssh` binary. Each dispatch selects the host with the fewest active sessions (least-loaded selection). When a per-host concurrency cap is set, hosts at capacity are skipped. On retry, the previous host is preferred if it still has capacity.
 
-When `worker.ssh_hosts` is absent or empty, all agents run locally on the host where Sortie is started (the default behavior).
+When `worker.ssh_hosts` is absent or empty, agents that use the default pool run locally on the host where Sortie is started (the default behavior).
+
+#### Named host pools
+
+`worker.pools` lets one Sortie process run some rules locally and send others to a different set of SSH hosts. Each entry is a name mapped to either `local: true` or `ssh_hosts`. A rule selects one with `worker_pool`. A rule that omits `worker_pool` uses the default pool, which is `worker.ssh_hosts` exactly as before. Omitting `worker.pools` changes nothing.
+
+```yaml
+worker:
+  ssh_hosts:
+    - build-linux-1
+  pools:
+    local:
+      local: true
+    macos:
+      ssh_hosts:
+        - mac-build-1
+        - mac-build-2
+      max_concurrent_per_host: 2
+dispatch:
+  rules:
+    - name: app-build
+      match:
+        labels: [macos]
+      worker_pool: macos
+    - name: engine
+      match:
+        labels: [engine]
+      worker_pool: local
+```
+
+A pool sets exactly one of `local: true` and `ssh_hosts`. `max_concurrent_per_host` is optional and applies only to that pool; on a local pool it is ignored. Names match `^[a-z][a-z0-9_-]*$`. The name `default` is reserved. `$VAR` and `${VAR}` in a pool host expand at load, the same way they expand in `worker.ssh_hosts`. An unknown `worker_pool`, a pool that sets both or neither, and a bad name fail the load and a reload keeps the previous configuration.
+
+A full pool holds only the issues whose rule names it. Issues on another pool still dispatch. `agent.max_concurrent_agents` still limits the whole process. A retry and a stage hop take the pool of the rule they dispatch on. Turns of one running session stay on the host it acquired.
+
+`worker.ssh_pass_env` and `worker.ssh_disallow_pass_env` apply to every remote pool, not only `worker.ssh_hosts`. `worker.max_concurrent_agents_per_host` applies only to `worker.ssh_hosts`.
+
+When pools are configured, `GET /api/v1/state` adds `worker_pools` with each pool's `used` count and `capacity`. The field is absent when `worker.pools` is omitted. `sortie_ssh_host_usage` counts every remote host, including hosts of named pools.
 
 | Field                                   | Type             | Required | Default                        | Description                                                                                 |
 | --------------------------------------- | ---------------- | -------- | ------------------------------ | ------------------------------------------------------------------------------------------- |
@@ -5258,6 +5309,7 @@ When `worker.ssh_hosts` is absent or empty, all agents run locally on the host w
 | `worker.ssh_strict_host_key_checking`   | string           | No       | `accept-new`                   | OpenSSH `StrictHostKeyChecking` value: `accept-new`, `yes`, or `no`.                       |
 | `worker.ssh_pass_env`                   | list of strings  | No       | _(absent)_                     | Names of environment variables to carry from Sortie's own environment into a remote session. Written literally; an entry given as a `$VAR` reference is ignored. |
 | `worker.ssh_disallow_pass_env`          | list of strings  | No       | _(absent)_                     | Names of environment variables Sortie never carries from its own environment into a remote session. Written literally; an entry given as a `$VAR` reference is ignored. |
+| `worker.pools`                          | map              | No       | _(absent)_                     | Named host pools. Each value sets `local: true` or `ssh_hosts`, and may set `max_concurrent_per_host`. See [Named host pools](#named-host-pools). |
 
 #### SSH Hook Environment
 
@@ -6767,6 +6819,8 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `worker.ssh_strict_host_key_checking`   | string           | `accept-new`                 | —                                        | `accept-new`, `yes`, `no`; dynamic reload                                              |
 | `worker.ssh_pass_env`                   | `[string]`       | _(absent)_                   | —                                        | Names of variables to carry into a remote session; dynamic reload                     |
 | `worker.ssh_disallow_pass_env`          | `[string]`       | _(absent)_                   | —                                        | Names of variables Sortie never carries from its own environment into a remote session; dynamic reload |
+| `worker.pools`                          | map              | _(absent)_                   | —                                        | Named host pools (`local` or `ssh_hosts`); dynamic reload |
+| `dispatch.rules[].worker_pool`          | string           | _(absent)_                   | —                                        | Pool the rule runs on; dynamic reload |
 
 ---
 

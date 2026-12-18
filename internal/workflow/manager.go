@@ -565,6 +565,9 @@ func (m *Manager) loadPipeline(wf Workflow) (config.ServiceConfig, *prompt.Templ
 	if err := config.ValidateNextRequiresHandoff(dispatchCfg, cfg.Tracker.HandoffState); err != nil {
 		return config.ServiceConfig{}, nil, nil, nil, err
 	}
+	if _, err := config.ParseWorkerPools(cfg.ExtensionSection("worker"), dispatchCfg.Rules); err != nil {
+		return config.ServiceConfig{}, nil, nil, nil, err
+	}
 
 	partials, err := loadPartials(dispatchCfg.Partials)
 	if err != nil {

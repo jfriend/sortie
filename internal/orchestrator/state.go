@@ -930,6 +930,23 @@ type AutoMergeReactionConfig struct {
 	EscalationLabel string
 	MaxRetries      int
 	WatchWindowMS   int
+
+	// RequireApprovalForPaths are repository-relative globs. A changed
+	// file that matches one blocks auto-merge until the pull request
+	// carries an approving review.
+	RequireApprovalForPaths []string
+
+	// BlockPaths are repository-relative globs. A changed file that
+	// matches one blocks auto-merge regardless of reviews.
+	BlockPaths []string
+
+	// MaxChangedLines blocks auto-merge when additions plus deletions
+	// exceed it. Zero disables the limit.
+	MaxChangedLines int
+
+	// MaxChangedFiles blocks auto-merge when the number of changed
+	// files exceeds it. Zero disables the limit.
+	MaxChangedFiles int
 }
 
 // MergeConflictReactionData holds merge-conflict-specific fields for a
@@ -1381,6 +1398,11 @@ type State struct {
 	// WIP is the work-in-progress policy copied from dispatch at startup and
 	// on every poll tick. A nil limit is unlimited. Runtime-only.
 	WIP WIPPolicy
+
+	// WorkerPools is named host-pool accounting. Nil when the workflow
+	// names no pools. The event loop replaces the slice; readers must
+	// not mutate it.
+	WorkerPools []WorkerPoolAccount
 
 	// MaxTokens mirrors config.Agent.MaxTokens for the in-flight token
 	// ceiling, refreshed on every poll tick. 0 means unlimited. Written
@@ -2100,6 +2122,10 @@ type RuntimeSnapshotResult struct {
 	// WIP is the work-in-progress usage and limits at capture. Rules is never nil.
 	WIP WIPAccount `json:"wip"`
 
+	// WorkerPools is named host-pool accounting at capture. Omitted when
+	// the workflow names no pools.
+	WorkerPools []WorkerPoolAccount `json:"worker_pools,omitempty"`
+
 	// ActiveOrder maps every issue ID the row lists hold to its order time.
 	// It shares nothing with State.
 	ActiveOrder map[string]time.Time `json:"-"`
@@ -2575,6 +2601,7 @@ func captureSnapshot(state *State) *snapshotCapture {
 	snap.BetweenStages = snapshotBetweenStages(state)
 	snap.Held = snapshotHeld(state)
 	snap.WIP = WIPAccountOf(state)
+	snap.WorkerPools = state.WorkerPools
 	snap.ActiveOrder = activeOrderOf(state)
 
 	c.usageWindows = capturedUsageWindowsOf(state)
@@ -3092,6 +3119,10 @@ func BuildAutoMergeReactionConfig(rc config.ReactionConfig) (AutoMergeReactionCo
 		return AutoMergeReactionConfig{}, err
 	}
 	cfg.WatchWindowMS = window
+
+	if err := applyAutoMergeDiffConfig(&cfg, rc.Extra); err != nil {
+		return AutoMergeReactionConfig{}, err
+	}
 
 	return cfg, nil
 }

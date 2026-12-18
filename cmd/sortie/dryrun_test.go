@@ -329,6 +329,54 @@ func TestRunDryRunSSHHostCapacity(t *testing.T) {
 	assertNoDatabaseFile(t, dir)
 }
 
+// TestRunDryRunNamedPools keeps a local rule eligible while a remote
+// pool's single host is already taken.
+func TestRunDryRunNamedPools(t *testing.T) {
+	t.Parallel()
+
+	cfg := dryRunTestConfig(10)
+	cfg.SetExtensionSection("worker", map[string]any{
+		"pools": map[string]any{
+			"local": map[string]any{"local": true},
+			"macos": map[string]any{
+				"ssh_hosts":               []any{"mac-1"},
+				"max_concurrent_per_host": 1,
+			},
+		},
+	})
+	cfg.SetDispatch(config.DispatchConfig{Rules: []config.DispatchRule{
+		{Name: "engine", WorkerPool: "local", Match: config.DispatchMatch{Labels: []string{"engine"}}},
+		{Name: "app-build", WorkerPool: "macos", Match: config.DispatchMatch{Labels: []string{"macos"}}},
+	}})
+
+	tracker := &dryRunFakeTracker{issues: []domain.Issue{
+		{ID: "1", Identifier: "L-1", Title: "local", State: "To Do", Labels: []string{"engine"}},
+		{ID: "2", Identifier: "M-1", Title: "mac one", State: "To Do", Labels: []string{"macos"}},
+		{ID: "3", Identifier: "M-2", Title: "mac two", State: "To Do", Labels: []string{"macos"}},
+	}}
+
+	var stderr bytes.Buffer
+	code := runDryRun(context.Background(), cfg, discardStdoutLogger(&stderr), tracker, nil, nil)
+	if code != 0 {
+		t.Fatalf("runDryRun = %d, want 0; stderr: %s", code, stderr.String())
+	}
+
+	var localOK, macOK, macHeld int
+	for line := range strings.SplitSeq(stderr.String(), "\n") {
+		switch {
+		case strings.Contains(line, "issue_identifier=L-1") && strings.Contains(line, "would_dispatch=true") && strings.Contains(line, "worker_pool=local"):
+			localOK++
+		case strings.Contains(line, "worker_pool=macos") && strings.Contains(line, "would_dispatch=true") && strings.Contains(line, "ssh_host=mac-1"):
+			macOK++
+		case strings.Contains(line, "worker_pool=macos") && strings.Contains(line, "skip_reason=ssh_hosts_at_capacity"):
+			macHeld++
+		}
+	}
+	if localOK != 1 || macOK != 1 || macHeld != 1 {
+		t.Errorf("local dispatched %d, macos dispatched %d, macos held %d, want 1 1 1; stderr:\n%s", localOK, macOK, macHeld, stderr.String())
+	}
+}
+
 // githubInvalidProjectWorkflow is a minimal GitHub workflow where
 // tracker.project is not in owner/repo format (no slash), used to
 // trigger the tracker.project.format preflight diagnostic.

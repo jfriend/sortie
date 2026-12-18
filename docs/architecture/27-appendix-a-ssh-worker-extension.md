@@ -20,8 +20,8 @@ This appendix describes a common extension profile in which Sortie keeps one cen
 
 - SSH hosts may be treated as a pool for dispatch.
 - Implementations may prefer the previously used host on retries when that host is still available.
-- `worker.max_concurrent_agents_per_host` is an optional shared per-host cap across configured SSH hosts.
-- When all SSH hosts are at capacity, dispatch should wait rather than silently falling back to a different execution mode.
+- `worker.max_concurrent_agents_per_host` is an optional shared per-host cap across the hosts in `worker.ssh_hosts`.
+- When every host of the pool a candidate resolved to is at capacity, dispatch should wait rather than silently falling back to a different execution mode. A full pool holds only candidates that resolve to it when `worker.pools` names at least one pool; with no named pool, a full pool holds this candidate and every later one.
 - Implementations may fail over to another host when the original host is unavailable before work has meaningfully started.
 - Once a run has already produced side effects, a transparent rerun on another host should be treated as a new attempt, not as invisible failover.
 
@@ -37,5 +37,25 @@ This appendix describes a common extension profile in which Sortie keeps one cen
   - Implementations should distinguish host-connectivity/startup failures from in-workspace agent failures so the same ticket is not accidentally re-executed on multiple hosts.
 - Host health and saturation:
   - A dead or overloaded host should reduce available capacity, not cause duplicate execution or an accidental fallback to local work.
+
+### A.4 Named Host Pools
+
+`worker.pools` names additional places a dispatch rule can run, beside the default pool built from `worker.ssh_hosts`. Omitting `worker.pools` leaves dispatch exactly as it is: every rule uses that default pool, local when `worker.ssh_hosts` is empty and remote otherwise.
+
+Each pool is either local or a list of SSH hosts:
+
+- `local: true` runs that rule's agents on the orchestrator host. The pool always has capacity. `max_concurrent_per_host` on a local pool is ignored.
+- `ssh_hosts` is a list of host strings, the same shape as `worker.ssh_hosts`. `$VAR` and `${VAR}` in a host expand when the workflow is loaded, the same way they expand in `worker.ssh_hosts`. An empty host is skipped. Duplicate hosts collapse to the first occurrence.
+- `max_concurrent_per_host` is an optional positive integer. It caps that pool only. Absent means unlimited.
+
+A pool that sets both `local: true` and `ssh_hosts`, or that sets neither, fails the load. A pool name matches `^[a-z][a-z0-9_-]*$`. The name `default` is reserved for the pool built from `worker.ssh_hosts`.
+
+`dispatch.rules[].worker_pool` selects a pool by that name. A rule that omits it uses the default pool. An unknown name fails the load with field path `dispatch.rules[<i>].worker_pool`. The key does not by itself satisfy the requirement that a rule carry `match`, `stage`, `agent`, `template`, or a settings block, and a rule that sets it must have a name.
+
+A retry and a stage hop resolve the pool from the rule of the new dispatch. Continuation turns inside one worker lifetime stay on the host that dispatch acquired. `agent.max_concurrent_agents` and the per-rule work-in-progress limits still apply on top of pool capacity.
+
+`worker.ssh_pass_env` and `worker.ssh_disallow_pass_env` stay workflow-wide. They apply to every remote pool. The startup warning that they have no effect is withheld when any named pool lists a host, even if `worker.ssh_hosts` is empty. `worker.max_concurrent_agents_per_host` still applies only to `worker.ssh_hosts`.
+
+When `worker.pools` is configured, `GET /api/v1/state` includes `worker_pools`: the default pool, each named pool in name order, and any pool removed by a reload that still has a session. Each entry has `name`, `local`, `used`, `capacity` (omitted when the pool is local or the per-host cap is unlimited), and `hosts` (`host`, `used`, `limit`). The field is omitted entirely when `worker.pools` is omitted, so existing responses are unchanged. `sortie_ssh_host_usage{host}` continues to count sessions per host and includes hosts from named pools; a host listed in more than one pool is the sum. Removing a pool does not drop its in-flight sessions: the pool stays until they exit, and the gauge falls to zero.
 - Cleanup and observability:
   - Operators need to know which host owns a run, where its workspace lives, and whether cleanup happened on the right machine.

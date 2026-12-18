@@ -537,6 +537,12 @@ An event no dispatch produced is every escalation event, `auto_merge.merged`, an
 | `escalation.merge_conflicts`, case `triage` | `pr_number` | int | The pull request |
 | `escalation.auto_merge` | `pr_number` | int | The pull request |
 | | `turns` | int | Merge tries made |
+| | `gate` | string | Diff gates that blocked the merge, comma-separated, empty for a budget or refused escalation |
+| | `paths` | list of string | Changed paths that matched a path gate; empty when none |
+| | `head_sha` | string | Pull request head the gate judged; empty when the escalation is not a diff gate |
+| | `changed_lines` | int | Additions plus deletions; meaningful when `diff_read` is true |
+| | `changed_files` | int | Number of changed files; meaningful when `diff_read` is true |
+| | `diff_read` | bool | True when the file list was read |
 | `escalation.merge_completion`, case `transition_failed` | `owner`, `repo` | string | The repository |
 | | `pr_number` | int | The pull request |
 | | `target_state` | string | The tracker state the transition targeted |

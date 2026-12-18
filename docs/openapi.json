@@ -6424,6 +6424,9 @@
           },
           "usage_arrival": {
             "type": "string"
+          },
+          "worker_pool": {
+            "type": "string"
           }
         },
         "required": [
@@ -6514,6 +6517,12 @@
               }
             ]
           },
+          "pools": {
+            "items": {
+              "$ref": "#/components/schemas/ShapeWorkerPool"
+            },
+            "type": "array"
+          },
           "ssh_hosts": {
             "anyOf": [
               {
@@ -6531,6 +6540,30 @@
         "required": [
           "ssh_hosts",
           "max_concurrent_agents_per_host"
+        ],
+        "type": "object"
+      },
+      "ShapeWorkerPool": {
+        "properties": {
+          "local": {
+            "type": "boolean"
+          },
+          "max_concurrent_per_host": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "ssh_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "local"
         ],
         "type": "object"
       },
@@ -7395,6 +7428,12 @@
           },
           "wip": {
             "$ref": "#/components/schemas/WIPAccount"
+          },
+          "worker_pools": {
+            "items": {
+              "$ref": "#/components/schemas/WorkerPoolAccount"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -8111,6 +8150,63 @@
           "rule_name",
           "in_flight",
           "open_prs"
+        ],
+        "type": "object"
+      },
+      "WorkerPoolAccount": {
+        "properties": {
+          "capacity": {
+            "type": "integer"
+          },
+          "hosts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/WorkerPoolHostUsage"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "local": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "retired": {
+            "type": "boolean"
+          },
+          "used": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "local",
+          "used",
+          "hosts"
+        ],
+        "type": "object"
+      },
+      "WorkerPoolHostUsage": {
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "used": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "host",
+          "used"
         ],
         "type": "object"
       },

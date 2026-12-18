@@ -119,7 +119,20 @@ func factValues(n domain.Notification) (map[string]any, error) {
 	case domain.MergeConflictFacts:
 		return map[string]any{"pr_number": f.PRNumber, "attempts": f.Attempts, "dispatched_turns": max(f.Attempts-1, 0)}, nil
 	case domain.AutoMergeEscalationFacts:
-		return map[string]any{"pr_number": f.PRNumber, "turns": f.Turns}, nil
+		paths := f.Paths
+		if paths == nil {
+			paths = []string{}
+		}
+		return map[string]any{
+			"pr_number":     f.PRNumber,
+			"turns":         f.Turns,
+			"gate":          f.Gate,
+			"paths":         paths,
+			"head_sha":      f.HeadSHA,
+			"changed_lines": f.ChangedLines,
+			"changed_files": f.ChangedFiles,
+			"diff_read":     f.DiffRead,
+		}, nil
 	case domain.AutoMergedFacts:
 		return map[string]any{"owner": f.Owner, "repo": f.Repo, "pr_number": f.PRNumber, "strategy": string(f.Strategy), "sha": f.SHA}, nil
 	case domain.MergeCompletionFacts:

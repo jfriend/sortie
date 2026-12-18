@@ -231,6 +231,20 @@ func TestNotification(t *testing.T) {
 			},
 		},
 		{
+			name: "auto merge diff gate",
+			env:  domain.NotificationEnvelope{Identifier: "PROJ-1", EventType: domain.EventEscalationAutoMerge},
+			msg: domain.NotificationMessage{Severity: "warning", Facts: domain.AutoMergeEscalationFacts{
+				PRNumber: 17, Gate: "block_paths,max_changed_lines", Paths: []string{"secrets/token"},
+				HeadSHA: "abc123", ChangedLines: 900, ChangedFiles: 3, DiffRead: true,
+			}},
+			want: render.Text{
+				Title:    "PROJ-1: escalation.auto_merge",
+				Body:     "Sortie did not auto-merge PR #17 because a changed path is blocked; the diff exceeds the changed-line limit. Matching paths: secrets/token. Changed files: 3. Changed lines: 900. Head: abc123. Manual review required.",
+				Operator: "[WARNING] PROJ-1: escalation.auto_merge\nSortie did not auto-merge PR #17 because a changed path is blocked; the diff exceeds the changed-line limit. Matching paths: secrets/token. Changed files: 3. Changed lines: 900. Head: abc123. Manual review required.",
+				Public:   "Sortie did not auto-merge PR #17 because a changed path is blocked; the diff exceeds the changed-line limit. Matching paths: secrets/token. Changed files: 3. Changed lines: 900. Head: abc123. Manual review required.",
+			},
+		},
+		{
 			name: "merge completion transition failed",
 			env:  domain.NotificationEnvelope{Identifier: "PROJ-1", EventType: domain.EventEscalationMergeCompletion},
 			msg: domain.NotificationMessage{Severity: "warning", Facts: domain.MergeCompletionFacts{

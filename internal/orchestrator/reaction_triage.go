@@ -779,4 +779,10 @@ const (
 	// completion fires when the grace period for the forge to report the
 	// merge commit of a merged pull request has run out.
 	EscalationTriggerMissingMergeCommit ReactionEscalationTrigger = "missing_merge_commit"
+
+	// EscalationTriggerDiffGate is the escalation auto-merge fires when
+	// a diff or path gate blocks the merge, or when the changed-file
+	// list cannot be read while such a gate is configured. It ends when
+	// a later pass finds the gates clear.
+	EscalationTriggerDiffGate ReactionEscalationTrigger = "diff_gate"
 )

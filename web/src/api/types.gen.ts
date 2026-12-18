@@ -993,6 +993,7 @@ export interface ShapeRule {
   usage_arrival: string;
   max_in_flight_issues?: number;
   max_open_prs?: number;
+  worker_pool?: string;
 }
 
 export interface ShapeSelection {
@@ -1014,6 +1015,14 @@ export interface ShapeTracker {
 export interface ShapeWorker {
   ssh_hosts: string[] | null;
   max_concurrent_agents_per_host: number | null;
+  pools?: ShapeWorkerPool[];
+}
+
+export interface ShapeWorkerPool {
+  name: string;
+  local: boolean;
+  ssh_hosts?: string[];
+  max_concurrent_per_host?: number;
 }
 
 export interface SkillCall {
@@ -1186,6 +1195,7 @@ export interface StateResponse {
   config?: ConfigResponse;
   health?: StateHealthResponse;
   wip: WIPAccount;
+  worker_pools?: WorkerPoolAccount[];
 }
 
 export interface Summary {
@@ -1321,6 +1331,21 @@ export interface WIPRuleAccount {
   rule_name: string;
   in_flight: WIPLevel;
   open_prs: WIPLevel;
+}
+
+export interface WorkerPoolAccount {
+  name: string;
+  local: boolean;
+  used: number;
+  capacity?: number;
+  hosts: WorkerPoolHostUsage[] | null;
+  retired?: boolean;
+}
+
+export interface WorkerPoolHostUsage {
+  host: string;
+  used: number;
+  limit?: number;
 }
 
 export interface WorkflowHealthResponse {
