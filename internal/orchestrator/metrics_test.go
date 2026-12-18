@@ -22,6 +22,9 @@ type spyMetrics struct {
 	runningSessions       []int
 	retryingSessions      []int
 	availableSlots        []int
+	inFlightIssues        []int
+	openPullRequests      []int
+	wipDeferrals          []wipDeferralCall
 	activeSessionElapsed  []float64
 	tokens                []tokenCall
 	agentRuntime          []float64
@@ -100,6 +103,28 @@ func (s *spyMetrics) SetAvailableSlots(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.availableSlots = append(s.availableSlots, n)
+}
+
+type wipDeferralCall struct {
+	kind, scope string
+}
+
+func (s *spyMetrics) SetInFlightIssues(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inFlightIssues = append(s.inFlightIssues, n)
+}
+
+func (s *spyMetrics) SetOpenPullRequests(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.openPullRequests = append(s.openPullRequests, n)
+}
+
+func (s *spyMetrics) IncWIPDeferrals(kind, scope string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wipDeferrals = append(s.wipDeferrals, wipDeferralCall{kind, scope})
 }
 
 func (s *spyMetrics) SetActiveSessionsElapsed(seconds float64) {

@@ -1369,6 +1369,10 @@ type State struct {
 	// lowercased. An absent key falls back to the global limit.
 	MaxConcurrentByState map[string]int
 
+	// WIP is the work-in-progress policy copied from dispatch at startup and
+	// on every poll tick. A nil limit is unlimited. Runtime-only.
+	WIP WIPPolicy
+
 	// MaxTokens mirrors config.Agent.MaxTokens for the in-flight token
 	// ceiling, refreshed on every poll tick. 0 means unlimited. Written
 	// only on the event-loop goroutine.
@@ -1737,20 +1741,22 @@ type SnapshotBlocker struct {
 	State      string `json:"state,omitempty"`
 }
 
-// SnapshotSlotHold is the agent slot limit that held a candidate. State is
-// masked and set exactly for [SlotScopeState].
+// SnapshotSlotHold is the capacity limit that held a candidate. State is
+// masked and set exactly for [SlotScopeState]. Rule is the dispatch rule for
+// a per-rule work-in-progress limit and empty otherwise.
 type SnapshotSlotHold struct {
 	Scope SlotScope `json:"scope"`
 	State string    `json:"state,omitempty"`
+	Rule  string    `json:"rule_name,omitempty"`
 	Used  int       `json:"used"`
 	Limit int       `json:"limit"`
 }
 
 // SnapshotHold is a read-only view of the hold the latest dispatch pass gave
 // one candidate. Blockers is nil unless Reason is [SkipBlockedBy], Slot is nil
-// unless it is [SkipAgentSlotsFull], ResetsAt is zero unless it is a spend
-// reason or [SkipUsageLimit], and AgentKind, ModelOnly, and Model are set for
-// [SkipUsageLimit] only.
+// unless it is [SkipAgentSlotsFull] or [SkipWIPLimit], ResetsAt is zero unless
+// it is a spend reason or [SkipUsageLimit], and AgentKind, ModelOnly, and Model
+// are set for [SkipUsageLimit] only.
 type SnapshotHold struct {
 	Reason    SkipReason        `json:"reason"`
 	Since     time.Time         `json:"held_since"`
@@ -2073,6 +2079,9 @@ type RuntimeSnapshotResult struct {
 
 	// Held is never nil.
 	Held []SnapshotHeldEntry `json:"held"`
+
+	// WIP is the work-in-progress usage and limits at capture. Rules is never nil.
+	WIP WIPAccount `json:"wip"`
 
 	// ActiveOrder maps every issue ID the row lists hold to its order time.
 	// It shares nothing with State.
@@ -2528,6 +2537,7 @@ func captureSnapshot(state *State) *snapshotCapture {
 	snap.PendingReactions = snapshotPendingReactions(state)
 	snap.BetweenStages = snapshotBetweenStages(state)
 	snap.Held = snapshotHeld(state)
+	snap.WIP = WIPAccountOf(state)
 	snap.ActiveOrder = activeOrderOf(state)
 
 	c.usageWindows = capturedUsageWindowsOf(state)

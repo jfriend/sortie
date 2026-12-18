@@ -2845,6 +2845,7 @@
           "reason": {
             "enum": [
               "agent_slots_full",
+              "wip_limit",
               "ssh_hosts_full",
               "blockers_not_read",
               "blockers_unresolved",
@@ -2902,6 +2903,9 @@
         "properties": {
           "limit": {
             "type": "integer"
+          },
+          "rule_name": {
+            "type": "string"
           },
           "scope": {
             "type": "string"
@@ -5862,6 +5866,12 @@
               }
             ]
           },
+          "max_in_flight_issues": {
+            "type": "integer"
+          },
+          "max_open_prs": {
+            "type": "integer"
+          },
           "rules": {
             "anyOf": [
               {
@@ -6088,6 +6098,12 @@
           },
           "match": {
             "$ref": "#/components/schemas/ShapeMatch"
+          },
+          "max_in_flight_issues": {
+            "type": "integer"
+          },
+          "max_open_prs": {
+            "type": "integer"
           },
           "name": {
             "type": "string"
@@ -7071,6 +7087,9 @@
           },
           "version": {
             "type": "string"
+          },
+          "wip": {
+            "$ref": "#/components/schemas/WIPAccount"
           }
         },
         "required": [
@@ -7088,7 +7107,8 @@
           "held",
           "attention",
           "agent_totals",
-          "rate_limits"
+          "rate_limits",
+          "wip"
         ],
         "type": "object"
       },
@@ -7716,6 +7736,76 @@
         "required": [
           "verdict",
           "runs"
+        ],
+        "type": "object"
+      },
+      "WIPAccount": {
+        "properties": {
+          "in_flight": {
+            "$ref": "#/components/schemas/WIPLevel"
+          },
+          "open_prs": {
+            "$ref": "#/components/schemas/WIPLevel"
+          },
+          "rules": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/WIPRuleAccount"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "in_flight",
+          "open_prs",
+          "rules"
+        ],
+        "type": "object"
+      },
+      "WIPLevel": {
+        "properties": {
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "used": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "used",
+          "limit"
+        ],
+        "type": "object"
+      },
+      "WIPRuleAccount": {
+        "properties": {
+          "in_flight": {
+            "$ref": "#/components/schemas/WIPLevel"
+          },
+          "open_prs": {
+            "$ref": "#/components/schemas/WIPLevel"
+          },
+          "rule_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "rule_name",
+          "in_flight",
+          "open_prs"
         ],
         "type": "object"
       },

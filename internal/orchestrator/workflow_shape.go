@@ -67,17 +67,21 @@ type ShapeDispatch struct {
 	Chains             [][]string      `json:"chains"`
 	MaxConsecutiveHops *int            `json:"max_consecutive_hops"`
 	HopCeiling         int             `json:"hop_ceiling"`
+	MaxInFlightIssues  *int            `json:"max_in_flight_issues,omitempty"`
+	MaxOpenPRs         *int            `json:"max_open_prs,omitempty"`
 }
 
 // ShapeRule reports one dispatch rule and how an issue is selected for it.
 type ShapeRule struct {
-	Name         string      `json:"name,omitempty"`
-	SelectedBy   string      `json:"selected_by"`
-	Stage        string      `json:"stage,omitempty"`
-	Match        *ShapeMatch `json:"match,omitempty"`
-	Next         string      `json:"next,omitempty"`
-	AgentKind    string      `json:"agent_kind"`
-	UsageArrival string      `json:"usage_arrival"`
+	Name              string      `json:"name,omitempty"`
+	SelectedBy        string      `json:"selected_by"`
+	Stage             string      `json:"stage,omitempty"`
+	Match             *ShapeMatch `json:"match,omitempty"`
+	Next              string      `json:"next,omitempty"`
+	AgentKind         string      `json:"agent_kind"`
+	UsageArrival      string      `json:"usage_arrival"`
+	MaxInFlightIssues *int        `json:"max_in_flight_issues,omitempty"`
+	MaxOpenPRs        *int        `json:"max_open_prs,omitempty"`
 }
 
 // ShapeMatch reports the predicates of a match rule.
@@ -255,10 +259,12 @@ func (o *Orchestrator) shapeDispatch(cfg config.ServiceConfig) ShapeDispatch {
 	for _, rule := range dispatch.Rules {
 		kind := ruleResolution(rule, dispatch, cfg.Agent.Kind, "").AgentKind
 		shaped := ShapeRule{
-			Name:         rule.Name,
-			Next:         rule.Next,
-			AgentKind:    kind,
-			UsageArrival: o.usageArrival(kind),
+			Name:              rule.Name,
+			Next:              rule.Next,
+			AgentKind:         kind,
+			UsageArrival:      o.usageArrival(kind),
+			MaxInFlightIssues: copyLimit(rule.MaxInFlightIssues),
+			MaxOpenPRs:        copyLimit(rule.MaxOpenPRs),
 		}
 		switch {
 		case rule.Stage != "":
@@ -287,10 +293,12 @@ func (o *Orchestrator) shapeDispatch(cfg config.ServiceConfig) ShapeDispatch {
 	}
 
 	shaped := ShapeDispatch{
-		Rules:      rules,
-		Default:    fallback,
-		Chains:     chains,
-		HopCeiling: dispatch.HopCeiling(),
+		Rules:             rules,
+		Default:           fallback,
+		Chains:            chains,
+		HopCeiling:        dispatch.HopCeiling(),
+		MaxInFlightIssues: copyLimit(dispatch.MaxInFlightIssues),
+		MaxOpenPRs:        copyLimit(dispatch.MaxOpenPRs),
 	}
 	if dispatch.MaxConsecutiveHopsWritten {
 		hops := dispatch.MaxConsecutiveHops

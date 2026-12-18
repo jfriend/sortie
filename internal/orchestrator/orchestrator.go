@@ -1028,6 +1028,8 @@ func (o *Orchestrator) updateGauges(now time.Time) {
 	o.metrics.SetRunningSessions(len(o.state.Running))
 	o.metrics.SetRetryingSessions(len(o.state.RetryAttempts))
 	o.metrics.SetAvailableSlots(GlobalAvailableSlots(o.state.MaxConcurrentAgents, len(o.state.Running)))
+	o.metrics.SetInFlightIssues(inFlightCount(o.state, ""))
+	o.metrics.SetOpenPullRequests(openPRCount(o.state, ""))
 	o.metrics.SetActiveSessionsElapsed(ActiveElapsedSeconds(o.state, now))
 
 	// Emit from the full usage map so hosts removed by reload but still
@@ -1074,6 +1076,7 @@ func (o *Orchestrator) applyStartConfig(cfg config.ServiceConfig) {
 	o.state.RuleAgents = o.ruleAgents(cfg)
 	o.state.HopCeiling = cfg.Dispatch.HopCeiling()
 	o.state.StallTimeoutMS = cfg.Agent.StallTimeoutMS
+	o.state.WIP = wipPolicyFrom(cfg.Dispatch)
 }
 
 // reactionMaxAttempts returns the ceiling each counting reaction kind's pass
@@ -1153,6 +1156,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	o.state.ReactionWatchWindows = o.reactionWatchWindows(cfg)
 	o.state.TokenWarningThreshold = cfg.Agent.TokenWarningThreshold()
 	o.state.MaxConcurrentByState = cfg.Agent.MaxConcurrentByState
+	o.state.WIP = wipPolicyFrom(cfg.Dispatch)
 
 	current := append(cfg.Advisories(), o.applyWorkerConfig(cfg)...)
 	LogAdvisories(ctx, o.logger, newAdvisories(current, o.reportedAdvisories))
@@ -1325,6 +1329,15 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 			o.once.deferFor(issue.ID, deferSlot)
 			continue
 		}
+		if block, blocked := wipBlocks(o.state, o.state.WIP, ""); blocked {
+			held.holdEligible(input[i:], o.state, activeSet, terminalSet, HeldEntry{
+				Reason: SkipWIPLimit,
+				Slot:   block.slot(),
+			})
+			o.recordWIP(block, input[i:], activeSet, terminalSet)
+			o.once.deferAll(input[i:], deferSlot)
+			break
+		}
 
 		decision := EvaluateCandidate(ctx, issue, o.state, activeSet, terminalSet, o.blockerResolver, pass)
 		if decision.Dispatch && spendHold != SkipNone {
@@ -1360,6 +1373,12 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 
 		resolution := ResolveRule(issue, cfg.Dispatch, hopRouteOf(o.state, issue.ID), cfg.Agent.Kind, "")
 		warnSeveralStageLabels(o.logger, issue, cfg.Dispatch, resolution.RuleName)
+		if block, blocked := wipBlocks(o.state, o.state.WIP, resolution.RuleName); blocked {
+			held.hold(issue, HeldEntry{Reason: SkipWIPLimit, Slot: block.slot()})
+			o.recordWIP(block, []domain.Issue{issue}, activeSet, terminalSet)
+			o.once.deferFor(issue.ID, deferSlot)
+			continue
+		}
 		if usageHold != nil {
 			if entry := usageLimitHeldEntry(o.state, resolution.AgentKind, o.configuredModelOf(cfg, resolution), usageGrace, passStart); entry != nil {
 				held.hold(issue, *entry)

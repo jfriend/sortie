@@ -116,6 +116,18 @@ func TestValidateFrontMatterDispatchRulesSequence(t *testing.T) {
 			wantChecks: []string{"unknown_sub_key"},
 			wantFields: []string{"dispatch.default.stage"},
 		},
+		{
+			name: "work-in-progress limits are recognized",
+			raw: map[string]any{"dispatch": map[string]any{
+				"max_in_flight_issues": 2,
+				"max_open_prs":         1,
+				"rules": []any{map[string]any{
+					"name": "bugs", "match": map[string]any{"labels": []any{"bug"}},
+					"max_in_flight_issues": 1, "max_open_prs": 0,
+				}},
+			}},
+			wantCount: 0,
+		},
 	}
 
 	for _, tt := range tests {

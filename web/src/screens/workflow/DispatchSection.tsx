@@ -215,6 +215,51 @@ function hopNote(dispatch: ShapeDispatch): ReactNode {
   );
 }
 
+function wipNote(dispatch: ShapeDispatch): ReactNode | undefined {
+  const rules = (dispatch.rules ?? []).filter(
+    (rule) => rule.max_in_flight_issues != null || rule.max_open_prs != null,
+  );
+  const inFlight = dispatch.max_in_flight_issues;
+  const openPRs = dispatch.max_open_prs;
+  if (inFlight == null && openPRs == null && rules.length === 0) {
+    return undefined;
+  }
+  return (
+    <Note>
+      New issues wait while a work-in-progress limit is full. A session already running, a retry,
+      and a pull request reaction keep going.
+      {inFlight == null ? undefined : (
+        <>
+          {" "}
+          At most {fmtCount(inFlight)} issues in flight (<Code>dispatch.max_in_flight_issues</Code>
+          ).
+        </>
+      )}
+      {openPRs == null ? undefined : (
+        <>
+          {" "}
+          At most {fmtCount(openPRs)} open pull requests (<Code>dispatch.max_open_prs</Code>).
+        </>
+      )}
+      {rules.length === 0
+        ? undefined
+        : rules.map((rule) => (
+            <Fragment key={rule.name ?? "unnamed"}>
+              {" "}
+              <span className={MONO}>{rule.name}</span>
+              {rule.max_in_flight_issues == null
+                ? undefined
+                : ` in flight ${fmtCount(rule.max_in_flight_issues)}`}
+              {rule.max_open_prs == null
+                ? undefined
+                : ` open pull requests ${fmtCount(rule.max_open_prs)}`}
+              .
+            </Fragment>
+          ))}
+    </Note>
+  );
+}
+
 export interface DispatchSectionProps {
   dispatch: ShapeDispatch;
   agent: ShapeAgent;
@@ -239,6 +284,7 @@ export function DispatchSection({
         <Note>
           No dispatch rules: every issue runs on <Fallback dispatch={dispatch} agent={agent} />.
         </Note>
+        {wipNote(dispatch)}
       </Panel>
     );
   }
@@ -284,6 +330,7 @@ export function DispatchSection({
           Issues no rule selects run on <Fallback dispatch={dispatch} agent={agent} />.
         </Note>
       )}
+      {wipNote(dispatch)}
       {lists.length === 0 ? (
         <Note>No stage chains: every rule ends on {handoff}.</Note>
       ) : (

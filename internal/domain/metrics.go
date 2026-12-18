@@ -21,6 +21,21 @@ type Metrics interface {
 	// (sortie_slots_available gauge).
 	SetAvailableSlots(n int)
 
+	// SetInFlightIssues records running sessions, retrying issues, and
+	// pending reactions (sortie_issues_in_flight gauge).
+	SetInFlightIssues(n int)
+
+	// SetOpenPullRequests records the distinct pull requests Sortie is
+	// tracking on a running session, a retry, or a pending reaction
+	// (sortie_open_pull_requests gauge).
+	SetOpenPullRequests(n int)
+
+	// IncWIPDeferrals increments the counter of new-issue dispatches held
+	// by a work-in-progress limit (sortie_wip_deferrals_total{kind,scope}).
+	// kind is "in_flight" or "open_prs". scope is "global" or "rule".
+	// A retry and a reaction continuation do not increment it.
+	IncWIPDeferrals(kind, scope string)
+
 	// SetActiveSessionsElapsed records the sum of wall-clock elapsed
 	// seconds across all running sessions
 	// (sortie_active_sessions_elapsed_seconds gauge).
@@ -257,6 +272,9 @@ var _ Metrics = (*NoopMetrics)(nil)
 func (*NoopMetrics) SetRunningSessions(int)                                {}
 func (*NoopMetrics) SetRetryingSessions(int)                               {}
 func (*NoopMetrics) SetAvailableSlots(int)                                 {}
+func (*NoopMetrics) SetInFlightIssues(int)                                 {}
+func (*NoopMetrics) SetOpenPullRequests(int)                               {}
+func (*NoopMetrics) IncWIPDeferrals(string, string)                        {}
 func (*NoopMetrics) SetActiveSessionsElapsed(float64)                      {}
 func (*NoopMetrics) AddTokens(string, string, int64)                       {}
 func (*NoopMetrics) AddAgentRuntime(string, float64)                       {}

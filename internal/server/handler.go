@@ -48,6 +48,9 @@ type stateResponse struct {
 	Config *configResponse `json:"config,omitempty"`
 
 	Health *stateHealthResponse `json:"health,omitempty"`
+
+	// WIP is the work-in-progress usage and the limits in force. Always present.
+	WIP orchestrator.WIPAccount `json:"wip"`
 }
 
 type stateCounts struct {
@@ -250,19 +253,20 @@ type holdBlockerResponse struct {
 	State             string `json:"state,omitempty"`
 }
 
-// holdSlotResponse is the JSON wire format for the agent slot limit that held
-// a candidate.
+// holdSlotResponse is the JSON wire format for the capacity limit that held a
+// candidate. RuleName is set for a per-rule work-in-progress limit.
 type holdSlotResponse struct {
-	Scope string `json:"scope"`
-	State string `json:"state,omitempty"`
-	Used  int    `json:"used"`
-	Limit int    `json:"limit"`
+	Scope    string `json:"scope"`
+	State    string `json:"state,omitempty"`
+	RuleName string `json:"rule_name,omitempty"`
+	Used     int    `json:"used"`
+	Limit    int    `json:"limit"`
 }
 
 // holdResponse is the JSON wire format for why a candidate is held back.
 // Reason is one of the values of [orchestrator.HoldReasons]. Blockers is
 // non-null exactly for a blocked_by hold, Slot exactly for an agent_slots_full
-// hold, and ResetsAt exactly for a spend ceiling hold or a usage_limit hold.
+// hold or a wip_limit hold, and ResetsAt exactly for a spend ceiling hold or a usage_limit hold.
 // AgentKind, ModelOnly, and Model are served for a usage_limit hold only. A
 // client MUST tolerate a Reason it does not know and show the served texts.
 // Used by GET /api/v1/state and GET /api/v1/{identifier}.
@@ -878,10 +882,11 @@ func toHoldResponse(h *orchestrator.SnapshotHold, words sentence.Context) *holdR
 	}
 	if h.Slot != nil {
 		resp.Slot = &holdSlotResponse{
-			Scope: string(h.Slot.Scope),
-			State: h.Slot.State,
-			Used:  h.Slot.Used,
-			Limit: h.Slot.Limit,
+			Scope:    string(h.Slot.Scope),
+			State:    h.Slot.State,
+			RuleName: h.Slot.Rule,
+			Used:     h.Slot.Used,
+			Limit:    h.Slot.Limit,
 		}
 	}
 	text := sentence.Hold(h, words)
@@ -1257,6 +1262,7 @@ func toStateResponse(snap orchestrator.RuntimeSnapshotResult, words sentence.Con
 		Attention:        attention,
 		AgentTotals:      snap.AgentTotals,
 		RateLimits:       rateLimits,
+		WIP:              servedWIP(snap.WIP),
 	}
 	resp.Active = activeIssuesOf(resp, snap.ActiveOrder)
 
@@ -1270,6 +1276,13 @@ func toStateResponse(snap orchestrator.RuntimeSnapshotResult, words sentence.Con
 	resp.SpendCeiling = spendCeilingOf(snap.SpendCeilings)
 
 	return resp
+}
+
+func servedWIP(account orchestrator.WIPAccount) orchestrator.WIPAccount {
+	if account.Rules == nil {
+		account.Rules = []orchestrator.WIPRuleAccount{}
+	}
+	return account
 }
 
 func spendCeilingOf(statuses []orchestrator.SpendCeilingStatus) *spendCeilingResponse {

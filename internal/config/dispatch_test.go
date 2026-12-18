@@ -1420,3 +1420,93 @@ func TestBuildDispatchConfig_NextLinks(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildDispatchConfig_WIPLimits(t *testing.T) {
+	t.Parallel()
+
+	intPtr := func(n int) *int { return &n }
+
+	t.Run("absent and null are unlimited", func(t *testing.T) {
+		t.Parallel()
+		got := mustBuildDispatch(t, map[string]any{"dispatch": map[string]any{
+			"max_in_flight_issues": nil,
+			"rules": []any{map[string]any{
+				"name": "bugs", "match": map[string]any{"labels": []any{"bug"}},
+				"max_open_prs": nil,
+			}},
+		}})
+		if got.MaxInFlightIssues != nil || got.MaxOpenPRs != nil {
+			t.Errorf("workflow limits = %v, %v, want nil, nil", got.MaxInFlightIssues, got.MaxOpenPRs)
+		}
+		if got.Rules[0].MaxInFlightIssues != nil || got.Rules[0].MaxOpenPRs != nil {
+			t.Errorf("rule limits = %v, %v, want nil, nil", got.Rules[0].MaxInFlightIssues, got.Rules[0].MaxOpenPRs)
+		}
+	})
+
+	t.Run("zero and a numeric string are limits", func(t *testing.T) {
+		t.Parallel()
+		got := mustBuildDispatch(t, map[string]any{"dispatch": map[string]any{
+			"max_in_flight_issues": "4",
+			"max_open_prs":         0,
+			"rules": []any{map[string]any{
+				"name": "bugs", "agent": "kind-a",
+				"max_in_flight_issues": 0,
+				"max_open_prs":         2,
+			}},
+		}})
+		if !reflect.DeepEqual(got.MaxInFlightIssues, intPtr(4)) || !reflect.DeepEqual(got.MaxOpenPRs, intPtr(0)) {
+			t.Errorf("workflow limits = %v, %v, want 4, 0", got.MaxInFlightIssues, got.MaxOpenPRs)
+		}
+		if !reflect.DeepEqual(got.Rules[0].MaxInFlightIssues, intPtr(0)) || !reflect.DeepEqual(got.Rules[0].MaxOpenPRs, intPtr(2)) {
+			t.Errorf("rule limits = %v, %v, want 0, 2", got.Rules[0].MaxInFlightIssues, got.Rules[0].MaxOpenPRs)
+		}
+	})
+
+	tests := []struct {
+		name      string
+		raw       map[string]any
+		wantField string
+		wantMsg   string
+	}{
+		{
+			name:      "negative workflow limit",
+			raw:       map[string]any{"dispatch": map[string]any{"max_in_flight_issues": -1}},
+			wantField: "dispatch.max_in_flight_issues",
+			wantMsg:   "must be non-negative",
+		},
+		{
+			name:      "fractional rule limit",
+			raw:       map[string]any{"dispatch": map[string]any{"rules": []any{map[string]any{"name": "bugs", "match": map[string]any{"labels": []any{"bug"}}, "max_open_prs": 1.5}}}},
+			wantField: "dispatch.rules[0].max_open_prs",
+			wantMsg:   "invalid integer value: 1.5",
+		},
+		{
+			name:      "non-integer workflow limit",
+			raw:       map[string]any{"dispatch": map[string]any{"max_open_prs": "many"}},
+			wantField: "dispatch.max_open_prs",
+			wantMsg:   "invalid integer value: many",
+		},
+		{
+			name:      "rule limit without a name",
+			raw:       map[string]any{"dispatch": map[string]any{"rules": []any{map[string]any{"match": map[string]any{"labels": []any{"bug"}}, "max_in_flight_issues": 1}}}},
+			wantField: "dispatch.rules[0]",
+			wantMsg:   "a rule that sets max_in_flight_issues or max_open_prs must have a name",
+		},
+		{
+			name:      "limit alone is not a selector",
+			raw:       map[string]any{"dispatch": map[string]any{"rules": []any{map[string]any{"name": "bugs", "max_open_prs": 1}}}},
+			wantField: "dispatch.rules[0]",
+			wantMsg:   "rule must specify at least one of match, stage, agent, template, or a settings block",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := BuildDispatchConfig(tt.raw, mkDispatchDir(t), alwaysRegistered, "kind-a")
+			ce := requireConfigError(t, err)
+			if ce.Field != tt.wantField || ce.Message != tt.wantMsg {
+				t.Errorf("BuildDispatchConfig() error = {Field:%q Message:%q}, want {Field:%q Message:%q}", ce.Field, ce.Message, tt.wantField, tt.wantMsg)
+			}
+		})
+	}
+}

@@ -265,6 +265,24 @@ func TestStateConfig_DispatchShape(t *testing.T) {
 			},
 		},
 		{
+			name: "work-in-progress limits",
+			yaml: `
+agent: {kind: claude-code}
+dispatch:
+  max_in_flight_issues: 3
+  max_open_prs: 2
+  rules:
+    - {name: bugs, match: {labels: [bug]}, max_in_flight_issues: 1, max_open_prs: 0}
+`,
+			want: map[string]string{
+				"dispatch.max_in_flight_issues": "3",
+				"dispatch.max_open_prs":         "2",
+				"dispatch.rules": `[
+					{"name":"bugs","selected_by":"match","match":{"labels":["bug"]},"agent_kind":"claude-code","usage_arrival":"incremental","max_in_flight_issues":1,"max_open_prs":0}
+				]`,
+			},
+		},
+		{
 			name: "match rules, catch-all and default",
 			yaml: `
 dispatch:
