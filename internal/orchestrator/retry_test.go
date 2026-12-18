@@ -46,6 +46,9 @@ type mockRetryStore struct {
 	runHistoryCount           int
 	countRunHistoryByIssueErr error
 	countedIssueIDs           []string
+	sessionsByType            map[string]int
+	countedSessionTypes       []string
+	countByTypeErr            error
 	absenceCounts             map[string]int
 	absenceCountErr           error
 	absenceCountedIssueIDs    []string
@@ -100,6 +103,15 @@ func (m *mockRetryStore) DeleteRetryEntry(_ context.Context, issueID string) err
 func (m *mockRetryStore) CountRunHistoryByIssue(_ context.Context, issueID string) (int, error) {
 	m.countedIssueIDs = append(m.countedIssueIDs, issueID)
 	return m.runHistoryCount, m.countRunHistoryByIssueErr
+}
+
+func (m *mockRetryStore) CountSessionsByType(_ context.Context, issueID, sessionType string) (int, error) {
+	m.countedIssueIDs = append(m.countedIssueIDs, issueID)
+	m.countedSessionTypes = append(m.countedSessionTypes, sessionType)
+	if m.countByTypeErr != nil {
+		return 0, m.countByTypeErr
+	}
+	return m.sessionsByType[sessionType], nil
 }
 
 func (m *mockRetryStore) QueryConsecutiveHandoffAbsenceCounts(_ context.Context, issueIDs []string) (map[string]int, error) {

@@ -233,6 +233,17 @@ func (d DispatchConfig) LongestChain() []string {
 	return d.ruleNames(longest)
 }
 
+// RunsInLongestChain is how many runs the longest stage chain needs, and
+// the chain written with " -> " between rule names. Both are zero and
+// empty when no rule carries next.
+func (d DispatchConfig) RunsInLongestChain() (runs int, path string) {
+	chain := d.LongestChain()
+	if len(chain) == 0 {
+		return 0, ""
+	}
+	return len(chain), strings.Join(chain, chainSeparator)
+}
+
 // Chains returns each stage chain the next links form, in the order of the
 // rules that start them; nil when no rule carries next. A rule starts a
 // chain when it carries next and no rule's next names it, so chains that

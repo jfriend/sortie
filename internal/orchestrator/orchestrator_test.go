@@ -143,6 +143,10 @@ type stubStore struct {
 	deletedRetryIDs []string
 	// budgetExhaustedIDs maps an issue to its run-history session count.
 	budgetExhaustedIDs map[string]int
+
+	// sessionsByType maps an issue to per-type session counts. A typed
+	// budget query reads it; the shared query does not.
+	sessionsByType     map[string]map[string]int
 	budgetExhaustedErr error
 	absenceCounts      map[string]int
 	absenceCountErr    error
@@ -387,11 +391,26 @@ func (s *stubStore) UsageCompletedBetween(context.Context, time.Time, time.Time)
 	return s.windowUsage, nil
 }
 
-func (s *stubStore) QueryBudgetExhaustedIssues(_ context.Context, candidateIDs []string, _ int) (map[string]int, error) {
+func (s *stubStore) QueryBudgetExhaustedIssues(_ context.Context, candidateIDs []string, _ int, filter storage.SessionBudgetFilter) (map[string]int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.budgetExhaustedErr != nil {
 		return nil, s.budgetExhaustedErr
+	}
+	if filter.Type != "" {
+		result := map[string]int{}
+		if filter.Cap <= 0 {
+			return result, nil
+		}
+		for id, counts := range s.sessionsByType {
+			if s.scopeBudgetToCandidates && !slices.Contains(candidateIDs, id) {
+				continue
+			}
+			if n := counts[filter.Type]; n >= filter.Cap {
+				result[id] = n
+			}
+		}
+		return result, nil
 	}
 	result := make(map[string]int, len(s.budgetExhaustedIDs))
 	maps.Copy(result, s.budgetExhaustedIDs)
@@ -399,6 +418,12 @@ func (s *stubStore) QueryBudgetExhaustedIssues(_ context.Context, candidateIDs [
 		maps.DeleteFunc(result, func(id string, _ int) bool { return !slices.Contains(candidateIDs, id) })
 	}
 	return result, nil
+}
+
+func (s *stubStore) CountSessionsByType(_ context.Context, issueID, sessionType string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionsByType[issueID][sessionType], nil
 }
 
 func (s *stubStore) QueryConsecutiveHandoffAbsenceCounts(_ context.Context, candidateIDs []string) (map[string]int, error) {

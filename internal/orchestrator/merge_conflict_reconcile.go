@@ -9,6 +9,7 @@ import (
 
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/logging"
+	"github.com/sortie-ai/sortie/internal/storage"
 )
 
 // mergeConflictPendingBackoffBase is the floor for the merge-conflict poll
@@ -292,7 +293,17 @@ func handleMergeConflictDirty(
 	// Per-episode increment for this new conflicting head, then the strict
 	// over-limit cap. The increment happens before the cap so the new
 	// conflicting head is what pushes the episode over budget, and the
-	// escalation reports attempts == MaxRetries + 1.
+	// escalation reports attempts == MaxRetries + 1. A spent fix cap
+	// returns before the increment, so the reaction limit stays intact.
+	if sessionTypeBlocked(state, pending.IssueID, storage.SessionTypeFix) {
+		pending.PendingRetryAt = now.Add(pollInterval)
+		requeueReaction(state, key, pending, waitPollInterval)
+		log.Debug("merge conflict fix held by session type budget",
+			slog.Int("attempts", state.ReactionAttempts[rkey]),
+			slog.Int("max_retries", params.MergeConflictConfig.MaxRetries),
+		)
+		return
+	}
 	state.ReactionAttempts[rkey]++
 	attempts := state.ReactionAttempts[rkey]
 	if attempts > params.MergeConflictConfig.MaxRetries {
@@ -300,7 +311,12 @@ func handleMergeConflictDirty(
 		return
 	}
 
-	dispatchMergeConflictContinuation(state, params, pending, data, status, now, log, ctx)
+	if !dispatchMergeConflictContinuation(state, params, pending, data, status, now, log, ctx) {
+		state.ReactionAttempts[rkey] = attempts - 1
+		pending.PendingRetryAt = now.Add(pollInterval)
+		requeueReaction(state, key, pending, waitPollInterval)
+		return
+	}
 	metrics.IncMergeConflictChecks("dispatched")
 }
 
@@ -367,10 +383,10 @@ func dispatchMergeConflictContinuation(
 	now time.Time,
 	log *slog.Logger,
 	ctx context.Context,
-) {
+) bool {
 	mergeContext := buildMergeConflictTemplateMap(data, status)
 
-	scheduleReactionContinuation(ctx, state, params.Store, ScheduleRetryParams{
+	if !scheduleReactionContinuation(ctx, state, params.Store, ScheduleRetryParams{
 		IssueID:     pending.IssueID,
 		Identifier:  pending.Identifier,
 		DisplayID:   pending.DisplayID,
@@ -391,7 +407,9 @@ func dispatchMergeConflictContinuation(
 		Logger:              log,
 
 		IssueIdentity: pending.IssueIdentity,
-	}, params.OnRetryFire, now)
+	}, params.OnRetryFire, now) {
+		return false
+	}
 
 	if markErr := params.Store.MarkReactionDispatched(ctx, pending.IssueID, ReactionKindMergeConflict); markErr != nil {
 		log.Warn("failed to mark merge conflict dispatched",
@@ -405,6 +423,7 @@ func dispatchMergeConflictContinuation(
 		slog.Int("merge_conflict_attempt", state.ReactionAttempts[ReactionKey(pending.IssueID, ReactionKindMergeConflict)]),
 		slog.Int("max_retries", params.MergeConflictConfig.MaxRetries),
 	)
+	return true
 }
 
 // buildMergeConflictTemplateMap builds the continuation template context

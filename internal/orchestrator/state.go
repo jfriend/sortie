@@ -1383,6 +1383,16 @@ type State struct {
 	// event-loop goroutine.
 	MaxCostUSD float64
 
+	// MaxSessionsByType mirrors config.Agent.MaxSessionsByType, refreshed
+	// on every poll tick. Nil means the key is absent.
+	MaxSessionsByType map[string]int
+
+	// SessionTypeBlocked records session types whose own cap is spent.
+	// A type listed here is not dispatched. Other types, and a dispatch
+	// the shared ceilings still allow, are unaffected. It is distinct
+	// from BudgetExhausted, which stops every dispatch of the issue.
+	SessionTypeBlocked map[string]map[string]struct{}
+
 	// MaxSessions mirrors config.Agent.MaxSessions, refreshed on every poll
 	// tick. 0 means unlimited. Written only on the event-loop goroutine.
 	MaxSessions int
@@ -1662,6 +1672,7 @@ func NewState(pollIntervalMS, maxConcurrentAgents, maxTokens int, maxConcurrentB
 		RetryAttempts:             make(map[string]*RetryEntry),
 		Completed:                 make(map[string]struct{}),
 		BudgetExhausted:           make(map[string]*BudgetExhaustedEntry),
+		SessionTypeBlocked:        make(map[string]map[string]struct{}),
 		BudgetAnnounced:           make(map[string]BudgetAnnouncement),
 		BudgetHoldNoticed:         make(map[string]string),
 		Parked:                    make(map[string]*ParkedEntry),

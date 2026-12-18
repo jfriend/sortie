@@ -9,6 +9,7 @@ import (
 
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/logging"
+	"github.com/sortie-ai/sortie/internal/storage"
 )
 
 // labelReviewPendingBackoffBase is the floor for the label-review poll
@@ -165,6 +166,12 @@ func reconcileLabelReviewCommands(state *State, params ReconcileParams, log *slo
 			(incumbent != nil && incumbent.ReactionKind == ReactionKindLabelReview)
 
 		if commandConfirmed && !sameKindQueuedOrRunning {
+			if sessionTypeBlocked(state, pending.IssueID, storage.SessionTypeReview) {
+				entryLog.Debug("label review held by session type budget")
+				pending.PendingRetryAt = now.Add(pollInterval)
+				requeueReaction(state, key, pending, waitPollInterval)
+				continue
+			}
 			// Advance the mark BEFORE scheduling: at-most-once rests on the
 			// persisted mark, so a crash in the window between the two loses
 			// the command rather than duplicating it. The upsert is

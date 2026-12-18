@@ -58,8 +58,19 @@ func scheduleReactionContinuation(
 	params ScheduleRetryParams,
 	onFire func(issueID string),
 	now time.Time,
-) {
+) bool {
+	sessionType := sessionTypeOfDispatch(params.ReactionKind, "")
+	if sessionTypeBlocked(state, params.IssueID, sessionType) {
+		if params.Logger != nil {
+			params.Logger.Debug("reaction continuation held by session type budget",
+				slog.String("session_type", sessionType),
+				slog.String("reaction_kind", params.ReactionKind),
+			)
+		}
+		return false
+	}
 	ScheduleRetry(state, params, onFire)
 	recordReactionActivity(ctx, store, params.IssueID, params.StageLineage,
 		storage.ReactionActivityContinuation, []string{params.ReactionKind}, now, params.Logger)
+	return true
 }
