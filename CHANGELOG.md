@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.33.0-jf.3] - 2026-12-18
+
+### Added
+
+- Agent Client Protocol model matching for runtimes that offer model values as JSON `["<provider>","<model>"]` pairs. A configured `model: "<provider>/<model>"` that no offered value matches verbatim now selects the offered pair whose provider and model join to it, and the exact offered value is sent to the agent. A verbatim match still wins, and a model that nothing offers still fails with the existing "is not offered" error.
+- Outbound webhook authentication: a `webhook` notification entry accepts `headers`, whose values support `$VAR` and `${VAR}`, and `signing_secret`, which adds `X-Sortie-Timestamp` and `X-Sortie-Signature-256` (`sha256=` plus the lowercase hex HMAC-SHA256 of the timestamp, a dot, and the exact request body). `Host`, `Content-Type`, hop-by-hop headers, and the two signing headers cannot be set as custom headers. An unset or empty variable fails workflow load, and header values and the signing secret are masked in logs.
+- Declarative protected paths: `guardrails.protected_paths` lists path patterns that an agent session must not change. After each run the workspace diff is checked against them; a violation or an unreadable diff records the run as failed, parks the issue on `guardrails.escalation_label` (default `needs-human`), and suppresses handoff, stage hops, and auto-merge. `sortie guard pre-push` applies the same patterns as an optional Git `pre-push` hook and exits 1 on a match.
+- Work-in-progress backpressure: `max_in_flight_issues` and `max_open_prs` hold new-issue dispatch when too many issues are in flight or too many tracked pull requests are open, set for the whole workflow or for one named dispatch rule. Running sessions, retries, and pull request reactions continue. A full cap logs the deferral and increments `sortie_wip_deferrals_total`; `/api/v1/state` reports usage and limits under `wip`.
+
+### Changed
+
+- CI no longer runs the Windows jobs (`Lint (windows)`, `Lint (shipped code only, windows)`, and `Test (Windows)`). The 8 Linux checks remain.
+
 ## [1.33.0-jf.2] - 2026-12-18
 
 ### Added
