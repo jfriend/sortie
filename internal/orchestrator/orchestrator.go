@@ -364,6 +364,8 @@ type Orchestrator struct {
 	scmProvider                       string
 	draining                          atomic.Bool
 	hostPool                          *HostPool
+	pools                             *HostPools
+	poolLogKey                        string
 	verificationCache                 *verificationCache
 	workflowFileFunc                  func() string
 	dbPath                            string
@@ -462,21 +464,27 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 			slog.Int("host_count", len(snap)),
 			slog.Int("max_per_host", hostPool.maxPerHost),
 		)
-	} else {
+	} else if params.WorkflowManager != nil {
 		// The pool here comes from OrchestratorParams.HostPool, which the
 		// running binary leaves unset until Run applies the worker block
 		// before its first tick, so a workflow that configures SSH still
 		// looks local here; read the block rather than the pool.
 		cfg := params.WorkflowManager.Config()
-		if worker := cfg.ExtensionSection("worker"); worker != nil && len(ParseWorkerConfig(worker, cfg.ExtensionEnvRefPaths("worker")).SSHHosts) == 0 {
-			if _, hasMax := worker["max_concurrent_agents_per_host"]; hasMax {
-				logger.Warn("max_concurrent_agents_per_host has no effect without worker.ssh_hosts")
+		if worker := cfg.ExtensionSection("worker"); worker != nil {
+			parsed := ParseWorkerConfig(worker, cfg.ExtensionEnvRefPaths("worker"))
+			if len(parsed.SSHHosts) == 0 {
+				if _, hasMax := worker["max_concurrent_agents_per_host"]; hasMax {
+					logger.Warn("max_concurrent_agents_per_host has no effect without worker.ssh_hosts")
+				}
 			}
-			if _, hasPassEnv := worker["ssh_pass_env"]; hasPassEnv {
-				logger.Warn("ssh_pass_env has no effect without worker.ssh_hosts")
-			}
-			if _, hasDisallowPassEnv := worker["ssh_disallow_pass_env"]; hasDisallowPassEnv {
-				logger.Warn("ssh_disallow_pass_env has no effect without worker.ssh_hosts")
+			// ssh_pass_env applies to every remote pool, not only the default list.
+			if !parsed.ServesRemote() {
+				if _, hasPassEnv := worker["ssh_pass_env"]; hasPassEnv {
+					logger.Warn("ssh_pass_env has no effect without worker.ssh_hosts")
+				}
+				if _, hasDisallowPassEnv := worker["ssh_disallow_pass_env"]; hasDisallowPassEnv {
+					logger.Warn("ssh_disallow_pass_env has no effect without worker.ssh_hosts")
+				}
 			}
 		}
 	}
@@ -538,6 +546,7 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 		toolRegistry:                      params.ToolRegistry,
 		sessionToolRegistryFunc:           params.SessionToolRegistryFunc,
 		hostPool:                          hostPool,
+		pools:                             NewHostPools(hostPool),
 		verificationCache:                 newVerificationCache(),
 		workflowFileFunc:                  params.WorkflowFileFunc,
 		dbPath:                            params.DBPath,
@@ -777,6 +786,7 @@ func (o *Orchestrator) handleWorkerExit(ctx context.Context, workerExit WorkerRe
 			Metrics:                           o.metrics,
 			OnRefinement:                      func(done refinementExit) { o.finishRefinement(ctx, done) },
 			HostPool:                          o.hostPool,
+			HostPools:                         o.pools,
 			Router:                            o.router,
 			CIProvider:                        o.ciProvider,
 			SCMAdapter:                        o.scmAdapter,
@@ -908,7 +918,10 @@ func (o *Orchestrator) Run(ctx context.Context) {
 				Refine: func(issue domain.Issue, resolution DispatchResolution) refinePlan {
 					return o.planRefinement(ctx, issue, resolution, cfg, logging.WithIssue(o.logger, issue.ID, issue.Identifier))
 				},
-				HostPool:     o.hostPool,
+				HostPool: o.hostPool,
+				HostPoolFor: func(name string) *HostPool {
+					return o.poolFor(name)
+				},
 				WorkflowFile: o.workflowFile(),
 				ReleaseHeld:  o.once != nil,
 				ConfiguredModelOf: func(selection DispatchResolution) string {
@@ -1034,9 +1047,20 @@ func (o *Orchestrator) updateGauges(now time.Time) {
 
 	// Emit from the full usage map so hosts removed by reload but still
 	// holding in-flight workers decrement to zero on exit rather than
-	// freezing at their last value.
-	for host, count := range o.hostPool.Snapshot() {
+	// freezing at their last value. Named pools contribute their hosts
+	// to the same gauge; a host listed in more than one pool is the sum.
+	usage := map[string]int{}
+	if o.pools != nil {
+		usage = o.pools.HostUsage()
+		o.state.WorkerPools = o.pools.Accounts()
+	} else if o.hostPool != nil {
+		usage = o.hostPool.Snapshot()
+	}
+	for host, count := range usage {
 		o.metrics.SetSSHHostUsage(host, count)
+	}
+	if o.pools != nil {
+		o.pools.pruneRetired()
 	}
 
 	// Emit every declared budget reason, so a reason that clears reports
@@ -1061,7 +1085,67 @@ func (o *Orchestrator) applyWorkerConfig(cfg config.ServiceConfig) []config.Advi
 	o.sshStrictHostKeyChecking = wc.SSHStrictHostKeyChecking
 	o.sshPassEnv = wc.SSHPassEnv
 	o.sshDisallowPassEnv = wc.SSHDisallowPassEnv
+	// A pool definition that does not parse keeps the named pools already
+	// in force. The load path rejects that configuration, so this is the
+	// backstop for a caller that applied the section on its own.
+	if o.pools != nil && wc.PoolError() == nil {
+		o.pools.ApplyNamed(wc.Pools)
+		o.notePoolCapacity()
+	}
 	return wc.Warnings
+}
+
+// notePoolCapacity logs the named pools when their configuration
+// changes. Usage is omitted so a tick that only moves a session does
+// not repeat the record.
+func (o *Orchestrator) notePoolCapacity() {
+	if o.pools == nil || !o.pools.HasNamed() {
+		o.poolLogKey = ""
+		return
+	}
+	key := o.pools.signature()
+	if key == o.poolLogKey {
+		return
+	}
+	o.poolLogKey = key
+	o.logger.Info("worker pools", poolLogAttrs(o.pools.Accounts())...)
+}
+
+// poolLogAttrs renders each pool's capacity and usage. Capacity is
+// omitted when the pool is local or the per-host cap is unlimited.
+func poolLogAttrs(accounts []WorkerPoolAccount) []any {
+	attrs := make([]any, 0, len(accounts))
+	for _, acct := range accounts {
+		fields := []any{
+			slog.Bool("local", acct.Local),
+			slog.Int("used", acct.Used),
+		}
+		if acct.Capacity != nil {
+			fields = append(fields, slog.Int("capacity", *acct.Capacity))
+		}
+		if len(acct.Hosts) > 0 {
+			hosts := make([]string, len(acct.Hosts))
+			for i, host := range acct.Hosts {
+				hosts[i] = host.Host
+			}
+			fields = append(fields, slog.Any("hosts", hosts))
+		}
+		attrs = append(attrs, slog.Group(acct.Name, fields...))
+	}
+	return attrs
+}
+
+// hasNamedPools reports whether the workflow configured worker.pools.
+func (o *Orchestrator) hasNamedPools() bool {
+	return o.pools != nil && o.pools.HasNamed()
+}
+
+// poolFor returns the host pool a dispatch of poolName acquires from.
+func (o *Orchestrator) poolFor(name string) *HostPool {
+	if o.pools == nil {
+		return o.hostPool
+	}
+	return o.pools.For(name)
 }
 
 // applyStartConfig writes the State fields the snapshot and the first dispatch
@@ -1300,6 +1384,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	held := newHeldPass(o.state.Held, passStart, spendHoldEntry(spendHold, o.state.SpendCeilings), usageHold)
 
 	var dispatched, dispatchedByRule, dispatchedByDefault, dispatchedByFallback int
+	saturatedPools := map[string]struct{}{}
 	var heldByBlockers, blockersUnresolvedHeld, blockersNotReadHeld, blockersIncompleteHeld int
 	var readFailures int
 	for i, issue := range input {
@@ -1311,7 +1396,10 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 			o.once.deferAll(input[i:])
 			break
 		}
-		if o.hostPool.IsSSHEnabled() && !o.hostPool.HasCapacity() {
+		// With a single pool, a full SSH pool holds every later candidate.
+		// Named pools are selected after the rule resolves, so a full
+		// default pool must not stop an issue destined for another pool.
+		if !o.hasNamedPools() && o.hostPool.IsSSHEnabled() && !o.hostPool.HasCapacity() {
 			held.holdEligible(input[i:], o.state, activeSet, terminalSet, HeldEntry{Reason: SkipSSHHostsFull})
 			o.once.deferAll(input[i:])
 			break
@@ -1410,16 +1498,38 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 			continue
 		}
 
-		host, ok := o.hostPool.AcquireHost(issue.ID, "")
+		pool := o.poolFor(resolution.WorkerPool)
+		host, ok := pool.AcquireHost(issue.ID, "")
 		if !ok {
 			held.hold(issue, HeldEntry{Reason: SkipSSHHostsFull})
+			if o.hasNamedPools() {
+				poolName := resolution.WorkerPool
+				if poolName == "" {
+					poolName = config.DefaultWorkerPoolName
+				}
+				if _, logged := saturatedPools[poolName]; !logged {
+					saturatedPools[poolName] = struct{}{}
+					fields := []any{
+						slog.String("pool", poolName),
+						slog.Int("used", pool.Used()),
+						slog.String("issue_id", issue.ID),
+						slog.String("issue_identifier", issue.Identifier),
+					}
+					if pool.IsSSHEnabled() && pool.Limit() > 0 {
+						fields = append(fields, slog.Int("capacity", pool.Limit()*len(pool.Hosts())))
+					}
+					o.logger.Info("dispatch deferred by worker pool capacity", fields...)
+				}
+				o.once.deferFor(issue.ID, deferSlot)
+				continue
+			}
 			held.holdEligible(input[i+1:], o.state, activeSet, terminalSet, HeldEntry{Reason: SkipSSHHostsFull})
 			o.once.deferAll(input[i:])
 			break
 		}
 		attemptSettings := o.resolveAttemptSettings(cfg, resolution)
 		if len(attemptSettings.Refusals) > 0 {
-			o.hostPool.ReleaseHost(issue.ID)
+			pool.ReleaseHost(issue.ID)
 			o.logger.Error("agent settings refused",
 				slog.Any("error", PreflightResult{Errors: attemptSettings.Refusals}),
 				slog.String("rule_name", resolution.RuleName),
@@ -1439,7 +1549,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		if release != nil {
 			comments, err := o.trackerAdapter.FetchIssueComments(ctx, issue.ID)
 			if err != nil {
-				o.hostPool.ReleaseHost(issue.ID)
+				pool.ReleaseHost(issue.ID)
 				issueLog.Warn("park release comment read failed, holding issue", slog.Any("error", err))
 				held.hold(issue, HeldEntry{Reason: SkipParkCommentsUnread})
 				o.once.deferFor(issue.ID, deferTick)
@@ -1447,7 +1557,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 			}
 			posted, err = o.store.ListPostedComments(ctx, issue.ID)
 			if err != nil {
-				o.hostPool.ReleaseHost(issue.ID)
+				pool.ReleaseHost(issue.ID)
 				issueLog.Warn("park release posted-comment record read failed, holding issue", slog.Any("error", err))
 				held.hold(issue, HeldEntry{Reason: SkipParkCommentsUnread})
 				o.once.deferFor(issue.ID, deferTick)
@@ -1499,11 +1609,11 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		plan := o.planRefinement(dispatchCtx, issue, resolution, cfg, issueLog)
 		switch plan.Action {
 		case refineHold:
-			o.hostPool.ReleaseHost(issue.ID)
+			pool.ReleaseHost(issue.ID)
 			o.once.deferFor(issue.ID, deferTick)
 			continue
 		case refineStop:
-			o.hostPool.ReleaseHost(issue.ID)
+			pool.ReleaseHost(issue.ID)
 			o.once.drop(issue.ID)
 			continue
 		case refineNone:
@@ -1569,6 +1679,9 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		}
 		if plan.Action == refineSession {
 			dispatchLog = append(dispatchLog, slog.String("kind", jobKindRefinement))
+		}
+		if resolution.WorkerPool != "" {
+			dispatchLog = append(dispatchLog, slog.String("worker_pool", resolution.WorkerPool))
 		}
 		logging.WithIssue(o.logger, issue.ID, issue.Identifier).Info("issue dispatched", dispatchLog...)
 		o.metrics.IncDispatches(outcomeSuccess)
@@ -2806,6 +2919,7 @@ func (o *Orchestrator) drainRunningWorkers() {
 				Metrics:                           o.metrics,
 				OnRefinement:                      func(done refinementExit) { o.finishRefinement(drainCtx, done) },
 				HostPool:                          o.hostPool,
+				HostPools:                         o.pools,
 				Router:                            o.router,
 				CIProvider:                        o.ciProvider,
 				SCMAdapter:                        o.scmAdapter,

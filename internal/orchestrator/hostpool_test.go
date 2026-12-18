@@ -502,6 +502,21 @@ func TestParseWorkerConfig_SSHPassEnv(t *testing.T) {
 			wantWarningVariables: []string{"", "", "", "", "", "SORTIE_TEST_SSH_PASS_ENV_UNSET"},
 		},
 		{
+			name: "a named remote pool warns about an unset pass variable the same way the default list does",
+			workerSection: map[string]any{
+				"ssh_pass_env": []any{"SORTIE_TEST_SSH_PASS_ENV_UNSET"},
+				"pools": map[string]any{
+					"macos": map[string]any{"ssh_hosts": []any{"mac-build-1"}},
+				},
+			},
+			wantListed: []string{"SORTIE_TEST_SSH_PASS_ENV_UNSET"},
+			wantWarningMessages: []string{
+				"ssh_pass_env variable is not set or empty in the orchestrator environment",
+			},
+			wantWarningIndexes:   []int{-1},
+			wantWarningVariables: []string{"SORTIE_TEST_SSH_PASS_ENV_UNSET"},
+		},
+		{
 			name: "disallowed listed variable and a disallow-list entry warning, in order, with hosts configured",
 			workerSection: map[string]any{
 				"ssh_hosts":             []any{"host-a"},

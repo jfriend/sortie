@@ -1390,6 +1390,11 @@ type State struct {
 	// on every poll tick. A nil limit is unlimited. Runtime-only.
 	WIP WIPPolicy
 
+	// WorkerPools is named host-pool accounting. Nil when the workflow
+	// names no pools. The event loop replaces the slice; readers must
+	// not mutate it.
+	WorkerPools []WorkerPoolAccount
+
 	// MaxTokens mirrors config.Agent.MaxTokens for the in-flight token
 	// ceiling, refreshed on every poll tick. 0 means unlimited. Written
 	// only on the event-loop goroutine.
@@ -2100,6 +2105,10 @@ type RuntimeSnapshotResult struct {
 	// WIP is the work-in-progress usage and limits at capture. Rules is never nil.
 	WIP WIPAccount `json:"wip"`
 
+	// WorkerPools is named host-pool accounting at capture. Omitted when
+	// the workflow names no pools.
+	WorkerPools []WorkerPoolAccount `json:"worker_pools,omitempty"`
+
 	// ActiveOrder maps every issue ID the row lists hold to its order time.
 	// It shares nothing with State.
 	ActiveOrder map[string]time.Time `json:"-"`
@@ -2555,6 +2564,7 @@ func captureSnapshot(state *State) *snapshotCapture {
 	snap.BetweenStages = snapshotBetweenStages(state)
 	snap.Held = snapshotHeld(state)
 	snap.WIP = WIPAccountOf(state)
+	snap.WorkerPools = state.WorkerPools
 	snap.ActiveOrder = activeOrderOf(state)
 
 	c.usageWindows = capturedUsageWindowsOf(state)

@@ -139,6 +139,10 @@ type HandleWorkerExitParams struct {
 	// HostPool releases hosts on exit. Nil means no release (local or tests).
 	HostPool *HostPool
 
+	// HostPools, when set, releases the assignment from every pool. A
+	// named pool's assignment is not on HostPool. Nil releases HostPool only.
+	HostPools *HostPools
+
 	// CIProvider, when non-nil, lets HandleWorkerExit seed a pending CI
 	// reaction on normal exits.
 	CIProvider domain.CIStatusProvider
@@ -262,8 +266,12 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 	measured := entry.UsageMeasured || workerResult.UsageMeasured
 
 	// ReleaseHost is a no-op when issueID has no assignment, so calling it
-	// unconditionally is safe.
-	if params.HostPool != nil {
+	// unconditionally is safe. HostPools covers the default pool and every
+	// named pool; HostPool is the single-pool path.
+	switch {
+	case params.HostPools != nil:
+		params.HostPools.Release(workerResult.IssueID)
+	case params.HostPool != nil:
 		params.HostPool.ReleaseHost(workerResult.IssueID)
 	}
 

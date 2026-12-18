@@ -23,7 +23,8 @@ type HostPool struct {
 
 // NewHostPool creates a HostPool from config. If hosts is nil or
 // empty, the pool operates in local mode: AcquireHost always returns
-// ("", true) and ReleaseHost is a no-op.
+// ("", true) and records the assignment so Used can count it.
+// Snapshot stays host-only and never includes the local assignment.
 func NewHostPool(hosts []string, maxPerHost int) *HostPool {
 	deduped := deduplicateHosts(hosts)
 	usage := make(map[string]int, len(deduped))
@@ -46,6 +47,7 @@ func NewHostPool(hosts []string, maxPerHost int) *HostPool {
 // position. Returns ("", false) when all hosts are at capacity.
 func (hp *HostPool) AcquireHost(issueID, preferredHost string) (string, bool) {
 	if len(hp.hosts) == 0 {
+		hp.assignments[issueID] = ""
 		return "", true
 	}
 
@@ -80,17 +82,46 @@ func (hp *HostPool) AcquireHost(issueID, preferredHost string) (string, bool) {
 }
 
 // ReleaseHost decrements the usage counter for the host assigned to
-// issueID and removes the assignment. No-op if issueID has no
-// assignment (local mode or already released).
+// issueID and removes the assignment. A local assignment is removed
+// without touching the host-usage map. No-op if issueID has no
+// assignment.
 func (hp *HostPool) ReleaseHost(issueID string) {
 	host, ok := hp.assignments[issueID]
 	if !ok {
 		return
 	}
 	delete(hp.assignments, issueID)
+	if host == "" {
+		return
+	}
 	if hp.usage[host] > 0 {
 		hp.usage[host]--
 	}
+}
+
+// Used reports how many issues currently hold an assignment, local
+// assignments included.
+func (hp *HostPool) Used() int {
+	if hp == nil {
+		return 0
+	}
+	return len(hp.assignments)
+}
+
+// Limit reports the per-host concurrency cap. Zero means unlimited.
+func (hp *HostPool) Limit() int {
+	if hp == nil {
+		return 0
+	}
+	return hp.maxPerHost
+}
+
+// Hosts returns a copy of the configured host list. Nil in local mode.
+func (hp *HostPool) Hosts() []string {
+	if hp == nil || len(hp.hosts) == 0 {
+		return nil
+	}
+	return slices.Clone(hp.hosts)
 }
 
 // HostFor returns the host assigned to issueID, or "" if none.
@@ -227,6 +258,33 @@ type WorkerConfig struct {
 	// values are valid or absent. The caller reports these through
 	// [LogAdvisories].
 	Warnings []config.Advisory
+
+	// Pools are the named host pools. Nil when worker.pools is omitted.
+	Pools []config.WorkerPool
+
+	// poolErr is set when worker.pools does not parse. The default
+	// ssh_hosts list is still applied; named pools stay as they were.
+	poolErr error
+}
+
+// PoolError returns the error from parsing worker.pools, or nil when
+// the section omitted pools or parsed them.
+func (wc WorkerConfig) PoolError() error {
+	return wc.poolErr
+}
+
+// ServesRemote reports whether any dispatch can leave the orchestrator
+// host: worker.ssh_hosts is non-empty, or a named pool lists SSH hosts.
+func (wc WorkerConfig) ServesRemote() bool {
+	if len(wc.SSHHosts) > 0 {
+		return true
+	}
+	for _, pool := range wc.Pools {
+		if !pool.Local && len(pool.SSHHosts) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseWorkerConfig parses the worker extension section. Returns a
@@ -284,7 +342,11 @@ func ParseWorkerConfig(workerSection map[string]any, envRefPaths map[string]bool
 
 	hosts = deduplicateHosts(hosts)
 
-	if len(hosts) > 0 {
+	pools, poolErr := config.ParseWorkerPools(workerSection, nil)
+
+	// The pass list is workflow-wide, so a named remote pool warns the
+	// same way the default host list does.
+	if (WorkerConfig{SSHHosts: hosts, Pools: pools}).ServesRemote() {
 		for _, name := range listed {
 			if slices.Contains(disallowed, name) {
 				warnings = append(warnings, config.Advisory{
@@ -309,6 +371,8 @@ func ParseWorkerConfig(workerSection map[string]any, envRefPaths map[string]bool
 		SSHPassEnv:               listed,
 		SSHDisallowPassEnv:       disallowed,
 		Warnings:                 warnings,
+		Pools:                    pools,
+		poolErr:                  poolErr,
 	}
 }
 

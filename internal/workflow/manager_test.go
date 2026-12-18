@@ -795,6 +795,52 @@ func rejectBothEmpty(cfg config.ServiceConfig) error {
 	return nil
 }
 
+func TestManager_WorkerPools(t *testing.T) {
+	t.Parallel()
+
+	workflow := func(worker, rule string) []byte {
+		return []byte("---\npolling:\n  interval_ms: 5000\nagent:\n  kind: mock\n" + worker + "dispatch:\n  rules:\n    - name: engine\n      agent: mock\n" + rule + "---\nDo {{ .issue.title }}.\n")
+	}
+	good := workflow("worker:\n  pools:\n    local:\n      local: true\n    macos:\n      ssh_hosts:\n        - mac-build-1\n", "      worker_pool: local\n")
+	bad := workflow("worker:\n  pools:\n    box: {}\n", "      worker_pool: box\n")
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "WORKFLOW.md")
+	mustWriteFile(t, path, bad)
+	if _, err := NewManager(path, testLogger()); err == nil {
+		t.Fatal("NewManager() error = nil, want an invalid pool to fail the load")
+	}
+
+	mustWriteFile(t, path, good)
+	mgr, err := NewManager(path, testLogger())
+	if err != nil {
+		t.Fatalf("NewManager() error = %v", err)
+	}
+	if got := mgr.Config().Dispatch.Rules; len(got) != 1 || got[0].WorkerPool != "local" {
+		t.Fatalf("rules = %+v, want the engine rule on the local pool", got)
+	}
+
+	mustWriteFile(t, path, bad)
+	if err := mgr.Reload(); err == nil {
+		t.Fatal("Reload() error = nil, want the invalid pool to be rejected")
+	}
+	if mgr.LastLoadError() == nil {
+		t.Error("LastLoadError() = nil, want the rejection")
+	}
+	if got := mgr.Config().Dispatch.Rules; len(got) != 1 || got[0].WorkerPool != "local" {
+		t.Fatalf("rules after a rejected reload = %+v, want the previous rule kept", got)
+	}
+
+	omitted := workflow("", "")
+	mustWriteFile(t, path, omitted)
+	if err := mgr.Reload(); err != nil {
+		t.Fatalf("Reload() without pools error = %v, want the previous worker.ssh_hosts behavior", err)
+	}
+	if got := mgr.Config().Dispatch.Rules; len(got) != 1 || got[0].WorkerPool != "" {
+		t.Fatalf("rules without pools = %+v, want an empty worker pool", got)
+	}
+}
+
 func TestManager_ReloadValidatorRejects(t *testing.T) {
 	t.Parallel()
 
