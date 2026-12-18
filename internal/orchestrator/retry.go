@@ -439,10 +439,19 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		blocked = true
 	}
 
-	// holdSessionType releases one retry whose own session type is at its
-	// cap. It does not mark the issue budget-exhausted, and it gives back
-	// the reaction attempt the schedule already counted. An empty session
+	// holdSessionType holds one retry whose own session type is at its
+	// cap. It does not mark the issue budget-exhausted. An empty session
 	// type, including a refinement, is not held.
+	//
+	// A reaction retry is kept: its pending watch was dropped when the
+	// continuation was scheduled, and an issue in the handoff state is not
+	// a poll candidate, so a released reaction retry would never be
+	// scheduled again. It is re-armed one poll interval later with its
+	// attempt and its counted reaction attempt unchanged, like a retry the
+	// spend ceiling holds. Under ReleaseHeld (a single pass) the claim is
+	// released instead and the persisted entry is kept for a later process.
+	// A retry with no reaction kind is released: its issue is a poll
+	// candidate, and the next poll dispatches it again.
 	holdSessionType := func(reactionKind, jobKind, host string) bool {
 		sessionType := storage.SessionType(reactionKind, jobKind)
 		cap, ok := (config.AgentConfig{MaxSessions: params.MaxSessions, MaxSessionsByType: params.SessionCaps}).SessionTypeCap(sessionType)
@@ -460,6 +469,27 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		if count < cap {
 			return false
 		}
+		if reactionKind != "" {
+			if _, known := state.SessionTypeBlocked[issueID][sessionType]; !known {
+				logSessionTypeHold(log, sessionType, count, cap)
+			} else {
+				log.Debug("reaction retry still held by session type budget",
+					slog.String("session_type", sessionType),
+					slog.Int("count", count),
+					slog.Int("cap", cap),
+				)
+			}
+			noteSessionTypeBlocked(state, issueID, sessionType)
+			if params.ReleaseHeld {
+				delete(state.Claimed, issueID)
+				return true
+			}
+			rearmHeld(time.Now().Add(time.Duration(params.PollIntervalMS) * time.Millisecond))
+			if entry, ok := state.RetryAttempts[issueID]; ok {
+				entry.noStateObserved = popped.noStateObserved
+			}
+			return true
+		}
 		logSessionTypeHold(log, sessionType, count, cap)
 		noteSessionTypeBlocked(state, issueID, sessionType)
 		delete(state.Claimed, issueID)
@@ -467,12 +497,6 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 			log.Error("failed to delete retry entry after session type budget",
 				slog.Any("error", err),
 			)
-		}
-		if reactionKind != "" {
-			rkey := ReactionKey(issueID, reactionKind)
-			if n := state.ReactionAttempts[rkey]; n > 0 {
-				state.ReactionAttempts[rkey] = n - 1
-			}
 		}
 		if params.HostPool != nil && host != "" {
 			params.HostPool.ReleaseHost(issueID)
@@ -632,7 +656,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	}
 
 	if popped.ReactionKind != "" && holdSessionType(popped.ReactionKind, "", "") {
-		return
+		return params.ReleaseHeld
 	}
 
 	// Re-validate with a single-issue fetch rather than a full candidate

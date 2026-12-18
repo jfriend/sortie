@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/storage"
@@ -75,7 +76,7 @@ func TestHandleTick_SessionTypeCaps(t *testing.T) {
 func TestHandleRetryTimer_SessionTypeCap(t *testing.T) {
 	t.Parallel()
 
-	t.Run("review cap releases the review retry and keeps the attempt", func(t *testing.T) {
+	t.Run("review cap holds the review retry and keeps the attempt", func(t *testing.T) {
 		t.Parallel()
 		id := "ISS-REVIEW"
 		state := retryState(t, id, "MT-1", 1)
@@ -85,23 +86,66 @@ func TestHandleRetryTimer_SessionTypeCap(t *testing.T) {
 		tracker := &mockRetryTracker{}
 		params := defaultRetryParams(t, store, tracker)
 		params.MaxSessions = 10
+		params.PollIntervalMS = 5000
 		params.SessionCaps = map[string]int{storage.SessionTypeReview: 2, storage.SessionTypeImplementation: 3}
-		HandleRetryTimer(state, id, params)
-
-		if _, claimed := state.Claimed[id]; claimed {
-			t.Fatal("claim still held")
+		if released := HandleRetryTimer(state, id, params); released {
+			t.Fatal("hold reported a released retry")
 		}
-		if _, queued := state.RetryAttempts[id]; queued {
-			t.Fatal("retry still queued")
+
+		entry, queued := state.RetryAttempts[id]
+		if !queued {
+			t.Fatal("held review retry was dropped")
+		}
+		if entry.ReactionKind != ReactionKindReview || entry.Attempt != 1 || !entry.holdRearmed {
+			t.Fatalf("held retry = %+v, want the review retry re-armed with attempt 1", entry)
+		}
+		if _, claimed := state.Claimed[id]; !claimed {
+			t.Fatal("held retry lost its claim")
+		}
+		if len(store.deletedIssueID) != 0 {
+			t.Fatalf("DeleteRetryEntry calls = %v, want none", store.deletedIssueID)
 		}
 		if _, held := state.BudgetExhausted[id]; held {
 			t.Fatal("type hold wrote BudgetExhausted")
 		}
-		if got := state.ReactionAttempts[ReactionKey(id, ReactionKindReview)]; got != 1 {
-			t.Fatalf("review attempts = %d, want 1", got)
+		if got := state.ReactionAttempts[ReactionKey(id, ReactionKindReview)]; got != 2 {
+			t.Fatalf("review attempts = %d, want 2", got)
 		}
 		if _, blocked := state.SessionTypeBlocked[id][storage.SessionTypeReview]; !blocked {
 			t.Fatal("review type was not recorded blocked")
+		}
+
+		// Once the review cap no longer binds, the held retry dispatches
+		// when its re-armed timer fires.
+		entry.scheduledAt = time.Now().Add(-time.Minute)
+		store.sessionsByType[storage.SessionTypeReview] = 1
+		params.TrackerAdapter = &mockRetryTracker{fetchedIssue: candidateIssue(id, "MT-1", "In Progress")}
+		HandleRetryTimer(state, id, params)
+		if _, running := state.Running[id]; !running {
+			t.Fatalf("review retry did not dispatch after the hold lifted; retry=%+v", state.RetryAttempts[id])
+		}
+	})
+
+	t.Run("review cap under ReleaseHeld releases the claim and keeps the retry row", func(t *testing.T) {
+		t.Parallel()
+		id := "ISS-REVIEW-ONCE"
+		state := retryState(t, id, "MT-4", 1)
+		state.RetryAttempts[id].ReactionKind = ReactionKindReview
+		store := &mockRetryStore{sessionsByType: map[string]int{storage.SessionTypeReview: 2}}
+		params := defaultRetryParams(t, store, &mockRetryTracker{})
+		params.SessionCaps = map[string]int{storage.SessionTypeReview: 2}
+		params.ReleaseHeld = true
+		if released := HandleRetryTimer(state, id, params); !released {
+			t.Fatal("ReleaseHeld did not report the held retry")
+		}
+		if _, claimed := state.Claimed[id]; claimed {
+			t.Fatal("claim still held")
+		}
+		if _, queued := state.RetryAttempts[id]; queued {
+			t.Fatal("retry re-armed under ReleaseHeld")
+		}
+		if len(store.deletedIssueID) != 0 {
+			t.Fatalf("DeleteRetryEntry calls = %v, want none", store.deletedIssueID)
 		}
 	})
 
