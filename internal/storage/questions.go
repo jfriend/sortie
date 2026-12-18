@@ -50,6 +50,13 @@ type Question struct {
 	ParkRequested bool
 }
 
+// QuestionListFilter selects questions for a list. An empty Status or
+// Issue does not constrain that field. Issue matches the issue id.
+type QuestionListFilter struct {
+	Status string
+	Issue  string
+}
+
 // QuestionSettlement is the set of pending questions a restart resolved
 // because their waiting call is gone.
 type QuestionSettlement struct {
@@ -77,6 +84,9 @@ type QuestionDirectory interface {
 	// stall detection: every pending or expired question, and any question
 	// that resolved at or after since.
 	ListQuestionsForStall(ctx context.Context, issueIDs []string, since time.Time) ([]Question, error)
+
+	// ListQuestions returns questions matching filter, oldest first.
+	ListQuestions(ctx context.Context, filter QuestionListFilter) ([]Question, error)
 }
 
 // QuestionStore persists operator questions and resolves a pending row

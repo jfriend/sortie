@@ -160,11 +160,76 @@ func applyQuestionWatch(state *State, params ReconcileParams, log *slog.Logger, 
 	} else if len(expired) > 0 || len(needing) > 0 {
 		log.Error("question timeout park skipped: store cannot record a park")
 	}
+	announcePendingQuestions(state, params, dir, log, ctx)
+
 	if params.StallTimeoutMS <= 0 {
 		clearQuestionStalls(state)
 		return
 	}
 	noteRunningQuestionStalls(state, dir, log, ctx, now, params.StallTimeoutMS)
+}
+
+// announcePendingQuestions publishes agent.question for each pending
+// question this process has not yet published to a destination. The tool
+// server writes the row; reconciliation in this process is what reaches
+// the notifier. A question with no subscribed destination is left pending
+// for a later tick. Delivery is detached and is not retried.
+func announcePendingQuestions(state *State, params ReconcileParams, dir storage.QuestionDirectory, log *slog.Logger, ctx context.Context) {
+	if state == nil || params.Router == nil || dir == nil {
+		return
+	}
+	pending, err := dir.ListQuestions(ctx, storage.QuestionListFilter{Status: storage.QuestionPending})
+	if err != nil {
+		log.Error("failed to list pending operator questions", slog.Any("error", err))
+		return
+	}
+	if state.QuestionAnnounced == nil {
+		state.QuestionAnnounced = map[string]struct{}{}
+	}
+	for _, q := range pending {
+		if q.ID == "" {
+			continue
+		}
+		if _, announced := state.QuestionAnnounced[q.ID]; announced {
+			continue
+		}
+		delivery := params.Router.Route(questionNotification(state, q))
+		if delivery.Empty() {
+			continue
+		}
+		state.QuestionAnnounced[q.ID] = struct{}{}
+		deliverDetached(ctx, &state.TrackerOpsWg, delivery, log, nil)
+	}
+}
+
+func questionNotification(state *State, q storage.Question) domain.Notification {
+	envelope := domain.NotificationEnvelope{
+		IssueID:    q.IssueID,
+		DispatchID: q.RunID,
+		SessionID:  q.SessionID,
+	}
+	var issueURL string
+	if entry := state.Running[q.IssueID]; entry != nil {
+		envelope.Identifier = entry.Identifier
+		envelope.DisplayID = entry.Issue.DisplayID
+		envelope.Agent = entry.AgentKind
+		issueURL = entry.Issue.URL
+	}
+	choices := q.Choices
+	if choices == nil {
+		choices = []string{}
+	}
+	return orchestratorNotification(domain.EventAgentQuestion, "", envelope, domain.QuestionFacts{
+		ID:         q.ID,
+		IssueURL:   issueURL,
+		RunID:      q.RunID,
+		Question:   q.Question,
+		Choices:    choices,
+		Context:    q.Context,
+		CreatedAt:  q.CreatedAt,
+		ExpiresAt:  q.ExpiresAt,
+		AnswerPath: domain.QuestionAnswerPath(q.ID),
+	})
 }
 
 func noteRunningQuestionStalls(state *State, dir storage.QuestionDirectory, log *slog.Logger, ctx context.Context, now time.Time, stallTimeoutMS int) {

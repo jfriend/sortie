@@ -559,7 +559,7 @@ The table is append-only. A revoke sets `revoked_at`, `revoked_by`, `revoke_reas
 | `expires_at` | TEXT | UTC timestamp, fixed width, when a pending question times out |
 | `park_requested` | INTEGER | `1` after the question expires until the coordinator has handled the park, then `0` |
 
-A pending row is answered, expired, or cancelled by one conditional update, so only one of those outcomes is stored. An answer, an expiry, and a cancellation of a row that is no longer pending leave the row unchanged. Timestamps use a fixed-width UTC text so a comparison of `expires_at` and `answered_at` matches chronological order. Indexes serve lookup by issue and status, expiry of pending rows, and the park hand-off. Migration 9006 creates the table. The `ask_operator` tool writes this table. The coordinator expires due rows, cancels pending rows whose session is gone after a restart, and parks a timeout.
+A pending row is answered, expired, or cancelled by one conditional update, so only one of those outcomes is stored. An answer, an expiry, and a cancellation of a row that is no longer pending leave the row unchanged. Timestamps use a fixed-width UTC text so a comparison of `expires_at` and `answered_at` matches chronological order. Indexes serve lookup by issue and status, expiry of pending rows, and the park hand-off. Migration 9006 creates the table. The `ask_operator` tool writes this table. The coordinator expires due rows, cancels pending rows whose session is gone after a restart, and parks a timeout. It also lists the table for the question API and publishes `agent.question` for a pending row this process has not yet announced to a destination. Answering a question does not change `park_requested`.
 
 ### 19.3 Migration Strategy
 

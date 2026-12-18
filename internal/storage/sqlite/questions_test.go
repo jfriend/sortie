@@ -219,3 +219,41 @@ func TestQuestionsListForStall(t *testing.T) {
 		t.Fatalf("empty issue list = %+v, %v", empty, err)
 	}
 }
+
+func TestListQuestionsFilters(t *testing.T) {
+	t.Parallel()
+
+	s := openTestStore(t)
+	migrateOrFatal(t, s)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	for _, q := range []storage.Question{
+		{ID: "b", IssueID: "issue-2", Question: "second", CreatedAt: now.Add(time.Second), ExpiresAt: now.Add(time.Hour)},
+		{ID: "a", IssueID: "issue-1", Question: "first", CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+	} {
+		if _, err := s.CreateQuestion(t.Context(), q); err != nil {
+			t.Fatalf("CreateQuestion %s: %v", q.ID, err)
+		}
+	}
+	if _, err := s.AnswerQuestion(t.Context(), "a", "yes", "ada", now.Add(2*time.Second)); err != nil {
+		t.Fatalf("AnswerQuestion: %v", err)
+	}
+
+	all, err := s.ListQuestions(t.Context(), storage.QuestionListFilter{})
+	if err != nil {
+		t.Fatalf("ListQuestions: %v", err)
+	}
+	if len(all) != 2 || all[0].ID != "a" || all[1].ID != "b" {
+		t.Fatalf("all = %+v, want a then b", all)
+	}
+	pending, err := s.ListQuestions(t.Context(), storage.QuestionListFilter{Status: storage.QuestionPending, Issue: "issue-2"})
+	if err != nil {
+		t.Fatalf("filtered ListQuestions: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ID != "b" || pending[0].Status != storage.QuestionPending {
+		t.Fatalf("filtered = %+v", pending)
+	}
+	none, err := s.ListQuestions(t.Context(), storage.QuestionListFilter{Status: storage.QuestionPending, Issue: "issue-1"})
+	if err != nil || len(none) != 0 {
+		t.Fatalf("answered issue pending = %+v, %v", none, err)
+	}
+}

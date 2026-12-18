@@ -305,6 +305,48 @@ var apiRoutes = []apiRoute{
 		),
 	},
 	{
+		pattern:     "/api/v1/questions",
+		tag:         tagActions,
+		summary:     "List operator questions",
+		description: "Returns operator questions, oldest first. `status` is `pending`, `answered`, `expired`, or `cancelled`; omitted, every status is returned. `issue` matches the issue id. Each row includes `id`, `issue_id`, `run_id`, `question`, `choices`, `context`, `status`, `created_at`, `expires_at`, and `answer_path`. `issue_identifier` and `issue_url` are present when the current snapshot knows the issue. `answer`, `answered_by`, and `answered_at` are present once the question has an answer or a resolution time. Requires a loopback client and `Authorization: Bearer` matching a configured admin token hash. A non-loopback client is `403` `grants_not_loopback` even when the bearer is valid. Off, with `403` `grants_disabled`, until a hash is configured. A missing bearer is `401` `bearer_required`. A bearer that matches no hash is `401` `bearer_rejected`. An unknown `status` is `400` `invalid_parameter`.",
+		method:      http.MethodGet,
+		query:       []string{"status", "issue"},
+		headers:     []string{"Authorization"},
+		params: map[string]apiParam{
+			"status": {
+				description: "pending, answered, expired, or cancelled. Omitted returns every status.",
+				schema:      map[string]any{"type": "string", "enum": []string{"pending", "answered", "expired", "cancelled"}},
+			},
+			"issue": textParam,
+			"Authorization": {
+				required:    true,
+				description: "Bearer token whose SHA-256 is configured on the daemon.",
+				schema:      map[string]any{"type": "string"},
+			},
+		},
+		responses: slices.Concat(
+			jsonResponses(reflect.TypeFor[questionListResponse](), http.StatusOK),
+			errorResponses(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusServiceUnavailable),
+		),
+	},
+	{
+		pattern:     "/api/v1/questions/{id}/answer",
+		tag:         tagActions,
+		summary:     "Answer an operator question",
+		description: "Records an answer on a pending question and unblocks the waiting ask_operator call. The body is `{\"answer\",\"answered_by\"}`. `answer` is required and must not be only whitespace. `answered_by` names who answered and may be empty. Requires a loopback client and the same bearer as the question list. A non-loopback client is `403` `grants_not_loopback`. Off, with `403` `grants_disabled`, until a hash is configured. An unknown id is `404` `question_not_found`. A question that is already answered, expired, or cancelled, including one cancelled because its session ended, is `409` `question_not_pending` and the park is left unchanged. An empty answer is `400` `empty_answer`. A body that is not the expected JSON is `400` `invalid_body`.",
+		method:      http.MethodPost,
+		headers:     []string{"Authorization"},
+		params: map[string]apiParam{"Authorization": {
+			required:    true,
+			description: "Bearer token whose SHA-256 is configured on the daemon.",
+			schema:      map[string]any{"type": "string"},
+		}},
+		responses: slices.Concat(
+			jsonResponses(reflect.TypeFor[questionResponse](), http.StatusOK),
+			errorResponses(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError, http.StatusServiceUnavailable),
+		),
+	},
+	{
 		pattern:     "/api/v1/reactions/{identifier}/{kind}/check",
 		tag:         tagActions,
 		summary:     "Check a pending reaction now",

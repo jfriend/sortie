@@ -1086,15 +1086,19 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 			running:      func() []runstats.RunningSession { return runningSessions(o.RunningTurns()) },
 		}
 		srv = server.New(server.Params{
-			SnapshotFn:       o.SnapshotFunc(),
-			RefreshFn:        o.RefreshFunc(),
-			RetryNowFn:       o.RetryNowFunc(),
-			AcknowledgeFn:    o.AcknowledgeFunc(),
-			CheckNowFn:       o.CheckNowFunc(),
-			GrantAuth:        br.grantAuth,
-			GrantFn:          o.GrantFunc(),
-			RevokeGrantFn:    o.RevokeGrantFunc(),
-			ListGrantsFn:     o.ListGrantsFunc(),
+			SnapshotFn:      o.SnapshotFunc(),
+			RefreshFn:       o.RefreshFunc(),
+			RetryNowFn:      o.RetryNowFunc(),
+			AcknowledgeFn:   o.AcknowledgeFunc(),
+			CheckNowFn:      o.CheckNowFunc(),
+			GrantAuth:       br.grantAuth,
+			GrantFn:         o.GrantFunc(),
+			RevokeGrantFn:   o.RevokeGrantFunc(),
+			ListGrantsFn:    o.ListGrantsFunc(),
+			ListQuestionsFn: store.ListQuestions,
+			AnswerQuestionFn: func(ctx context.Context, id, answer, answeredBy string) (storage.Question, error) {
+				return store.AnswerQuestion(ctx, id, answer, answeredBy, time.Now().UTC())
+			},
 			WorkflowShapeFn:  o.WorkflowShape,
 			HealthFn:         o.Health,
 			Logger:           br.logger,

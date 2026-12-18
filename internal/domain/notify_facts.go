@@ -169,6 +169,26 @@ type BudgetHeldFacts struct {
 	ExhaustedAt time.Time
 }
 
+// QuestionFacts is the content of agent.question. The orchestrator fills
+// it from the pending question row and the running issue, when that issue
+// is in memory.
+type QuestionFacts struct {
+	ID         string
+	IssueURL   string
+	RunID      string
+	Question   string
+	Choices    []string
+	Context    string
+	CreatedAt  time.Time
+	ExpiresAt  time.Time
+	AnswerPath string
+}
+
+// QuestionAnswerPath is the loopback route that records an answer for id.
+func QuestionAnswerPath(id string) string {
+	return "/api/v1/questions/" + id + "/answer"
+}
+
 func (SessionStartedFacts) messageFacts()            {}
 func (SessionCompletedFacts) messageFacts()          {}
 func (SessionStoppedFacts) messageFacts()            {}
@@ -184,3 +204,4 @@ func (MergeCompletionFacts) messageFacts()           {}
 func (MergeCompletionMissingSHAFacts) messageFacts() {}
 func (StageFacts) messageFacts()                     {}
 func (BudgetHeldFacts) messageFacts()                {}
+func (QuestionFacts) messageFacts()                  {}

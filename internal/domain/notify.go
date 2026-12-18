@@ -50,6 +50,7 @@ const (
 	EventBudgetHeld                EventType = "budget.held"
 	EventStageAdvanced             EventType = "stage.advanced"
 	EventStageNotAdvanced          EventType = "stage.not_advanced"
+	EventAgentQuestion             EventType = "agent.question"
 	EventAgentMessage              EventType = "agent.message"
 )
 
@@ -72,6 +73,7 @@ var eventTypes = []EventType{
 	EventBudgetHeld,
 	EventStageAdvanced,
 	EventStageNotAdvanced,
+	EventAgentQuestion,
 	EventAgentMessage,
 }
 
@@ -87,7 +89,8 @@ func (t EventType) Valid() bool {
 }
 
 // FromOrchestrator reports whether the orchestrator produces t: every
-// valid type except [EventAgentMessage].
+// valid type except [EventAgentMessage]. [EventAgentQuestion] is produced
+// by reconciliation when a pending operator question is first seen.
 func (t EventType) FromOrchestrator() bool {
 	return t.Valid() && t != EventAgentMessage
 }
@@ -107,7 +110,8 @@ func (t EventType) Severity() string {
 		EventEscalationAutoMerge,
 		EventEscalationMergeCompletion,
 		EventBudgetHeld,
-		EventStageNotAdvanced:
+		EventStageNotAdvanced,
+		EventAgentQuestion:
 		return "warning"
 	default:
 		return ""
