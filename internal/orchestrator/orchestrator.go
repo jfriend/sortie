@@ -1293,6 +1293,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		WorkspaceRoot:                     cfg.Workspace.Root,
 		CITriage:                          o.ciTriage,
 		SkipReactions:                     o.once != nil && !o.once.followReactions,
+		Questions:                         questionWatch(cfg, o.store),
 	})
 
 	// Sweep workspaces periodically to catch issues that transitioned after

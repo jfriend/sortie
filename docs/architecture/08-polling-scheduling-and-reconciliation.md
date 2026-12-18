@@ -271,7 +271,9 @@ Part A: Stall detection
   - the later of `last_agent_timestamp` and the time of the newest agent event the worker relayed toward the event loop (an event still queued or dropped counts), if any event has been seen, else
   - `started_at`
 - If `elapsed_ms > agent.stall_timeout_ms`, terminate the worker unconditionally, then queue a retry when the retry slot is free or defer to the incumbent already occupying it, re-emitting the cancellation warning on every stalled tick either way (Section 7.5).
-- If `stall_timeout_ms <= 0`, skip stall detection entirely.
+- While `questions.enabled` is true and the issue has a pending `ask_operator` question whose expiry is still ahead, measure `elapsed_ms` from the current time, so the wait does not count. The pause lasts at most until `questions.timeout_ms` after the question was asked. After the question is answered, expires, or is cancelled, measure from the later of that resolution time and the last agent event, so the wait itself does not immediately look like a stall. A pending question whose expiry has passed does not pause detection.
+- On the same tick, before stall detection, expire pending questions whose expiry has passed and park each issue whose question timed out and that is not already parked. The park label is `questions.needs_input_label`. A timeout already handed to the park path is not parked again.
+- If `stall_timeout_ms <= 0`, skip stall detection entirely. Expiring a question and parking a timeout still run when `questions.enabled` is true.
 
 Part B: Tracker state refresh
 

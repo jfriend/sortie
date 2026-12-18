@@ -351,7 +351,7 @@ The reset point is read from `run_history` inside the write, so a work-observed 
 | `issue_id`      | TEXT PK | Tracker-internal issue ID                                          |
 | `identifier`    | TEXT    | Human-readable ticket key                                          |
 | `display_id`    | TEXT    | Qualified display form; empty when the tracker needs none          |
-| `reason`        | TEXT    | `agent_blocked` or `handoff_absence`                                |
+| `reason`        | TEXT    | `agent_blocked`, `handoff_absence`, `protected_path`, or `question_timeout` |
 | `parked_state`  | TEXT    | Tracker state observed when the park was recorded; empty when unobserved |
 | `label`         | TEXT    | Parking label the orchestrator applied                             |
 | `label_applied` | INTEGER | `1` once the orchestrator has confirmed the label reached the tracker |
@@ -540,6 +540,27 @@ Every write of `run_events` updates `bytes` in its own transaction, so the figur
 
 The table is append-only. A revoke sets `revoked_at`, `revoked_by`, `revoke_reason`, and `revoke_approved_by` and leaves the row, including the original `approved_by` and `reason`. The effective session ceiling of an issue is `agent.max_sessions` plus the sum of its active grants. A grant does not raise `agent.max_cost_usd`. A non-positive configured session base stays unlimited: grants do not create a finite ceiling from an unlimited one and do not lower a finite one. With no active grant the session ceiling is the configured base. A partial index on (`issue_id`, `kind`) where `revoked_at` is null serves the active sum. The orchestrator writes the table on its event loop. Migration 9002 creates the table.
 
+**`questions`**: one operator question asked by `ask_operator`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | TEXT | Primary key. Generated when the question is asked |
+| `issue_id` | TEXT | Tracker issue id |
+| `run_id` | TEXT | Dispatch id of the session that asked |
+| `session_id` | TEXT | Session id of that dispatch, empty until one is known |
+| `question` | TEXT | The question text. Not empty |
+| `choices` | TEXT | JSON array of choice strings. `[]` when the question has none |
+| `context` | TEXT | Extra text supplied with the question. Empty when omitted |
+| `status` | TEXT | `pending`, `answered`, `expired`, or `cancelled` |
+| `answer` | TEXT | The answer text. Empty until answered |
+| `answered_by` | TEXT | Who answered. Empty until answered |
+| `created_at` | TEXT | UTC timestamp, fixed width, when the question was stored |
+| `answered_at` | TEXT | UTC timestamp, fixed width, when the question was answered, expired, or cancelled. Null while pending |
+| `expires_at` | TEXT | UTC timestamp, fixed width, when a pending question times out |
+| `park_requested` | INTEGER | `1` after the question expires until the coordinator has handled the park, then `0` |
+
+A pending row is answered, expired, or cancelled by one conditional update, so only one of those outcomes is stored. An answer, an expiry, and a cancellation of a row that is no longer pending leave the row unchanged. Timestamps use a fixed-width UTC text so a comparison of `expires_at` and `answered_at` matches chronological order. Indexes serve lookup by issue and status, expiry of pending rows, and the park hand-off. Migration 9006 creates the table. The `ask_operator` tool writes this table. The coordinator expires due rows, cancels pending rows whose session is gone after a restart, and parks a timeout. It also lists the table for the question API and publishes `agent.question` for a pending row this process has not yet announced to a destination. Answering a question does not change `park_requested`.
+
 ### 19.3 Migration Strategy
 
 - Migrations belong to each store. They are written in that store's SQL dialect, ship inside it, are numbered sequentially, and are applied in order at startup by the place that opens the database. Every store carries the same tables. The storage contracts define no table and no migration.
@@ -555,7 +576,7 @@ A store belongs to one deployment and has one writer, the deployment's active co
 
 - **Backend selection.** SQLite is the default store and a production store for one coordinator. PostgreSQL is a store the operator selects for managed backups and recovery, a store not tied to one disk, and a standby coordinator. It does not admit a second writer. The backend and its connection settings belong to the process-level configuration. A deployment with one workflow and no process-level file MAY set them in that workflow's front matter, beside `db_path`. In a deployment with several workflows, a workflow file that sets a process-wide value is refused at load. Connection secrets use `$VAR` indirection (Section 6).
 - **Single-writer guard.** On SQLite the active coordinator holds an exclusive lock on the database file, and a second coordinator refuses to start. On PostgreSQL the active coordinator holds a writer lease, a row whose expiry the database server's clock decides, and renews it. A standby waits until the lease expires and then takes it. Every coordinator write carries the lease generation, so a write from a coordinator that lost its lease fails. A connection-bound advisory lock alone does not satisfy this guard.
-- **Readers.** `sortie stats` and the tool server that serves the session tools open the store as readers on either backend. A reader never takes the writer lock or the lease and never writes. On SQLite it opens the file read-only; on PostgreSQL it connects with read-only access.
+- **Readers.** `sortie stats` opens the store as a reader and never writes. The tool server opens a read-only connection for the session tools that only read. `ask_operator`, when questions are enabled, opens one more connection and writes only the `questions` table. Both SQLite connections set a short busy timeout so one statement waits instead of failing the other's. The coordinator remains the only writer of every other table and the only process that parks an issue. On PostgreSQL a reader connects with read-only access.
 - **Scope key.** Every issue-keyed record carries the globally unique workflow identifier (Section 3.4), so two workflows whose trackers number issues identically never share a row. Records also carry the scope they belong to wherever a cap, budget, credential, or role binding is enforced per scope.
 - **Identity.** Users, credentials, sessions, and role bindings live in the store, never in process memory or local files, so a standby coordinator serves them after takeover. Credentials are stored hashed.
 - **Execution leases.** Each dispatched session has a lease row naming the execution host that holds it. Execution hosts never write the store; the coordinator writes these rows.

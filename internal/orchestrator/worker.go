@@ -251,7 +251,9 @@ type WorkerResult struct {
 }
 
 // SessionToolRegistryFunc builds the first-turn tool advertisement.
-type SessionToolRegistryFunc func(ctx context.Context, issueID, workspacePath string) (*domain.ToolRegistry, error)
+// agentKind is the kind frozen for the worker, so the advertisement can
+// include tools that only some kinds run.
+type SessionToolRegistryFunc func(ctx context.Context, issueID, workspacePath, agentKind string) (*domain.ToolRegistry, error)
 
 // AgentToolChannelFunc reports whether a session of the given kind can
 // execute the registry's tools. A nil [WorkerDeps.AgentToolChannelFunc]
@@ -1578,7 +1580,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 					slog.String("agent_kind", agentKind))
 			default:
 				if deps.SessionToolRegistryFunc != nil {
-					sessionReg, err := deps.SessionToolRegistryFunc(ctx, issue.ID, wsResult.Path)
+					sessionReg, err := deps.SessionToolRegistryFunc(ctx, issue.ID, wsResult.Path, agentKind)
 					if err != nil {
 						logger.Warn("failed to build session tool advertisement", slog.Any("error", err))
 					} else if sessionReg != nil && sessionReg.Len() > 0 {

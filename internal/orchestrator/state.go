@@ -125,6 +125,15 @@ type RunningEntry struct {
 
 	LastAgentTimestamp time.Time
 
+	// questionStallUntil pauses stall detection until this time while an
+	// operator question is pending. Zero means no pause.
+	questionStallUntil time.Time
+
+	// questionStallResume is the time stall detection measures from after
+	// an operator question resolved, when it is later than the last agent
+	// event. Zero means the event time stands.
+	questionStallResume time.Time
+
 	LastAgentMessage string
 
 	AgentInputTokens int64
@@ -1126,7 +1135,7 @@ type ParkedEntry struct {
 	// read for the park; the zero value holds no read. Its State is never
 	// served: ParkedState is.
 	IssueIdentity IssueIdentity
-	Reason        string // "agent_blocked" or "handoff_absence"
+	Reason        string // "agent_blocked", "handoff_absence", "protected_path", or "question_timeout"
 	ParkedState   string // tracker state observed at park time; empty when unobserved
 	Label         string // parking label the orchestrator applied
 	LabelApplied  bool
@@ -1487,6 +1496,13 @@ type State struct {
 	// ceiling, or until restart.
 	BudgetAnnounced map[string]BudgetAnnouncement
 
+	// QuestionAnnounced is the set of question ids this process has already
+	// published as agent.question. It dies with the process. A restart
+	// cancels pending questions, so a question whose waiter is gone is not
+	// published again. A question with no destination yet stays out of the
+	// set until one exists.
+	QuestionAnnounced map[string]struct{}
+
 	// BudgetHoldNoticed maps issue ID to the budget-hold reason already
 	// announced on the tracker item. It mirrors the budget_hold_notices
 	// table, loaded from it at startup. It MUST NOT be collapsed into
@@ -1685,6 +1701,7 @@ func NewState(pollIntervalMS, maxConcurrentAgents, maxTokens int, maxConcurrentB
 		Completed:                 make(map[string]struct{}),
 		BudgetExhausted:           make(map[string]*BudgetExhaustedEntry),
 		BudgetAnnounced:           make(map[string]BudgetAnnouncement),
+		QuestionAnnounced:         make(map[string]struct{}),
 		BudgetHoldNoticed:         make(map[string]string),
 		Parked:                    make(map[string]*ParkedEntry),
 		ParkReleases:              make(map[string]*ParkedEntry),
@@ -2255,10 +2272,30 @@ func laterInstant(a, b time.Time) time.Time {
 }
 
 // stallReference returns the instant the stall timeout of entry is measured
-// from: the last agent event, applied or relayed, else the start of the run.
-// The stall check and the snapshot's stall instants share it so they cannot
-// disagree.
+// from. While an operator question is pending and unexpired, that instant is
+// now, so the wait does not count. After the question resolves, the instant
+// is the later of the resolution time and the last agent event, else the
+// start of the run. The stall check and the snapshot share it.
 func stallReference(entry *RunningEntry) time.Time {
+	return stallReferenceAt(entry, time.Now().UTC())
+}
+
+// stallReferenceAt is [stallReference] at the supplied instant, so a
+// reconciliation pass and a test can share one clock.
+func stallReferenceAt(entry *RunningEntry, now time.Time) time.Time {
+	if !entry.questionStallUntil.IsZero() && now.Before(entry.questionStallUntil) {
+		return now
+	}
+	base := eventStallReference(entry)
+	if entry.questionStallResume.After(base) {
+		return entry.questionStallResume
+	}
+	return base
+}
+
+// eventStallReference is the last agent event, applied or relayed, else the
+// start of the run.
+func eventStallReference(entry *RunningEntry) time.Time {
 	if last := laterInstant(entry.LastAgentTimestamp, entry.relayed.load()); !last.IsZero() {
 		return last
 	}

@@ -217,6 +217,22 @@ The event offers no values beyond the common ones.
 | `hop_count` | int |  |  | The hop count |
 | `stage_reason` | string | `failed`, `ceiling` | yes | Why the issue was not advanced, empty on an advanced stage |
 
+### `agent.question`
+
+| Name | Kind | Values | May be empty | Meaning |
+| --- | --- | --- | --- | --- |
+| `question_id` | string |  |  | The question id |
+| `question` | string |  |  | The question text |
+| `choices` | list of string |  | yes | The choices, empty when the question has none |
+| `has_choices` | bool |  |  | choices is non-empty |
+| `context` | string |  | yes | Extra text supplied with the question, empty when none |
+| `has_context` | bool |  |  | context is non-empty |
+| `created_at` | string |  |  | When the question was stored |
+| `expires_at` | string |  |  | When a pending question times out |
+| `answer_path` | string |  |  | The route that records an answer |
+| `issue_url` | string |  | yes | The issue link, empty when the tracker reported none, operator view only |
+| `run_id` | string |  | yes | The dispatch that asked, empty when none was recorded, operator view only |
+
 ### `agent.message`
 
 | Name | Kind | Values | May be empty | Meaning |

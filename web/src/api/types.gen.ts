@@ -577,6 +577,28 @@ export interface PullRequestResponse {
   head_sha?: string;
 }
 
+export interface QuestionListResponse {
+  questions: QuestionResponse[] | null;
+}
+
+export interface QuestionResponse {
+  id: string;
+  issue_id: string;
+  issue_identifier?: string;
+  issue_url?: string;
+  run_id: string;
+  question: string;
+  choices: string[] | null;
+  context: string;
+  status: "pending" | "answered" | "expired" | "cancelled";
+  answer?: string;
+  answered_by?: string;
+  created_at: string;
+  answered_at?: string;
+  expires_at: string;
+  answer_path: string;
+}
+
 export interface ReactionCheckResponse {
   observed_at: string;
   head_sha?: string;

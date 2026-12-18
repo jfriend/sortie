@@ -191,6 +191,10 @@ var table = map[string]parts{
 		short: "Parked: no evidence of work",
 		long:  "Parked: the issue's runs ended without evidence of work as many times in a row as the limit allows. " + parkingLabel,
 	},
+	"parked_question_timeout": {
+		short: "Parked: waiting for an answer",
+		long:  "Parked: an operator question timed out before an answer arrived. " + parkingLabel,
+	},
 
 	"held_escalated_ci": {
 		short: "CI escalated on #{{.PR}}",
@@ -266,6 +270,11 @@ var table = map[string]parts{
 		reason: "Parked: no evidence of work",
 		why: "The issue's runs ended without evidence of work as many times in a row as `agent.max_consecutive_absences` allows, " +
 			"so Sortie parked it under the label `{{.Label}}`" + parkedSeen + ".",
+		clears: parkedClears,
+	},
+	"attn_parked_question_timeout": {
+		reason: "Parked: waiting for an answer",
+		why:    "An operator question timed out before an answer arrived, so Sortie parked the issue under the label `{{.Label}}`" + parkedSeen + ".",
 		clears: parkedClears,
 	},
 	"attn_budget_tokens": {

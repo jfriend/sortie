@@ -352,6 +352,25 @@ func stageBody(eventType domain.EventType, stage domain.StageTransition) string 
 	return strings.Join(append([]string{headline}, lines...), "\n")
 }
 
+// questionBody is the text of agent.question. It names the question and
+// where an answer is recorded, and it carries no session id.
+func questionBody(f domain.QuestionFacts) string {
+	lines := []string{"The agent is waiting for an answer.", "", f.Question}
+	if len(f.Choices) > 0 {
+		lines = append(lines, "Choices: "+strings.Join(f.Choices, ", "))
+	}
+	if f.Context != "" {
+		lines = append(lines, "Context: "+f.Context)
+	}
+	if !f.ExpiresAt.IsZero() {
+		lines = append(lines, "Answer before "+f.ExpiresAt.UTC().Format(time.RFC3339Nano)+".")
+	}
+	if f.AnswerPath != "" {
+		lines = append(lines, "Answer at "+f.AnswerPath+".")
+	}
+	return strings.Join(lines, "\n")
+}
+
 func stageNotAdvancedPhrase(reason string) string {
 	if reason == domain.StageReasonCeiling {
 		return "the issue reached its limit of consecutive stage moves (dispatch.max_consecutive_hops)"

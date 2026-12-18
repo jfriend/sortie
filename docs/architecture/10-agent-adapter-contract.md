@@ -156,7 +156,7 @@ Every agent run is unattended: no person is present to grant a permission or ans
 
 Policy requirements:
 
-- Each deployment refuses a permission request rather than granting it, unless the operator of the `agent-client-protocol` kind declares approval, which grants it once under the rule above; a request for human input ends the attempt rather than stalling.
+- Each deployment refuses a permission request rather than granting it, unless the operator of the `agent-client-protocol` kind declares approval, which grants it once under the rule above; a request for human input ends the attempt rather than stalling. That rule is the runtime asking a person. When `questions.enabled` is true, `ask_operator` is a separate wait, bounded by `questions.timeout_ms`, and a timeout parks the issue instead of leaving the run stalled.
 - Approval requests and user-input-required events MUST NOT leave a run stalled indefinitely. A configuration value that would let the agent stop and wait for a person is refused before the run, rather than satisfied when it arrives mid-turn.
 - Where an adapter kind delivers the tool-registry execution channel (§10.4.3) per session and its runtime asks for consent before invoking a tool, a refusal makes the delivered tools uncallable, and the adapter reports that once per session rather than letting the turn end as an ordinary success.
 
@@ -209,6 +209,8 @@ Tools are classified by their dependency profile. The tier determines security p
 
 - `tracker_api` (Section 10.4.5)
 - `notify_operator` (Section 10.4.5)
+
+**Waiting on an operator.** `ask_operator` (Section 10.4.5) writes the `questions` table and waits for an answer. It is registered only when `questions.enabled` is true, and only for the `claude-code` and `agent-client-protocol` kinds.
 
 Future tools follow the same classification.
 
@@ -333,6 +335,32 @@ Result semantics: on success the tool returns `{"success": true, "data": {"deliv
 | `send_failed` | A backend returned a transport failure, a non-2xx response, or an unparseable response. The message is a redacted category and never echoes the URL, request body, or response body |
 | `backend_unavailable` | No backend could be resolved at execution time (defensive; normal operation gates registration on an entry that receives `agent.message`) |
 
+**`ask_operator`** asks a person a question and waits for the answer. The agent uses it when only a person can decide. The call stays open until an answer is stored, the wait elapses, or the call is cancelled. It does not end the attempt by itself.
+
+Availability: registered only when `questions.enabled` is true and the session's agent kind is `claude-code` or `agent-client-protocol`. Both the tool server and the first-turn advertisement use that kind, so a session is not offered a tool its server will not run. When the questions table is not present yet, or the database cannot be opened, the tool is omitted and the rest of the session tools stay. The tool server does not migrate the database.
+
+The input schema rejects unknown fields:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `question` | string | Yes | Non-empty question text |
+| `choices` | array of strings | No | Non-empty choices, when the answer is one of a list |
+| `context` | string | No | Extra text the operator needs and the question itself does not carry |
+
+The issue, the dispatch, and the session are taken from the session, not from the input. The question is stored before the wait. An answer written in the same process wakes the call. An answer written by another process is seen on the tool's next read of the row. Only one of answer, expiry, and cancellation is stored. The tool server writes the row and does not publish a notification. The next reconciliation that sees a still-pending question publishes `agent.question` once for this process, to destinations that list the event (Section 10.4.7).
+
+Stall detection does not count the wait, up to `questions.timeout_ms`. After the call returns, the stall clock resumes from the resolution time. A timeout marks the question expired, returns the timeout result, and the coordinator parks the issue with `questions.needs_input_label` on its next reconciliation tick. The park follows the same label, label-removal, and state-change rules as every other park. Cancelling the call marks the question cancelled and does not park.
+
+On success the tool returns `{"success": true, "data": {"answer": "<text>", "answered_by": "<who>", "question_id": "<id>"}}`. On a domain failure it returns `{"success": false, "error": {"kind": "...", "message": "..."}}` with `error.kind` in the closed set below. The Go error return is reserved for an internal marshal failure.
+
+| `error.kind` | Condition |
+|---|---|
+| `invalid_input` | Input fails schema decode, carries unknown or trailing fields, has an empty question, or has an empty choice |
+| `timeout` | No answer arrived before `questions.timeout_ms` |
+| `cancelled` | The call was cancelled before an answer arrived |
+| `state_unavailable` | The session has no issue id |
+| `query_failed` | The question could not be stored or read |
+
 #### 10.4.6 Tools vs. agent-authored files
 
 The tool subsystem (this section) and the `.sortie/status` file protocol (Section 21) are independent communication channels between agents and the orchestrator. They address different concerns, operate on different transports, and have deliberately different failure characteristics. This separation is a design choice, not an implementation accident.
@@ -381,7 +409,7 @@ The family has the following parts:
 - **The event type** is a closed catalog declared in the domain layer. Configuration validation accepts exactly the names the catalog declares, so a valid name and an emitted type cannot drift apart. Each type declares its severity, and every type except `agent.message` is an orchestrator event.
 - **The renderer** is a kind-free component that registers no kind. It is the one place that builds a title, a body, or a destination's text, and every destination takes its text from it. It yields the title and the body, the operator rendering (a severity-tagged title line, the body, and the agent text), and the public rendering (the body and the agent text, and in its built-in form never any envelope data). A built-in rendering places a non-empty `AgentText` after the body, separated by a blank line, exactly as written. When the destination's entry holds a template for the event, the renderer returns the template's output in place of that rendering, built from the view the destination's role sees, and falls back to the built-in rendering when the template fails or renders empty. It also holds the one length cut every kind with a message limit applies: the longest prefix within the limit in UTF-16 code units that ends on a rune boundary, with no marker appended.
 - **The `registry.Notifiers` registry** maps a `kind` string to a constructor, and its metadata records whether the kind sends text, which decides whether its entry accepts a template, and how a value a template prints is escaped in the kind's text (Section 10.4.8). Backend packages register in `init()`; the sidecar and the main process resolve backends by `kind` at runtime. This mirrors `registry.SCMAdapters` exactly. The registry reserves the kind `tracker_comment`, and a registration under that name is refused.
-- **The backend packages** are one per `kind`. v1 ships `webhook` (posts the notification as a JSON object using generic field names), `slack` (posts a Slack-shaped body whose `text` field holds the operator rendering), `telegram` (posts to the Bot API `sendMessage` method with the body keys `chat_id`, an integer or a string, and `text`, the operator rendering cut to 4096 UTF-16 code units; the bot token rides in the endpoint path), and `discord` (posts to the operator's webhook URL with the body keys `content`, the operator rendering cut to 2000 UTF-16 code units, and `allowed_mentions`, whose empty `parse` list turns off every mention unless the entry's own `allowed_mentions` lists the users and roles that may ping, in which case the payload carries those lists and no `parse` key; the webhook token rides in the URL). Every HTTP kind builds its client and posts its JSON through one shared component that applies a mandatory per-call timeout and classifies transport and non-2xx errors into a category that omits the URL and payload; a classified error keeps no request URL in its chain, so a secret in the URL never reaches a log. The `webhook` entry may set `headers` and `signing_secret` (Section 5.3.10). Header values and the signing secret are registered for masking whatever the header is named, and neither appears in an error or a log. A forbidden or reserved header, a blank value, and an unset variable are rejected when the config is parsed. When `signing_secret` is set, the request carries `X-Sortie-Timestamp` (Unix time in whole seconds) and `X-Sortie-Signature-256` (`sha256=` plus the lowercase hex HMAC-SHA256 of the timestamp, a dot, and the exact body bytes on the wire). The `webhook` body carries every envelope and message field under snake_case keys, `dispatch_id` and `session_id` included, and adds `event_type` on an orchestrator event, `agent_text` on an event that carries `AgentText`, and `stage` on a stage event. The `stage` object holds `source_rule`, `target_rule`, `chain_id`, `hop_count`, and, on `stage.not_advanced` only, `reason`; every other payload, `agent.message` included, is unchanged. The built-in `slack`, `telegram`, and `discord` text appends a non-empty `AgentText` after the body, separated by a blank line, as written. A body without `AgentText` and an `agent.message` payload are unchanged.
+- **The backend packages** are one per `kind`. v1 ships `webhook` (posts the notification as a JSON object using generic field names), `slack` (posts a Slack-shaped body whose `text` field holds the operator rendering), `telegram` (posts to the Bot API `sendMessage` method with the body keys `chat_id`, an integer or a string, and `text`, the operator rendering cut to 4096 UTF-16 code units; the bot token rides in the endpoint path), and `discord` (posts to the operator's webhook URL with the body keys `content`, the operator rendering cut to 2000 UTF-16 code units, and `allowed_mentions`, whose empty `parse` list turns off every mention unless the entry's own `allowed_mentions` lists the users and roles that may ping, in which case the payload carries those lists and no `parse` key; the webhook token rides in the URL). Every HTTP kind builds its client and posts its JSON through one shared component that applies a mandatory per-call timeout and classifies transport and non-2xx errors into a category that omits the URL and payload; a classified error keeps no request URL in its chain, so a secret in the URL never reaches a log. The `webhook` entry may set `headers` and `signing_secret` (Section 5.3.10). Header values and the signing secret are registered for masking whatever the header is named, and neither appears in an error or a log. A forbidden or reserved header, a blank value, and an unset variable are rejected when the config is parsed. When `signing_secret` is set, the request carries `X-Sortie-Timestamp` (Unix time in whole seconds) and `X-Sortie-Signature-256` (`sha256=` plus the lowercase hex HMAC-SHA256 of the timestamp, a dot, and the exact body bytes on the wire). The `webhook` body carries every envelope and message field under snake_case keys, `dispatch_id` and `session_id` included, and adds `event_type` on an orchestrator event, `agent_text` on an event that carries `AgentText`, and `stage` on a stage event, and `question` on an `agent.question` event. The `stage` object holds `source_rule`, `target_rule`, `chain_id`, `hop_count`, and, on `stage.not_advanced` only, `reason`. The `question` object holds `id`, `issue_url` when the running issue has a link, `run_id`, `question`, `choices`, `context` when set, `created_at`, `expires_at`, and `answer_path`. Every other payload, `agent.message` included, is unchanged. The built-in `slack`, `telegram`, and `discord` text appends a non-empty `AgentText` after the body, separated by a blank line, as written. A body without `AgentText` and an `agent.message` payload are unchanged.
 - **The routing component** is a kind-free package that registers no kind, so the orchestrator may import it while it still resolves every notifier kind through the registry. It turns the loaded `notifications` configuration into a routing table, selects destinations for an event, and delivers. The same table definition serves both processes, and entry selection for the tool uses the same predicate in the sidecar and the main process.
 - **The `tracker_comment` destination** is built into the routing component rather than registered as a kind, because a notifier constructor receives only its entry's configuration map and cannot be handed the tracker adapter. It wraps the tracker adapter the process already constructed and posts the event's public rendering on the issue the envelope names through `CommentIssue`: the body, followed by a blank line and the `AgentText` when the event carries one. The built-in public rendering never includes the envelope, a template sees only `event`, `severity`, and `issue` from it, and each tracker adapter keeps its own conversion of the text. An entry template replaces the public rendering, body and `AgentText` alike, and sees the public view. After each successful post, the destination records the identity of the comment it created (Section 11.5).
 
@@ -400,6 +428,7 @@ The backend packages obey the adapter-family boundary rules: no cross-adapter im
 | `budget.held` | an issue enters the held set under a per-issue ceiling | `warning` |
 | `stage.advanced` | a hop decision's result is `advanced` or `partial`: the issue moved to the next stage | `info` |
 | `stage.not_advanced` | a hop decision's result is `failed` or `ceiling`: a due move was not made, and `Reason` carries the result | `warning` |
+| `agent.question` | reconciliation first sees a still-pending operator question and a destination lists the event; a question this process already published is not published again, and answering, expiring, or cancelling publishes nothing further | `warning` |
 | `agent.message` | the agent calls `notify_operator` | set by the agent |
 
 A cancelled run publishes no session event.
@@ -445,7 +474,7 @@ An operator replaces the text of a notification with a template over a flat, typ
 - Every name is present on every render. An absent string is empty. An absent number is `0` and has a companion boolean. A key is never nil.
 - Every condition the built-in text tests is a declared boolean, a predicate over facts and never over wording. A value the built-in text derives is offered as a value, because the profile has no arithmetic.
 - An enumerated string has a documented closed set. A new member of a set is a compatible addition.
-- The issue title and the issue URL are not in the notification, so they are not in the view.
+- The issue title is not in the notification, so it is not in the view. The issue URL is in the operator view of `agent.question` only, as `issue_url`, and is empty when the tracker reported none. The public view never holds it.
 
 **Common values.** Every event offers these in both views.
 
@@ -544,6 +573,14 @@ An event no dispatch produced is every escalation event, `auto_merge.merged`, an
 | | `stage_reason` | string | Empty |
 | `stage.not_advanced` | `from_stage`, `to_stage`, `hop_count` | | As above |
 | | `stage_reason` | string | `failed` or `ceiling` |
+| `agent.question` | `question_id`, `question` | string | The question id and the question text |
+| | `choices` | list of strings | The choices, empty when the question has none |
+| | `has_choices` | bool | `choices` is non-empty |
+| | `context` | string | Extra text supplied with the question, empty when none |
+| | `has_context` | bool | `context` is non-empty |
+| | `created_at`, `expires_at` | string | When the question was stored, and when a pending question times out |
+| | `answer_path` | string | The route that records an answer |
+| | `issue_url`, `run_id` | string | The issue link and the dispatch that asked, operator view only, empty when none was recorded |
 | `agent.message` | `title`, `body` | string | The agent's own text, operator view only |
 | | `category` | string | `decision_needed`, `progress`, `blocked`, `completed`, or `other`, empty when none |
 
