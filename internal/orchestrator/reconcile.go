@@ -207,6 +207,11 @@ type ReconcileParams struct {
 	// SkipReactions stops reconciliation after the stall, overdue-retry,
 	// and tracker-state passes, so no reaction or label-command pass runs.
 	SkipReactions bool
+
+	// Questions, when set, expires due operator questions, parks a timeout,
+	// and pauses stall detection while a question is still waiting. Nil
+	// leaves both behaviors unchanged.
+	Questions *QuestionWatch
 }
 
 // ReconcileRunningIssues detects stalled workers and refreshes tracker
@@ -246,6 +251,10 @@ func ReconcileRunningIssues(state *State, params ReconcileParams) {
 	// timer channel's non-blocking send, so an undeliverable incumbent
 	// cannot hold the retry slot for the process lifetime.
 	reconcileOverdueRetries(state, params, log, now)
+
+	// Expire operator questions, park a timeout, and pause stall detection
+	// while a question is still waiting.
+	applyQuestionWatch(state, params, log, ctx, now)
 
 	// Cancel stalled workers and schedule exponential-backoff retries.
 	reconcileStalled(state, params, log, ctx, now, metrics)
@@ -386,7 +395,7 @@ func reconcileStalled(state *State, params ReconcileParams, log *slog.Logger, ct
 	for issueID, entry := range state.Running {
 		entryLog := logging.WithIssue(log, issueID, entry.Identifier)
 
-		elapsedMS := now.Sub(stallReference(entry)).Milliseconds()
+		elapsedMS := now.Sub(stallReferenceAt(entry, now)).Milliseconds()
 		if elapsedMS <= stallThreshold {
 			continue
 		}

@@ -17,8 +17,10 @@ import (
 
 var _ storage.Pinger = (*Store)(nil)
 
-// Store provides single-writer access to the SQLite database. All write
-// operations must be serialized through a single Store instance. Concurrent
+// Store provides access to the SQLite database. The coordinator serializes
+// its own writes through one Store. The ask_operator tool opens a second
+// Store and writes only the questions table; both connections wait briefly
+// on the writer lock instead of failing the other's statement. Concurrent
 // reads are safe in WAL mode.
 type Store struct {
 	db *sql.DB
@@ -66,6 +68,15 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if _, err := db.ExecContext(ctx, "PRAGMA synchronous=NORMAL"); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on open failure
 		return nil, fmt.Errorf("set synchronous=NORMAL: %w", err)
+	}
+
+	// A second connection writes only the questions table. A short busy
+	// timeout lets that statement wait instead of failing while this
+	// connection holds the writer lock, and the reverse.
+	var busy int
+	if err := db.QueryRowContext(ctx, "PRAGMA busy_timeout=2000").Scan(&busy); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on open failure
+		return nil, fmt.Errorf("set busy_timeout: %w", err)
 	}
 
 	return &Store{db: db}, nil

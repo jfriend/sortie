@@ -494,6 +494,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	} else {
 		orchestrator.PopulateParked(state, parkedRows, br.logger)
 	}
+	settleOperatorQuestions(ctx, store, state, br)
 	if err := br.issueScope.RejectParked(state); err != nil {
 		br.logger.Error("issue scope rejected", slog.Any("error", err))
 		return 1
@@ -1004,18 +1005,21 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	// The money ceiling and the notification entries come from the live
 	// configuration, so a reload that sets agent.max_cost_usd or changes an
 	// agent.message subscriber changes what the next session advertises.
-	sessionToolFunc := func(ctx context.Context, issueID, workspacePath string) (*domain.ToolRegistry, error) {
+	sessionToolFunc := func(ctx context.Context, issueID, workspacePath, agentKind string) (*domain.ToolRegistry, error) {
+		live := br.mgr.Config()
 		sessionTools, err := BuildSessionToolRegistry(ctx, br.logger, SessionToolParams{
 			TrackerAdapter:        br.trackerAdapter,
 			Project:               br.cfg.Tracker.Project,
 			DBPath:                dbPath,
 			MaxTokens:             br.cfg.Agent.MaxTokens,
-			MaxCostUSD:            br.mgr.Config().Agent.MaxCostUSD,
+			MaxCostUSD:            live.Agent.MaxCostUSD,
 			MaxSessions:           br.cfg.Agent.MaxSessions,
-			TokenWarningThreshold: br.mgr.Config().Agent.TokenWarningThreshold(),
-			Notifications:         br.mgr.Config().Notifications.Backends,
+			TokenWarningThreshold: live.Agent.TokenWarningThreshold(),
+			Notifications:         live.Notifications.Backends,
+			Questions:             live.Questions,
 			IssueID:               issueID,
 			WorkspacePath:         workspacePath,
+			AgentKind:             agentKind,
 		})
 		if err != nil {
 			return nil, err
