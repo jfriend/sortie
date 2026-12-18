@@ -95,9 +95,33 @@ type MergeConflictFacts struct {
 }
 
 // AutoMergeEscalationFacts is the content of escalation.auto_merge.
+// Gate is empty when the escalation is a spent merge budget or a refused
+// merge call. A diff gate sets Gate and, when the file list was read,
+// DiffRead with the counts and any matching paths.
 type AutoMergeEscalationFacts struct {
 	PRNumber int
 	Turns    int
+
+	// Gate names the diff gates that blocked the merge, joined by
+	// commas. Empty for a budget or refused escalation.
+	Gate string
+
+	// Paths are the changed paths that matched a path gate.
+	Paths []string
+
+	// HeadSHA is the pull request head the gate judged.
+	HeadSHA string
+
+	// ChangedLines is additions plus deletions across the file list.
+	ChangedLines int
+
+	// ChangedFiles is the number of changed files.
+	ChangedFiles int
+
+	// DiffRead reports whether ChangedLines and ChangedFiles come from
+	// a file list. False when the list could not be read, and on a
+	// budget or refused escalation.
+	DiffRead bool
 }
 
 // AutoMergedFacts is the content of auto_merge.merged.
@@ -179,6 +203,26 @@ type BudgetHeldFacts struct {
 	ExhaustedAt time.Time
 }
 
+// QuestionFacts is the content of agent.question. The orchestrator fills
+// it from the pending question row and the running issue, when that issue
+// is in memory.
+type QuestionFacts struct {
+	ID         string
+	IssueURL   string
+	RunID      string
+	Question   string
+	Choices    []string
+	Context    string
+	CreatedAt  time.Time
+	ExpiresAt  time.Time
+	AnswerPath string
+}
+
+// QuestionAnswerPath is the loopback route that records an answer for id.
+func QuestionAnswerPath(id string) string {
+	return "/api/v1/questions/" + id + "/answer"
+}
+
 func (SessionStartedFacts) messageFacts()            {}
 func (SessionCompletedFacts) messageFacts()          {}
 func (SessionStoppedFacts) messageFacts()            {}
@@ -195,3 +239,4 @@ func (MergeCompletionMissingSHAFacts) messageFacts() {}
 func (StageFacts) messageFacts()                     {}
 func (BudgetEscalatedFacts) messageFacts()           {}
 func (BudgetHeldFacts) messageFacts()                {}
+func (QuestionFacts) messageFacts()                  {}

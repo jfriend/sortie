@@ -167,7 +167,10 @@ type HandleRetryTimerParams struct {
 	Refine func(issue domain.Issue, resolution DispatchResolution) refinePlan
 
 	// HostPool is the SSH host pool. May be nil (local mode).
-	HostPool *HostPool
+	// HostPoolFor, when set, replaces it with the pool the resolved
+	// rule names. A nil function keeps HostPool for every dispatch.
+	HostPool    *HostPool
+	HostPoolFor func(poolName string) *HostPool
 
 	// WorkflowFile is the base filename of the active WORKFLOW.md file.
 	WorkflowFile string
@@ -954,30 +957,6 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		return
 	}
 
-	var host string
-	if params.HostPool != nil && params.HostPool.IsSSHEnabled() {
-		var ok bool
-		host, ok = params.HostPool.AcquireHost(issueID, popped.LastSSHHost)
-		if !ok {
-			if popped.holdRearmed {
-				log.Warn("no available SSH hosts, rescheduling retry",
-					slog.Int("attempt", popped.Attempt),
-					slog.Int64("delay_ms", int64(params.PollIntervalMS)),
-				)
-				rearmHeld(time.Now().Add(time.Duration(params.PollIntervalMS) * time.Millisecond))
-				markWaitsForCapacity(state, issueID, issue.State)
-				return
-			}
-
-			delayMS := rearmForCapacity("no available SSH hosts", issue.State)
-			log.Warn("no available SSH hosts, rescheduling retry",
-				slog.Int("attempt", popped.Attempt),
-				slog.Int64("delay_ms", delayMS),
-			)
-			return
-		}
-	}
-
 	if params.MakeWorkerFn == nil {
 		panic("HandleRetryTimer: nil MakeWorkerFn")
 	}
@@ -1031,6 +1010,46 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		agentKind, templateID, ruleName = lane.AgentKind, lane.TemplateID, lane.RuleName
 	}
 
+	// Acquire after the rule is final so a retry that moved to another
+	// rule takes that rule's pool, not the pool of the run it follows.
+	poolName := workerPoolOf(params.Dispatch, ruleName)
+	pool := params.HostPool
+	if params.HostPoolFor != nil {
+		pool = params.HostPoolFor(poolName)
+	}
+	var host string
+	held := false
+	if pool != nil {
+		var ok bool
+		host, ok = pool.AcquireHost(issueID, popped.LastSSHHost)
+		if !ok {
+			if popped.holdRearmed {
+				log.Warn("no available SSH hosts, rescheduling retry",
+					slog.String("pool", poolName),
+					slog.Int("attempt", popped.Attempt),
+					slog.Int64("delay_ms", int64(params.PollIntervalMS)),
+				)
+				rearmHeld(time.Now().Add(time.Duration(params.PollIntervalMS) * time.Millisecond))
+				markWaitsForCapacity(state, issueID, issue.State)
+				return
+			}
+
+			delayMS := rearmForCapacity("no available SSH hosts", issue.State)
+			log.Warn("no available SSH hosts, rescheduling retry",
+				slog.String("pool", poolName),
+				slog.Int("attempt", popped.Attempt),
+				slog.Int64("delay_ms", delayMS),
+			)
+			return
+		}
+		held = true
+	}
+	releaseHost := func() {
+		if held {
+			pool.ReleaseHost(issueID)
+		}
+	}
+
 	if popped.dueBeforeRequestMS == 0 {
 		configuredModel := popped.ConfiguredModel
 		if params.ConfiguredModelOf != nil {
@@ -1038,10 +1057,8 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		}
 		ownRetry := popped.OriginTrigger == triggerUsageLimit
 		grace := time.Duration(params.PollIntervalMS) * time.Millisecond
-		if _, _, release, held := usageLimitGate(state, agentKind, configuredModel, ownRetry, grace, retryClock(params)); held {
-			if params.HostPool != nil && host != "" {
-				params.HostPool.ReleaseHost(issueID)
-			}
+		if _, _, release, heldLimit := usageLimitGate(state, agentKind, configuredModel, ownRetry, grace, retryClock(params)); heldLimit {
+			releaseHost()
 			if params.ReleaseHeld {
 				delete(state.Claimed, issueID)
 				log.Warn("retry held by usage limit, releasing claim",
@@ -1071,9 +1088,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 			slog.Int64("delay_ms", delayMS),
 			slog.Any("error", adapterErr),
 		)
-		if params.HostPool != nil && host != "" {
-			params.HostPool.ReleaseHost(issueID)
-		}
+		releaseHost()
 		reschedule(nextAttempt, delayMS, "retry agent kind unavailable")
 		return
 	}
@@ -1091,9 +1106,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 			slog.Int("attempt", nextAttempt),
 			slog.Int64("delay_ms", delayMS),
 		)
-		if params.HostPool != nil && host != "" {
-			params.HostPool.ReleaseHost(issueID)
-		}
+		releaseHost()
 		reschedule(nextAttempt, delayMS, "retry agent settings refused")
 		return
 	}
@@ -1132,9 +1145,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	}
 	switch plan.Action {
 	case refineHold, refineStop:
-		if params.HostPool != nil && host != "" {
-			params.HostPool.ReleaseHost(issueID)
-		}
+		releaseHost()
 		delete(state.Claimed, issueID)
 		if err := params.Store.DeleteRetryEntry(ctx, issueID); err != nil {
 			log.Error("failed to delete retry entry after refinement gate", slog.Any("error", err))

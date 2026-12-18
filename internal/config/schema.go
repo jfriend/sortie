@@ -175,6 +175,13 @@ var knownFieldsRegistry = map[string]SectionSchema{
 			{Name: "escalation_label", Type: FieldString},
 		},
 	},
+	"questions": {
+		Fields: []FieldDef{
+			{Name: "enabled", Type: FieldBool},
+			{Name: "timeout_ms", Type: FieldInt},
+			{Name: "needs_input_label", Type: FieldString},
+		},
+	},
 	"dispatch": {
 		Fields: []FieldDef{
 			{Name: "rules", Type: FieldSequence},

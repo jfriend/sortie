@@ -54,6 +54,28 @@ func (p verifyingProvider) VerifyAutoMergeScopes(context.Context, bool) ([]strin
 	return nil, nil, p.err
 }
 
+type filesProvider struct {
+	*scriptedProvider
+}
+
+func (p filesProvider) ListChangedFiles(context.Context, int, string, string) ([]domain.PRChangedFile, error) {
+	p.calls.Add(1)
+	return nil, p.err
+}
+
+type verifyingFilesProvider struct {
+	*scriptedProvider
+}
+
+func (p verifyingFilesProvider) VerifyAutoMergeScopes(context.Context, bool) ([]string, []string, error) {
+	return []string{"pull_requests:write"}, nil, nil
+}
+
+func (p verifyingFilesProvider) ListChangedFiles(context.Context, int, string, string) ([]domain.PRChangedFile, error) {
+	p.calls.Add(1)
+	return []domain.PRChangedFile{{Path: "src/main.go"}}, p.err
+}
+
 func tickWithin(o *Orchestrator) (from, to time.Time) {
 	from = time.Now()
 	o.handleTick(context.Background())
@@ -255,23 +277,47 @@ func TestObserveSCMForwardsScopeVerifier(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name  string
-		inner domain.SCMAdapter
-		want  bool
+		name     string
+		inner    domain.SCMAdapter
+		verifier bool
+		reader   bool
 	}{
-		{name: "inner adapter that verifies scopes", inner: verifyingProvider{&scriptedProvider{}}, want: true},
-		{name: "inner adapter that does not", inner: &scriptedProvider{}, want: false},
+		{name: "inner adapter that verifies scopes", inner: verifyingProvider{&scriptedProvider{}}, verifier: true},
+		{name: "inner adapter that lists changed files", inner: filesProvider{&scriptedProvider{}}, reader: true},
+		{name: "inner adapter that does both", inner: verifyingFilesProvider{&scriptedProvider{}}, verifier: true, reader: true},
+		{name: "inner adapter that does neither", inner: &scriptedProvider{}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, got := observeSCM(tt.inner, &healthRecord{}).(AutoMergeScopeVerifier)
-
-			if got != tt.want {
-				t.Errorf("observeSCM(%s) satisfies AutoMergeScopeVerifier = %v, want %v", tt.name, got, tt.want)
+			wrapped := observeSCM(tt.inner, &healthRecord{})
+			if _, got := wrapped.(AutoMergeScopeVerifier); got != tt.verifier {
+				t.Errorf("observeSCM(%s) satisfies AutoMergeScopeVerifier = %v, want %v", tt.name, got, tt.verifier)
+			}
+			if _, got := wrapped.(PRChangedFilesReader); got != tt.reader {
+				t.Errorf("observeSCM(%s) satisfies PRChangedFilesReader = %v, want %v", tt.name, got, tt.reader)
 			}
 		})
+	}
+}
+
+func TestObserveSCMRecordsChangedFileRead(t *testing.T) {
+	t.Parallel()
+
+	rec := &healthRecord{}
+	inner := filesProvider{&scriptedProvider{err: &domain.SCMError{Kind: domain.ErrSCMTransport, Message: "connection refused"}}}
+	reader := observeSCM(inner, rec).(PRChangedFilesReader)
+
+	_, err := reader.ListChangedFiles(t.Context(), 1, "acme", "widgets")
+	if err == nil {
+		t.Fatal("ListChangedFiles error = nil, want the inner error")
+	}
+	if got := outcomeOf(rec.snapshot()); got != "fail" {
+		t.Errorf("record after changed-file read = %q, want fail", got)
+	}
+	if got := inner.calls.Load(); got != 1 {
+		t.Errorf("inner calls = %d, want 1", got)
 	}
 }

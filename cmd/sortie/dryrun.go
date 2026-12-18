@@ -25,6 +25,11 @@ import (
 func runDryRun(ctx context.Context, cfg config.ServiceConfig, logger *slog.Logger, trackerAdapter domain.TrackerAdapter, resolver orchestrator.BlockerResolver, scope *orchestrator.IssueScope) int {
 	wc := orchestrator.ParseWorkerConfig(cfg.ExtensionSection("worker"), cfg.ExtensionEnvRefPaths("worker"))
 	hostPool := orchestrator.NewHostPool(wc.SSHHosts, wc.MaxPerHost)
+	pools := orchestrator.NewHostPools(hostPool)
+	if wc.PoolError() == nil {
+		pools.ApplyNamed(wc.Pools)
+	}
+	namedPools := pools.HasNamed()
 
 	orchestrator.LogAdvisories(ctx, logger, append(cfg.Advisories(), wc.Warnings...))
 
@@ -56,7 +61,7 @@ func runDryRun(ctx context.Context, cfg config.ServiceConfig, logger *slog.Logge
 		globalAvail := orchestrator.GlobalAvailableSlots(
 			state.MaxConcurrentAgents, len(state.Running))
 
-		if hostPool.IsSSHEnabled() && !hostPool.HasCapacity() {
+		if !namedPools && hostPool.IsSSHEnabled() && !hostPool.HasCapacity() {
 			for _, remaining := range sorted[i:] {
 				ineligible++
 				logger.Info("dry-run: candidate",
@@ -87,8 +92,15 @@ func runDryRun(ctx context.Context, cfg config.ServiceConfig, logger *slog.Logge
 			}
 		}
 
-		if wouldDispatch && hostPool.IsSSHEnabled() {
-			_, ok := hostPool.AcquireHost(issue.ID, "")
+		selected := hostPool
+		poolName := ""
+		if namedPools && wouldDispatch {
+			resolution := orchestrator.ResolveRule(issue, cfg.Dispatch, orchestrator.HopRoute{}, cfg.Agent.Kind, "")
+			poolName = resolution.WorkerPool
+			selected = pools.For(poolName)
+		}
+		if wouldDispatch && selected.IsSSHEnabled() {
+			_, ok := selected.AcquireHost(issue.ID, "")
 			if !ok {
 				wouldDispatch = false
 				skipReason = "ssh_hosts_at_capacity"
@@ -107,8 +119,11 @@ func runDryRun(ctx context.Context, cfg config.ServiceConfig, logger *slog.Logge
 		if issue.Priority != nil {
 			logFields = append(logFields, slog.Int("priority", *issue.Priority))
 		}
-		if hostPool.IsSSHEnabled() {
-			logFields = append(logFields, slog.String("ssh_host", hostPool.HostFor(issue.ID)))
+		if selected.IsSSHEnabled() {
+			logFields = append(logFields, slog.String("ssh_host", selected.HostFor(issue.ID)))
+		}
+		if poolName != "" {
+			logFields = append(logFields, slog.String("worker_pool", poolName))
 		}
 		if skipReason != "" {
 			logFields = append(logFields, slog.String("skip_reason", skipReason))

@@ -126,8 +126,9 @@ Work-in-progress limits, from `dispatch` and from a named rule:
 
 Optional SSH host limit:
 
-- When `worker.max_concurrent_agents_per_host` is set, each configured SSH host may run at most that many concurrent agents at once.
-- Hosts at that cap are skipped for new dispatch until capacity frees up.
+- When `worker.max_concurrent_agents_per_host` is set, each host in `worker.ssh_hosts` may run at most that many concurrent agents at once.
+- A named pool (`worker.pools`, Appendix A) has its own host list and its own `max_concurrent_per_host`. A candidate acquires from the pool its rule names. A rule that names no pool uses `worker.ssh_hosts`.
+- Hosts at that cap are skipped for new dispatch until capacity frees up. With no named pool, a full pool holds the candidate and every later eligible candidate. When at least one named pool is configured, a full pool holds only candidates that resolve to it; later candidates on another pool still dispatch.
 
 ### 8.4 Retry and Backoff
 
@@ -272,7 +273,9 @@ Part A: Stall detection
   - the later of `last_agent_timestamp` and the time of the newest agent event the worker relayed toward the event loop (an event still queued or dropped counts), if any event has been seen, else
   - `started_at`
 - If `elapsed_ms > agent.stall_timeout_ms`, terminate the worker unconditionally, then queue a retry when the retry slot is free or defer to the incumbent already occupying it, re-emitting the cancellation warning on every stalled tick either way (Section 7.5).
-- If `stall_timeout_ms <= 0`, skip stall detection entirely.
+- While `questions.enabled` is true and the issue has a pending `ask_operator` question whose expiry is still ahead, measure `elapsed_ms` from the current time, so the wait does not count. The pause lasts at most until `questions.timeout_ms` after the question was asked. After the question is answered, expires, or is cancelled, measure from the later of that resolution time and the last agent event, so the wait itself does not immediately look like a stall. A pending question whose expiry has passed does not pause detection.
+- On the same tick, before stall detection, expire pending questions whose expiry has passed and park each issue whose question timed out and that is not already parked. The park label is `questions.needs_input_label`. A timeout already handed to the park path is not parked again.
+- If `stall_timeout_ms <= 0`, skip stall detection entirely. Expiring a question and parking a timeout still run when `questions.enabled` is true.
 
 Part B: Tracker state refresh
 

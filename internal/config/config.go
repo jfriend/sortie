@@ -56,6 +56,10 @@ type ServiceConfig struct {
 	// a ServiceConfig built by a test, checks nothing.
 	Guardrails GuardrailsConfig
 
+	// Questions controls ask_operator. A zero value, including a
+	// ServiceConfig built by a test, leaves the tool off.
+	Questions QuestionsConfig
+
 	// Reactions maps reaction kind to its configuration. An empty map
 	// means no reactions are configured. Keys are lowercase kind strings
 	// (e.g. "review_comments"). The "ci_failure" key, if present in
@@ -692,6 +696,7 @@ var knownTopLevelKeys = map[string]bool{
 	"dispatch":      true,
 	"notifications": true,
 	"guardrails":    true,
+	"questions":     true,
 }
 
 // NewServiceConfig converts a raw front matter map into a validated
@@ -884,6 +889,11 @@ func NewServiceConfig(raw map[string]any, opts ...ServiceConfigOption) (ServiceC
 		return ServiceConfig{}, err
 	}
 
+	questions, err := buildQuestionsConfig(raw)
+	if err != nil {
+		return ServiceConfig{}, err
+	}
+
 	notifications, err := buildNotificationsConfig(raw)
 	if err != nil {
 		return ServiceConfig{}, err
@@ -911,6 +921,7 @@ func NewServiceConfig(raw map[string]any, opts ...ServiceConfigOption) (ServiceC
 		extensionsPreResolution: preResolution,
 		Notifications:           notifications,
 		Guardrails:              guardrails,
+		Questions:               questions,
 		conversions:             conversions,
 		envSet:                  envKeys,
 	}

@@ -65,6 +65,8 @@ func bodyOf(n domain.Notification) string {
 		return budgetEscalatedBody(f)
 	case domain.StageFacts:
 		return stageBody(n.Envelope.EventType, n.Envelope.Stage)
+	case domain.QuestionFacts:
+		return questionBody(f)
 	default:
 		return ""
 	}

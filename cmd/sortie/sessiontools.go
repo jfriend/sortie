@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/storage/sqlite"
+	"github.com/sortie-ai/sortie/internal/tool/ask"
 	"github.com/sortie-ai/sortie/internal/tool/budget"
 	"github.com/sortie-ai/sortie/internal/tool/history"
 	"github.com/sortie-ai/sortie/internal/tool/notify"
@@ -74,6 +77,10 @@ type SessionToolParams struct {
 	// backend that resolves to a valid constructed backend gates
 	// notify_operator.
 	Notifications []config.NotificationBackend
+
+	// Questions gates ask_operator. The tool is registered only when the
+	// section is enabled and AgentKind is one that runs it.
+	Questions config.QuestionsConfig
 }
 
 // SessionToolRegistry pairs a built tool registry with the read-only
@@ -85,9 +92,10 @@ type SessionToolRegistry struct {
 	// registry is a valid result when no gate is satisfied.
 	Registry *domain.ToolRegistry
 
-	// Store is the read-only connection backing workspace_history and
-	// cost_budget, or nil when neither was registered. The caller closes
-	// it after consuming Registry.
+	// Store closes every connection opened for the database-backed tools, or
+	// is nil when none was registered. The history and budget connection is
+	// read-only. ask_operator's connection can write the questions table. The
+	// caller closes Store after consuming Registry.
 	Store io.Closer
 }
 
@@ -101,7 +109,7 @@ func BuildSessionToolRegistry(ctx context.Context, logger *slog.Logger, params S
 	}
 
 	reg := domain.NewToolRegistry()
-	var store io.Closer
+	var closers []io.Closer
 
 	if params.TrackerAdapter != nil && params.Project != "" {
 		reg.Register(trackerapi.New(params.TrackerAdapter, params.Project))
@@ -120,7 +128,7 @@ func BuildSessionToolRegistry(ctx context.Context, logger *slog.Logger, params S
 				slog.String("db_path", params.DBPath),
 				slog.Any("error", err))
 		} else {
-			store = openedStore
+			closers = append(closers, openedStore)
 			reg.Register(history.New(buildHistoryQuery(openedStore), params.IssueID))
 			costBudget := budget.New(buildBudgetQuery(openedStore), params.IssueID, params.DispatchID, params.MaxTokens, params.MaxSessions, params.TokenWarningThreshold, params.MaxCostUSD)
 			costBudget.SetSessionCaps(params.MaxSessionsByType)
@@ -141,6 +149,9 @@ func BuildSessionToolRegistry(ctx context.Context, logger *slog.Logger, params S
 		}
 		return slot, true, nil
 	}
+	if askStore := registerAskOperator(ctx, logger, reg, params, sessionIDFunc); askStore != nil {
+		closers = append(closers, askStore)
+	}
 	notifyTool, err := buildNotifyTool(params.Notifications, notify.NotificationEnvelopeContext{
 		IssueID:    params.IssueID,
 		Identifier: params.Identifier,
@@ -149,8 +160,8 @@ func BuildSessionToolRegistry(ctx context.Context, logger *slog.Logger, params S
 		Agent:      params.AgentKind,
 	}, sessionIDFunc, reserveSlot, logger)
 	if err != nil {
-		if store != nil {
-			store.Close() //nolint:errcheck,gosec // There is no recovery path during cleanup.
+		if closer := combineClosers(closers); closer != nil {
+			closer.Close() //nolint:errcheck,gosec // There is no recovery path during cleanup.
 		}
 		return SessionToolRegistry{}, err
 	}
@@ -158,5 +169,73 @@ func BuildSessionToolRegistry(ctx context.Context, logger *slog.Logger, params S
 		reg.Register(notifyTool)
 	}
 
-	return SessionToolRegistry{Registry: reg, Store: store}, nil
+	return SessionToolRegistry{Registry: reg, Store: combineClosers(closers)}, nil
+}
+
+// supportsAskOperator reports whether kind runs the ask_operator tool.
+func supportsAskOperator(kind string) bool {
+	switch kind {
+	case "claude-code", "agent-client-protocol":
+		return true
+	default:
+		return false
+	}
+}
+
+// registerAskOperator registers ask_operator when the workflow enables it
+// for a kind that runs it and the questions table is already present. A
+// database that cannot be opened, or a table the coordinator has not
+// created yet, omits the tool and leaves the rest of the registry intact.
+func registerAskOperator(ctx context.Context, logger *slog.Logger, reg *domain.ToolRegistry, params SessionToolParams, sessionID func() string) io.Closer {
+	if !params.Questions.Enabled || !supportsAskOperator(params.AgentKind) || params.DBPath == "" || params.IssueID == "" {
+		return nil
+	}
+	opened, err := sqlite.Open(ctx, params.DBPath)
+	if err != nil {
+		logger.Warn("failed to open db for ask_operator",
+			slog.String("db_path", params.DBPath),
+			slog.Any("error", err))
+		return nil
+	}
+	present, err := opened.QuestionsTablePresent(ctx)
+	if err != nil || !present {
+		opened.Close() //nolint:errcheck,gosec // best-effort close after a failed readiness check
+		logger.Warn("ask_operator unavailable: questions table is not ready", slog.Any("error", err))
+		return nil
+	}
+	reg.Register(ask.New(ask.Config{
+		Store:     opened,
+		IssueID:   params.IssueID,
+		RunID:     params.DispatchID,
+		SessionID: sessionID,
+		Timeout:   params.Questions.Timeout(),
+		Label:     params.Questions.EffectiveLabel(),
+	}))
+	return opened
+}
+
+type closerGroup []io.Closer
+
+func (g closerGroup) Close() error {
+	var errs []error
+	for _, closer := range g {
+		if closer == nil {
+			continue
+		}
+		if err := closer.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func combineClosers(closers []io.Closer) io.Closer {
+	switch len(closers) {
+	case 0:
+		return nil
+	case 1:
+		return closers[0]
+	default:
+		return closerGroup(closers)
+	}
 }

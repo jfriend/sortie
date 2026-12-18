@@ -119,7 +119,20 @@ func factValues(n domain.Notification) (map[string]any, error) {
 	case domain.MergeConflictFacts:
 		return map[string]any{"pr_number": f.PRNumber, "attempts": f.Attempts, "dispatched_turns": max(f.Attempts-1, 0)}, nil
 	case domain.AutoMergeEscalationFacts:
-		return map[string]any{"pr_number": f.PRNumber, "turns": f.Turns}, nil
+		paths := f.Paths
+		if paths == nil {
+			paths = []string{}
+		}
+		return map[string]any{
+			"pr_number":     f.PRNumber,
+			"turns":         f.Turns,
+			"gate":          f.Gate,
+			"paths":         paths,
+			"head_sha":      f.HeadSHA,
+			"changed_lines": f.ChangedLines,
+			"changed_files": f.ChangedFiles,
+			"diff_read":     f.DiffRead,
+		}, nil
 	case domain.AutoMergedFacts:
 		return map[string]any{"owner": f.Owner, "repo": f.Repo, "pr_number": f.PRNumber, "strategy": string(f.Strategy), "sha": f.SHA}, nil
 	case domain.MergeCompletionFacts:
@@ -145,6 +158,8 @@ func factValues(n domain.Notification) (map[string]any, error) {
 			"session_count": f.Count,
 			"session_cap":   f.Cap,
 		}, nil
+	case domain.QuestionFacts:
+		return questionValues(f), nil
 	}
 	return nil, fmt.Errorf("the view builder has no values for facts %T", msg.Facts)
 }
@@ -203,4 +218,31 @@ func budgetValues(f domain.BudgetHeldFacts) map[string]any {
 		"stopped_in_flight":     stopped,
 		"has_stopped_in_flight": f.StoppedInFlight != nil && *f.StoppedInFlight > 0,
 	}
+}
+
+func questionValues(f domain.QuestionFacts) map[string]any {
+	choices := f.Choices
+	if choices == nil {
+		choices = []string{}
+	}
+	return map[string]any{
+		"question_id": f.ID,
+		"question":    f.Question,
+		"choices":     choices,
+		"has_choices": len(choices) > 0,
+		"context":     f.Context,
+		"has_context": f.Context != "",
+		"created_at":  questionInstant(f.CreatedAt),
+		"expires_at":  questionInstant(f.ExpiresAt),
+		"answer_path": f.AnswerPath,
+		"issue_url":   f.IssueURL,
+		"run_id":      f.RunID,
+	}
+}
+
+func questionInstant(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }

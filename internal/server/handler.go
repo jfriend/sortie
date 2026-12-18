@@ -51,6 +51,10 @@ type stateResponse struct {
 
 	// WIP is the work-in-progress usage and the limits in force. Always present.
 	WIP orchestrator.WIPAccount `json:"wip"`
+
+	// WorkerPools is named host-pool accounting. Omitted when the workflow
+	// names no pools, so a response without worker.pools is unchanged.
+	WorkerPools []orchestrator.WorkerPoolAccount `json:"worker_pools,omitempty"`
 }
 
 type stateCounts struct {
@@ -1263,6 +1267,7 @@ func toStateResponse(snap orchestrator.RuntimeSnapshotResult, words sentence.Con
 		AgentTotals:      snap.AgentTotals,
 		RateLimits:       rateLimits,
 		WIP:              servedWIP(snap.WIP),
+		WorkerPools:      snap.WorkerPools,
 	}
 	resp.Active = activeIssuesOf(resp, snap.ActiveOrder)
 

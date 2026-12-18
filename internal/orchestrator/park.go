@@ -16,9 +16,10 @@ import (
 // Park reason and unpark trigger values, shared by both parking triggers
 // and by every release path.
 const (
-	parkReasonAgentBlocked   = "agent_blocked"
-	parkReasonHandoffAbsence = "handoff_absence"
-	parkReasonProtectedPath  = "protected_path"
+	parkReasonAgentBlocked    = "agent_blocked"
+	parkReasonHandoffAbsence  = "handoff_absence"
+	parkReasonProtectedPath   = "protected_path"
+	parkReasonQuestionTimeout = "question_timeout"
 
 	unparkTriggerStateChanged     = "state_changed"
 	unparkTriggerLabelRemoved     = "label_removed"

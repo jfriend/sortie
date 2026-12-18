@@ -57,8 +57,17 @@ type ShapeAgent struct {
 
 // ShapeWorker reports the SSH hosts agents launch on and their capacity.
 type ShapeWorker struct {
-	SSHHosts                   []string `json:"ssh_hosts"`
-	MaxConcurrentAgentsPerHost *int     `json:"max_concurrent_agents_per_host"`
+	SSHHosts                   []string          `json:"ssh_hosts"`
+	MaxConcurrentAgentsPerHost *int              `json:"max_concurrent_agents_per_host"`
+	Pools                      []ShapeWorkerPool `json:"pools,omitempty"`
+}
+
+// ShapeWorkerPool reports one named host pool.
+type ShapeWorkerPool struct {
+	Name                 string   `json:"name"`
+	Local                bool     `json:"local"`
+	SSHHosts             []string `json:"ssh_hosts,omitempty"`
+	MaxConcurrentPerHost *int     `json:"max_concurrent_per_host,omitempty"`
 }
 
 // ShapeDispatch reports the dispatch rules, the default selection, the stage chains, and the hop ceiling.
@@ -84,6 +93,7 @@ type ShapeRule struct {
 	UsageArrival      string      `json:"usage_arrival"`
 	MaxInFlightIssues *int        `json:"max_in_flight_issues,omitempty"`
 	MaxOpenPRs        *int        `json:"max_open_prs,omitempty"`
+	WorkerPool        string      `json:"worker_pool,omitempty"`
 }
 
 // ShapeMatch reports the predicates of a match rule.
@@ -240,6 +250,17 @@ func (o *Orchestrator) shapeWorker(cfg config.ServiceConfig) ShapeWorker {
 	if len(hosts) > 0 {
 		worker.MaxConcurrentAgentsPerHost = positiveOrNil(parsed.MaxPerHost)
 	}
+	if parsed.PoolError() == nil && len(parsed.Pools) > 0 {
+		worker.Pools = make([]ShapeWorkerPool, 0, len(parsed.Pools))
+		for _, pool := range parsed.Pools {
+			shaped := ShapeWorkerPool{Name: pool.Name, Local: pool.Local}
+			if !pool.Local {
+				shaped.SSHHosts = append([]string(nil), pool.SSHHosts...)
+				shaped.MaxConcurrentPerHost = positiveOrNil(pool.MaxPerHost)
+			}
+			worker.Pools = append(worker.Pools, shaped)
+		}
+	}
 	return worker
 }
 
@@ -269,6 +290,7 @@ func (o *Orchestrator) shapeDispatch(cfg config.ServiceConfig) ShapeDispatch {
 			UsageArrival:      o.usageArrival(kind),
 			MaxInFlightIssues: copyLimit(rule.MaxInFlightIssues),
 			MaxOpenPRs:        copyLimit(rule.MaxOpenPRs),
+			WorkerPool:        rule.WorkerPool,
 		}
 		switch {
 		case rule.Stage != "":

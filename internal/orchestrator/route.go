@@ -66,6 +66,12 @@ type DispatchResolution struct {
 	// layers were absent.
 	RuleName string
 
+	// WorkerPool is the named host pool the matched rule runs on.
+	// Empty selects the default pool built from worker.ssh_hosts.
+	// A frozen retry reads it from the rule in force, not from the
+	// selection the retry entry stored.
+	WorkerPool string
+
 	// MatchedAt records which resolution layer produced this result.
 	MatchedAt ResolutionLayer
 }
@@ -142,6 +148,7 @@ func ruleResolution(rule config.DispatchRule, dispatch config.DispatchConfig, de
 		AgentKind:  coalesce(rule.Selection.AgentKind, dispatch.Default.AgentKind, defaultAgentKind),
 		TemplateID: coalesce(rule.Selection.TemplateID, dispatch.Default.TemplateID, defaultTemplateID),
 		RuleName:   rule.Name,
+		WorkerPool: rule.WorkerPool,
 		MatchedAt:  ResolvedFromRule,
 	}
 }
@@ -242,9 +249,26 @@ func retrySelection(cfg config.ServiceConfig, templateHeld func(id string) bool,
 
 	reachable := slices.ContainsFunc(orderedUniqueAgentKinds(cfg), func(ref agentKindRef) bool { return ref.Kind == target })
 	if reachable && templateHeld(frozen.TemplateID) {
-		return DispatchResolution{AgentKind: target, TemplateID: frozen.TemplateID, RuleName: frozen.RuleName, MatchedAt: frozen.MatchedAt}, false
+		return DispatchResolution{
+			AgentKind:  target,
+			TemplateID: frozen.TemplateID,
+			RuleName:   frozen.RuleName,
+			WorkerPool: workerPoolOf(cfg.Dispatch, frozen.RuleName),
+			MatchedAt:  frozen.MatchedAt,
+		}, false
 	}
 	return ResolveRule(issue, cfg.Dispatch, hop, cfg.Agent.Kind, ""), true
+}
+
+// workerPoolOf returns the worker pool the rule named ruleName carries
+// in the configuration in force. An unknown or empty name selects the
+// default pool.
+func workerPoolOf(dispatch config.DispatchConfig, ruleName string) string {
+	rule, ok := dispatch.RuleByName(ruleName)
+	if !ok {
+		return ""
+	}
+	return rule.WorkerPool
 }
 
 // reactionLaneSelection returns the selection a CI-fix or review-comment

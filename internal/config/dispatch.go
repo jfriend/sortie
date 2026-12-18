@@ -108,6 +108,10 @@ type DispatchRule struct {
 	// MaxOpenPRs is the rule's max_open_prs. Nil when the key is absent or null.
 	MaxOpenPRs *int
 
+	// WorkerPool is the named host pool this rule's agents run on. Empty
+	// selects the default pool built from worker.ssh_hosts.
+	WorkerPool string
+
 	// Selection holds the agent kind and template path overrides.
 	// Either field may be empty; missing fields fall through to the
 	// dispatch default and finally to the workflow-wide defaults.
@@ -209,6 +213,7 @@ var ruleKeyAllowed = map[string]bool{
 	"template":             true,
 	"max_in_flight_issues": true,
 	"max_open_prs":         true,
+	"worker_pool":          true,
 }
 
 // StageLabelsEqual reports whether two stage labels name the same label.
@@ -728,6 +733,17 @@ func parseDispatchRule(index int, elem any, agentKindProbe func(kind string) boo
 		}
 	}
 
+	workerPool, err := parseWorkerPoolRef(ruleMap, ruleField)
+	if err != nil {
+		return DispatchRule{}, nil, err
+	}
+	if workerPool != "" && name == "" {
+		return DispatchRule{}, nil, &ConfigError{
+			Field:   ruleField,
+			Message: "a rule that sets worker_pool must have a name",
+		}
+	}
+
 	match, err := parseDispatchMatch(ruleMap["match"], ruleField+".match")
 	if err != nil {
 		return DispatchRule{}, nil, err
@@ -749,7 +765,28 @@ func parseDispatchRule(index int, elem any, agentKindProbe func(kind string) boo
 		nameOnly:          bare,
 		MaxInFlightIssues: inFlight,
 		MaxOpenPRs:        openPRs,
+		WorkerPool:        workerPool,
 	}, blockKeys, nil
+}
+
+// parseWorkerPoolRef reads a rule's optional worker_pool. An absent key
+// selects the default pool. A null, a non-string, a blank string, and a
+// name outside the rule-name pattern are configuration errors. Whether
+// the name refers to a pool is checked once the worker section is known.
+func parseWorkerPoolRef(ruleMap map[string]any, ruleField string) (string, error) {
+	raw, present := ruleMap["worker_pool"]
+	if !present {
+		return "", nil
+	}
+	field := ruleField + ".worker_pool"
+	name, ok := raw.(string)
+	if !ok || name == "" || !ruleNamePattern.MatchString(name) {
+		return "", &ConfigError{
+			Field:   field,
+			Message: "must be a pool name matching " + ruleNamePattern.String(),
+		}
+	}
+	return name, nil
 }
 
 // parseOptionalNonNegativeInt reads an optional integer limit. An absent key

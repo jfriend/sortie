@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
 )
@@ -641,7 +642,13 @@ var tplFacts = map[string]domain.MessageFacts{
 	},
 	"stage.advanced":     domain.StageFacts{},
 	"stage.not_advanced": domain.StageFacts{},
-	"agent.message":      nil,
+	"agent.question": domain.QuestionFacts{
+		ID: "q-1", RunID: "run-1", Question: "Which database?", Choices: []string{"yes", "no"},
+		Context: "ready", CreatedAt: time.Date(2026, 6, 10, 14, 3, 5, 0, time.UTC),
+		ExpiresAt:  time.Date(2026, 6, 10, 14, 33, 5, 0, time.UTC),
+		AnswerPath: "/api/v1/questions/q-1/answer", IssueURL: "https://tracker.example/PROJ-1",
+	},
+	"agent.message": nil,
 }
 
 func tplShape(v any) string {

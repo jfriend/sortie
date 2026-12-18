@@ -182,6 +182,9 @@ var migration9002SQL string
 //go:embed sql/9003_pr_repair_rounds.sql
 var migration9003SQL string
 
+//go:embed sql/9006_questions.sql
+var migration9006SQL string
+
 // reactionActivityMigration is the version of the migration that creates the
 // reaction_activity table.
 const reactionActivityMigration = 38
@@ -244,4 +247,5 @@ var migrations = []Migration{
 	{Version: 9001, Description: "one refinement pass per issue and the run's job kind", SQL: migration9001SQL},
 	{Version: 9002, Description: "per-issue budget grants", SQL: migration9002SQL},
 	{Version: 9003, Description: "automatic pull request repair rounds per pull request", SQL: migration9003SQL},
+	{Version: 9006, Description: "operator questions asked during a session", SQL: migration9006SQL},
 }

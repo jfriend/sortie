@@ -27,6 +27,7 @@
   - [2.12 `comment_feed` (issue comment feed)](#212-comment_feed-issue-comment-feed)
   - [2.13 `readiness` (report-only issue readiness)](#213-readiness-report-only-issue-readiness)
   - [2.14 `guardrails` (protected paths)](#214-guardrails-protected-paths)
+  - [2.15 `questions` (ask the operator)](#215-questions-ask-the-operator)
 - [3. Environment Variable Overrides](#3-environment-variable-overrides)
   - [3.1 Source Precedence](#31-source-precedence)
   - [3.2 Curated Variable List](#32-curated-variable-list)
@@ -152,6 +153,7 @@ notifications: # Operator notification backends (notify_operator tool)
 comment_feed: # Issue comment feed (optional)
 readiness: # Report-only issue readiness check (optional; on by default)
 guardrails: # Protected paths the agent must not change (optional)
+questions: # ask_operator, the wait bound, and the timeout park label (optional; off by default)
 ```
 
 **Unknown top-level keys are ignored** by the core schema for forward compatibility. They are collected into an `Extensions` map and made available to consumers (e.g., `server`, `worker`, adapter-specific blocks like `claude-code`).
@@ -876,6 +878,10 @@ Additional fields (via Extra):
 | `delete_branch`    | boolean | `true`   | Requires restart | When `true`, the PR head branch is deleted after a successful merge. Failure to delete does not roll back the merge. |
 | `poll_interval_ms` | integer | `60000`  | Requires restart | Polling interval for the precondition state machine. Minimum: `30000` (30 sec).                           |
 | `watch_window_ms`  | integer | `1800000` | Requires restart | Bounds a pending entry's age, measured from the entry's creation. `0` removes the bound. Must be non-negative and must not exceed `9223372036854`. |
+| `require_approval_for_paths` | list of strings | _(empty)_ | Requires restart | Repository-relative globs. A changed file that matches blocks auto-merge until the pull request has an approving review. Empty disables the gate. |
+| `block_paths` | list of strings | _(empty)_ | Requires restart | Repository-relative globs. A changed file that matches, including a rename's previous path, blocks auto-merge regardless of reviews. Empty disables the gate. |
+| `max_changed_lines` | integer | `0` | Requires restart | Blocks auto-merge when additions plus deletions exceed this value. `0` disables the limit. |
+| `max_changed_files` | integer | `0` | Requires restart | Blocks auto-merge when the number of changed files exceeds this value. `0` disables the limit. |
 
 For a GitLab provider, `require_ci` reads the head pipeline the platform reports for the PR rather than a fetched check-run list, with one exception. A head pipeline the platform reports as `skipped` satisfies the gate, because that status is non-failing. A head pipeline the platform reports as `manual` is the exception, and the one case that costs a second request. GitLab reports `manual` both for a pipeline whose only remaining work is a manual job and for one that already carries a failed job beside it, so `require_ci` reads the commit statuses GitLab records for that pipeline and applies to them the same rule it applies to every other check. An untriggered manual job is not a failure, so a manual pipeline carrying no failed job satisfies the gate even though that job has not run; one carrying a failed job does not; one whose manual gate still holds later jobs at not-yet-started defers until they run. A project's "Pipelines must succeed" setting is the control that holds a merge on a pipeline that did not succeed.
 
@@ -891,7 +897,9 @@ For a GitLab provider one scope covers the whole API. `api` grants complete read
 
 **Cross-kind isolation:** Auto-merge success and failure cleanup scope mutation to the `merge` kind only. CI failure and review comment continuations on the same issue are unaffected by a successful merge or by escalation.
 
-**Escalation:** When `max_retries` is exhausted, or the forge refuses the merge call with an authentication or payload error, the orchestrator applies the configured escalation (`label`, `comment`, or `none`) and keeps the pending merge entry in the escalated state: it makes no further merge call, and the escalation ends on the facts under Escalation recurrence. Other reaction kinds on the same issue are preserved.
+**Diff and path gates:** `require_approval_for_paths`, `block_paths`, `max_changed_lines`, and `max_changed_files` are judged after the review and CI preconditions pass and before the merge call. A matching `block_paths` glob, a diff larger than a configured limit, or a matching `require_approval_for_paths` glob without an approving review blocks the merge, applies the configured escalation, and emits `escalation.auto_merge` naming the gate. An approving review releases a path-approval hold on a later pass. A `block_paths` match is not released by approval. When any of those gates is set and the adapter cannot list changed files, auto-merge fails closed and routes the issue for review. When none is set, the file list is not read and auto-merge behaves as before.
+
+**Escalation:** When `max_retries` is exhausted, the forge refuses the merge call with an authentication or payload error, or a diff gate blocks the merge, the orchestrator applies the configured escalation (`label`, `comment`, or `none`) and keeps the pending merge entry in the escalated state. A budget or refused escalation makes no further merge call and ends on the facts under Escalation recurrence. A diff-gate escalation is re-checked on each pass and ends when the gates no longer trip, which may then merge. Other reaction kinds on the same issue are preserved.
 
 **Success comment:** after a merge the orchestrator emits the `auto_merge.merged` event. The issue receives its comment when a `tracker_comment` entry in [`notifications`](#211-notifications-operator-notification-backends) lists `auto_merge.merged`. While the workflow has a tracker and no `tracker_comment` entry, the comment keeps posting without any entry and draws a deprecation warning; adding an entry that omits `auto_merge.merged` stops it.
 
@@ -1098,6 +1106,8 @@ reactions:
 - `strategy` for `auto_merge` must be `"merge"`, `"squash"`, or `"rebase"`.
 - `require_ci` and `delete_branch` for `auto_merge` must be boolean.
 - `poll_interval_ms` must be >= `30000` for `auto_merge`.
+- `require_approval_for_paths` and `block_paths` for `auto_merge` must be lists of repository-relative globs. An invalid glob is rejected with the field path.
+- `max_changed_lines` and `max_changed_files` for `auto_merge` must be non-negative. `0` disables the limit. A negative value is rejected with the field path.
 - `poll_interval_ms` must be >= `30000` for `bot_review`.
 - `max_continuation_turns` must be positive for `bot_review`.
 - `bot_usernames` for `bot_review` must be a list of strings.
@@ -1158,7 +1168,7 @@ dispatch:
 | `rules` | list of rule objects | No | _(none)_ | Dispatch rules. A rule with `stage` is selected by its label first; the other rules are evaluated in YAML order and the first match wins. |
 | `default` | map | No | _(none)_ | Fallback selection when no rule matches. Keys: `agent`, `template`. |
 
-Each rule in `dispatch.rules` is a map with the following keys. A rule must carry at least one of `match`, `stage`, `agent`, `template`, a settings block, or `on_exhausted`; `next`, `max_in_flight_issues`, and `max_open_prs` alone do not count. A rule that carries only a `name`, and that some other rule names with `on_exhausted.escalate_to`, is accepted and is selected only by that escalation. A key that names a registered agent kind is the rule's settings block; any other key is unrecognized and fails the load.
+Each rule in `dispatch.rules` is a map with the following keys. A rule must carry at least one of `match`, `stage`, `agent`, `template`, a settings block, or `on_exhausted`; `next`, `max_in_flight_issues`, `max_open_prs`, and `worker_pool` alone do not count. A rule that carries only a `name`, and that some other rule names with `on_exhausted.escalate_to`, is accepted and is selected only by that escalation. A key that names a registered agent kind is the rule's settings block; any other key is unrecognized and fails the load.
 
 | Field | Type | Required | Default | Description |
 | ----- | ---- | -------- | ------- | ----------- |
@@ -1172,6 +1182,7 @@ Each rule in `dispatch.rules` is a map with the following keys. A rule must carr
 | `<kind>` | map | No | _(absent)_ | Settings block named for the agent kind the rule runs: the rule's `agent`, else `dispatch.default.agent`, else `agent.kind`. Holds the keys that kind's top-level block accepts. See [Rule settings blocks](#rule-settings-blocks). |
 | `max_in_flight_issues` | integer | No | unlimited | This rule's cap on entries that carry its name. Does not raise the workflow-wide cap. Requires `name`. |
 | `max_open_prs` | integer | No | unlimited | This rule's cap on tracked pull requests attributed to its name. Requires `name`. |
+| `worker_pool` | string | No | the default pool | Name of a pool under `worker.pools`. Absent uses the pool built from `worker.ssh_hosts`. Requires `name`. An unknown name fails the load. See [Named host pools](#named-host-pools). |
 
 The `match` block accepts only these keys:
 
@@ -1687,6 +1698,7 @@ The catalog is closed. Validation accepts exactly these names and rejects any ot
 | `budget.escalated` | An issue moved to another dispatch rule because the source rule's session budget was exhausted ([Budget escalation](#budget-escalation)). | `info` |
 | `stage.advanced` | A stage hop is made: the issue moves to the next stage, even when removing an old stage label failed ([Stage chains](#stage-chains)). | `info` |
 | `stage.not_advanced` | A stage hop is due and not made, because the label add failed or the hop ceiling is reached. The event carries the reason, `failed` or `ceiling`. | `warning` |
+| `agent.question` | Reconciliation first sees a still-pending operator question and a destination lists the event. A question this process already published is not published again. Answering, expiring, or cancelling a question publishes nothing further. | `warning` |
 | `agent.message` | The agent calls `notify_operator`. | Set by the agent. |
 
 A run cancelled by Sortie produces no session event. Sortie never counts its own events against `max_per_session`, and an agent that has used its cap never suppresses one.
@@ -1918,6 +1930,7 @@ The `webhook` backend posts a JSON object whose keys use the generic notifier vo
 | `event_type` | string | The event type from the catalog above. Present only on an event Sortie produces. An `agent.message` payload carries exactly the keys above and no `event_type`, so an endpoint configured before this key existed receives the same JSON as before. |
 | `agent_text` | string | The agent's reason for stopping, after the cleanup described in [The agent's reason on a stop](#the-agents-reason-on-a-stop). Present only on a `session.stopped` event whose agent wrote a reason, and never inside `body`. |
 | `stage` | object | The hop decision, with the keys `source_rule`, `target_rule`, `chain_id`, `hop_count`, and, on `stage.not_advanced` only, `reason`. Present only on a `stage.advanced` or `stage.not_advanced` event. |
+| `question` | object | The operator question, with `id`, `issue_url` when the running issue has a link, `run_id`, `question`, `choices`, `context` when set, `created_at`, `expires_at`, and `answer_path`. Present only on an `agent.question` event. An `agent.message` payload is unchanged. |
 
 **Request headers.** `headers` is a map of one value per name. Sortie trims each value and sends it on the POST. `Content-Type` stays `application/json`. A name Sortie rejects, a value that is not text, a blank value, a value containing a line break, and two names that differ only by case are errors at load, including for an entry that receives only `agent.message`. The error names the header and never includes the value.
 
@@ -2258,6 +2271,35 @@ sortie guard pre-push --workflow /path/to/WORKFLOW.md
 
 ---
 
+### 2.15 `questions` (ask the operator)
+
+`questions` lets a `claude-code` or `agent-client-protocol` session call `ask_operator`. The tool is absent for every other agent kind, and it is absent entirely when `enabled` is false or the section is omitted. While the call is waiting, stall detection does not count the wait, up to `timeout_ms`. When the wait ends without an answer, the question is marked expired and the issue is parked with `needs_input_label`.
+
+```yaml
+questions:
+  enabled: false # default
+  timeout_ms: 1800000 # 30 minutes; required to be positive when set
+  needs_input_label: needs-input # default
+```
+
+The agent supplies the question text, an optional list of choices, and an optional context string. The answer, when one arrives, is returned to the agent. A timeout returns a timeout result and parks the issue. Cancelling the call marks the question cancelled and does not park. A question that is already answered, expired, or cancelled is not answered a second time.
+
+The coordinator parks on its next reconciliation tick, using the same park and release rules as every other park: the label is written, removing the label releases the park, and moving the issue to another tracker state releases it. An issue that is already parked is left as it is. A timeout that has already been parked is not parked again after a person releases it. The label and the stall pause follow the live workflow on the next tick. The tool server reads `enabled`, `timeout_ms`, and the label when it starts.
+
+The same tick publishes `agent.question` for each still-pending question this process has not yet published to a destination that lists the event. The tool server writes the row and does not publish the event, so a question asked in that process is announced from the main process on the next reconciliation. A question with no subscribed destination stays unpublished until a later tick that has one. Restart cancels pending questions, so a question cancelled at startup is not announced. Answering, expiring, or cancelling a question publishes nothing further.
+
+`GET /api/v1/questions` lists questions, oldest first. `status` is `pending`, `answered`, `expired`, or `cancelled`; omitted, every status is returned. `issue` matches the issue id. Each row includes `id`, `issue_id`, `run_id`, `question`, `choices`, `context`, `status`, `created_at`, `expires_at`, and `answer_path`. `issue_identifier` and `issue_url` are present when the current snapshot knows the issue. `answer`, `answered_by`, and `answered_at` are present once the question has an answer or a resolution time.
+
+`POST /api/v1/questions/{id}/answer` records an answer. The body is `{"answer","answered_by"}`. `answer` is required and must not be only whitespace. `answered_by` may be empty. The response is the question row. The waiting `ask_operator` call reads the row and returns that answer. The route does not park or release a park.
+
+Both routes require a loopback client and `Authorization: Bearer` matching a configured admin token hash, the same check as the budget-grant routes. A non-loopback client is `403` `grants_not_loopback`. With no hash configured both routes are `403` `grants_disabled`. A missing bearer is `401` `bearer_required`. A bearer that matches no hash is `401` `bearer_rejected`. An unknown `status` is `400` `invalid_parameter`. An empty answer is `400` `empty_answer`. A body that is not the expected JSON is `400` `invalid_body`. An unknown id is `404` `question_not_found`. A question that is already answered, expired, or cancelled, including one cancelled because its session ended, is `409` `question_not_pending` and the park is left unchanged.
+
+There is no environment override and no `$VAR` indirection.
+
+**Validation.** `questions` must be a map. `enabled` must be a boolean. `timeout_ms`, when set, must be a positive integer. `needs_input_label`, when set, must be a non-empty string. Any other key is an error. An invalid value is rejected even when `enabled` is false. An absent section leaves the tool off and uses the timeout and label defaults above.
+
+---
+
 ## 3. Environment Variable Overrides
 
 Sortie supports a curated set of `SORTIE_*` environment variables that override YAML front matter values. This enables twelve-factor app deployment patterns: operators inject secrets, endpoint URLs, and tuning parameters via environment rather than committing them to a workflow file.
@@ -2434,6 +2476,7 @@ For path fields (`workspace.root`, `db_path`), tilde (`~`) expansion still appli
 | `comment_feed.*`                       | No override variables exist; the feed's configuration comes from WORKFLOW.md |
 | `readiness.*`                          | No override variables exist; the readiness check's configuration comes from WORKFLOW.md |
 | `guardrails.*`                         | No override variable exists. Patterns and the escalation label are literal workflow text, so `$VAR` indirection does not apply. |
+| `questions.*`                          | No override variable exists. The switch, the wait, and the timeout label are literal workflow text, so `$VAR` indirection does not apply. |
 | `self_review.*`                        | Verification commands are security-sensitive privileged configuration that must come from the version-controlled WORKFLOW.md |
 | Extensions (`server`, `worker`, `token_rates`, the rest of `price_table`, etc.) | Extension-defined; would couple core env parsing to extensions. `price_table.fetch` is the one extension field with an override, `SORTIE_PRICE_TABLE_FETCH` |
 | `logging.level` (via extensions)       | Resolved from `--log-level` flag; not part of typed config layer |
@@ -3271,7 +3314,7 @@ Each record of `parked`, and the `parked` object of the per-issue response, carr
 | `issue_labels`       | array of strings or absent | The issue's labels as read for the park, lowercase and in the tracker's order, without the parking label. `[]` when the issue was read and carries none; omitted while the park holds no read of its labels. Masked. |
 | `state`              | string or absent  | The tracker state observed when the park was recorded; equal to `parked_state`. Omitted while unobserved. Masked. |
 | `dispatched_at`      | string or `null`  | When Sortie dispatched the first run of the pass of the run the park follows, in UTC, as a running row's `dispatched_at` describes it; never the time of the park. Always present. `null` while the park records no run or that run's pass cannot be dated. |
-| `reason`             | string            | `agent_blocked` or `handoff_absence`. |
+| `reason`             | string            | `agent_blocked`, `handoff_absence`, `protected_path`, or `question_timeout`. |
 | `parked_state`       | string or absent  | The tracker state observed when the park was recorded, or at the first observation after a park recorded before any read. Omitted while unobserved. Masked. |
 | `label`              | string            | The parking label Sortie applied. |
 | `label_applied`      | boolean           | `true` once a read showed the label on the issue. |
@@ -3425,7 +3468,7 @@ The `hold` object of a held row and of a between-stages row has these members.
 | `blockers_not_read`                                           | The pass reads the blockers of a limited number of issues in turn and did not reach this one. |
 | `blockers_incomplete`                                         | The tracker declared the blocker list incomplete. |
 | `agent_slots_full`                                            | The global agent slot limit or the limit of the issue's state is taken. |
-| `ssh_hosts_full`                                              | Every SSH host runs as many sessions as its per-host limit allows. |
+| `ssh_hosts_full`                                              | Every SSH host of the candidate's pool runs as many sessions as its per-host limit allows. With no named pool, later candidates are held too. |
 | `daily_spend_ceiling`, `weekly_spend_ceiling`, `monthly_spend_ceiling` | A spend window holds dispatch. |
 | `stage_hop_unconfirmed`                                       | The read that should confirm the issue's stage move failed or did not show the hop's label. |
 | `usage_limit`                                                 | The agent provider refused a session because the account's usage limit is reached, and Sortie starts no session of the issue's agent kind (on that model alone, for a hold with `model_only`) until it resets. |
@@ -3508,7 +3551,7 @@ A preflight that fails because the workflow file did not load yields no `preflig
 
 | Member | Kind | Value |
 | ------ | ---- | ----- |
-| `reason` | `parked`, `budget_held`, `spend_ceiling_reached` | The row's `reason`: `agent_blocked` or `handoff_absence`; `money_budget`, `token_budget`, or `session_budget`. For a spend ceiling hold, `daily_spend_ceiling`, `weekly_spend_ceiling`, or `monthly_spend_ceiling`. |
+| `reason` | `parked`, `budget_held`, `spend_ceiling_reached` | The row's `reason`: `agent_blocked`, `handoff_absence`, `protected_path`, or `question_timeout`; `money_budget`, `token_budget`, or `session_budget`. For a spend ceiling hold, `daily_spend_ceiling`, `weekly_spend_ceiling`, or `monthly_spend_ceiling`. |
 | `label` | `parked` | The row's `label`. |
 | `used_sessions`, `budget_sessions` | `budget_held` with `session_budget` | The row's values. |
 | `used_tokens`, `used_tokens_complete`, `budget_tokens` | `budget_held` with `token_budget` | The row's `used_tokens` and `budget_tokens`. `used_tokens_complete` is `false` exactly when `used_tokens` is a lower bound. |
@@ -3542,7 +3585,7 @@ Items are ordered by `severity` (`critical` before `warning`), then by `since` (
 
 | `kind` | `reason_text` |
 | ------ | ------------- |
-| `parked` | `Parked: the agent needs a person` for `agent_blocked`; `Parked: no evidence of work` for `handoff_absence`. |
+| `parked` | `Parked: the agent needs a person` for `agent_blocked`; `Parked: no evidence of work` for `handoff_absence`; `Parked: waiting for an answer` for `question_timeout`. |
 | `budget_held` | `Money budget reached` for `money_budget`; `Token budget reached` for `token_budget`; `Session budget reached` for `session_budget`. |
 | `spend_ceiling_reached` | `Daily spend ceiling reached` for the daily window; `Weekly spend ceiling reached` for the weekly window; `Monthly spend ceiling reached` for the monthly window. |
 | `reaction_escalated` | `CI escalated on #<number>`, `Review comments escalated on #<number>`, `Bot review escalated on #<number>`, `Merge conflict escalated on #<number>`, `Auto-merge escalated on #<number>`, or `Merge completion escalated on #<number>`, by reaction kind. |
@@ -3618,8 +3661,14 @@ A session whose `usage_arrival` is `none` contributes nothing to the token total
 | `agent.max_cost_usd` | number or `null` | `agent.max_cost_usd` when positive. `null` means no money ceiling. The same display rule applies against a running row's `budget_usd`. |
 | `agent.max_concurrent_agents` | integer | `agent.max_concurrent_agents`. |
 | `agent.max_concurrent_agents_by_state` | object | The per-state caps, keyed by lowercase state with positive values. `{}` when none. |
-| `worker.ssh_hosts` | array of strings | The configured SSH hosts, each once, in the order written. `[]` in local mode. The launch mode is remote exactly when this list is non-empty, because with hosts configured every dispatch takes one. |
-| `worker.max_concurrent_agents_per_host` | integer or `null` | The per-host cap when hosts are configured and the cap is positive. `null` otherwise. |
+| `worker.ssh_hosts` | array of strings | The configured SSH hosts of the default pool, each once, in the order written. `[]` in local mode. The default pool is remote exactly when this list is non-empty. A rule that names a pool uses that pool instead. |
+| `worker.max_concurrent_agents_per_host` | integer or `null` | The per-host cap of the default pool when its hosts are configured and the cap is positive. `null` otherwise. |
+| `worker.pools` | array of objects or absent | Named host pools, in name order. Omitted when `worker.pools` is not configured. |
+| `worker.pools[].name` | string | The pool name. |
+| `worker.pools[].local` | boolean | `true` when the pool runs on the orchestrator host. |
+| `worker.pools[].ssh_hosts` | array of strings or absent | The pool's hosts, each once, in the order written. Omitted for a local pool. |
+| `worker.pools[].max_concurrent_per_host` | integer or absent | The pool's per-host cap when it is positive. Omitted otherwise. |
+| `dispatch.rules[].worker_pool` | string or absent | The pool the rule names. Omitted when the rule uses the default pool. |
 | `dispatch.rules` | array of objects | The dispatch rules in configuration order, which is the order match rules are tried; a rule selected by its stage label is chosen ahead of them. `[]` when there are none. |
 | `dispatch.rules[].name` | string or absent | The rule's name. Omitted when it has none. |
 | `dispatch.rules[].selected_by` | string | `stage` for a rule that carries a stage label, `escalation` for a rule that exists only so another rule can escalate to it, `catch_all` for a rule with no `match` block, and `match` otherwise. |
@@ -4961,7 +5010,7 @@ HTTP/1.1 409 Conflict
 
 A `202` also carries `display_identifier` when the issue has one. `issue_id`, `issue_identifier`, `display_identifier`, and `attempt` are the facts `outcome_text` is built from. Every `202` and `409` response carries `outcome_text`, one sentence that states what the response confirms: a retry due now, or that nothing was queued. It never states an effect still to come, because whether the retry starts is decided after the response.
 
-> **Important:** Sortie's HTTP server has no authentication on its existing routes, so anyone who can reach it can run a retry early. A deployment that others can reach must sit behind a reverse proxy with authentication or a VPN. `POST` and `DELETE /api/v1/budget-grants` are the exception: they require a loopback client and a bearer token, and they are disabled until an admin token hash is configured. A grant does not raise `agent.max_cost_usd`.
+> **Important:** Sortie's HTTP server has no authentication on its existing routes, so anyone who can reach it can run a retry early. A deployment that others can reach must sit behind a reverse proxy with authentication or a VPN. `POST` and `DELETE /api/v1/budget-grants`, and `GET` and `POST /api/v1/questions`, are the exception: they require a loopback client and a bearer token, and they are disabled until an admin token hash is configured. `GET /api/v1/budget-grants` stays unauthenticated. A grant does not raise `agent.max_cost_usd`.
 
 #### Budget grants
 
@@ -5198,12 +5247,12 @@ The endpoint uses a dedicated `prometheus.Registry` (not the Go default global) 
 | `sortie_poll_cycles_total`                      | Counter   | `result`                    | Poll tick completions (`success`, `error`, `skipped`).         |
 | `sortie_tracker_requests_total`                 | Counter   | `operation`, `result`       | Tracker adapter API calls by operation and result.             |
 | `sortie_handoff_transitions_total`              | Counter   | `result`                    | Handoff-state transition attempts (`success`, `error`, `skipped`, `withheld`). `skipped` covers three suppression causes: the issue had already reached a terminal state, the issue was not in an active state at worker exit, or a withheld verdict's own verification read reported the issue terminal, suppressing the absence-failure recording. `withheld` covers the remaining case: the run's handoff-evidence verdict did not permit the write and its own verification read did not find the issue terminal, so the run is recorded as failed. Recorded only when `tracker.handoff_state` is set. A made stage hop records no result, because it writes no handoff transition. |
-| `sortie_issue_parks_total`                      | Counter   | `reason`                    | Issue park events (`agent_blocked`, `handoff_absence`).        |
+| `sortie_issue_parks_total`                      | Counter   | `reason`                    | Issue park events (`agent_blocked`, `handoff_absence`, `protected_path`, `question_timeout`). |
 | `sortie_tool_calls_total`                       | Counter   | `tool`, `result`            | Agent tool call completions by tool and result. `tool` is the name the runtime gives the tool, `{server}.{tool}` for an MCP or dynamic tool, the call's kind when the runtime names none, and `other` when the name holds anything but ASCII letters, digits, `_`, `-`, `.`, and `:`. A command is never a label. |
 | `sortie_poll_duration_seconds`                  | Histogram | —                           | Wall-clock time per poll cycle.                                |
 | `sortie_worker_duration_seconds`                | Histogram | `exit_type`                 | Worker session wall-clock time.                                |
 | `sortie_build_info`                             | Gauge     | `version`, `go_version`     | Always `1`; carries build metadata as labels.                  |
-| `sortie_ssh_host_usage`                         | Gauge     | `host`                      | Current session count per SSH host.                            |
+| `sortie_ssh_host_usage`                         | Gauge     | `host`                      | Current session count per SSH host, including hosts of named pools. A host listed in more than one pool is the sum. |
 | `sortie_budget_exhaustions_total`               | Counter   | `reason`                    | Issue entries into the per-issue budget-exhausted set (`money_budget`, `token_budget`, `session_budget`). |
 | `sortie_budget_exhausted_issues`                | Gauge     | `reason`                    | Issues currently held out of dispatch by a per-issue budget ceiling.                     |
 
@@ -5251,7 +5300,43 @@ worker:
 
 When `worker.ssh_hosts` is configured, Sortie dispatches agent runs to remote hosts over SSH using the system `ssh` binary. Each dispatch selects the host with the fewest active sessions (least-loaded selection). When a per-host concurrency cap is set, hosts at capacity are skipped. On retry, the previous host is preferred if it still has capacity.
 
-When `worker.ssh_hosts` is absent or empty, all agents run locally on the host where Sortie is started (the default behavior).
+When `worker.ssh_hosts` is absent or empty, agents that use the default pool run locally on the host where Sortie is started (the default behavior).
+
+#### Named host pools
+
+`worker.pools` lets one Sortie process run some rules locally and send others to a different set of SSH hosts. Each entry is a name mapped to either `local: true` or `ssh_hosts`. A rule selects one with `worker_pool`. A rule that omits `worker_pool` uses the default pool, which is `worker.ssh_hosts` exactly as before. Omitting `worker.pools` changes nothing.
+
+```yaml
+worker:
+  ssh_hosts:
+    - build-linux-1
+  pools:
+    local:
+      local: true
+    macos:
+      ssh_hosts:
+        - mac-build-1
+        - mac-build-2
+      max_concurrent_per_host: 2
+dispatch:
+  rules:
+    - name: app-build
+      match:
+        labels: [macos]
+      worker_pool: macos
+    - name: engine
+      match:
+        labels: [engine]
+      worker_pool: local
+```
+
+A pool sets exactly one of `local: true` and `ssh_hosts`. `max_concurrent_per_host` is optional and applies only to that pool; on a local pool it is ignored. Names match `^[a-z][a-z0-9_-]*$`. The name `default` is reserved. `$VAR` and `${VAR}` in a pool host expand at load, the same way they expand in `worker.ssh_hosts`. An unknown `worker_pool`, a pool that sets both or neither, and a bad name fail the load and a reload keeps the previous configuration.
+
+A full pool holds only the issues whose rule names it. Issues on another pool still dispatch. `agent.max_concurrent_agents` still limits the whole process. A retry and a stage hop take the pool of the rule they dispatch on. Turns of one running session stay on the host it acquired.
+
+`worker.ssh_pass_env` and `worker.ssh_disallow_pass_env` apply to every remote pool, not only `worker.ssh_hosts`. `worker.max_concurrent_agents_per_host` applies only to `worker.ssh_hosts`.
+
+When pools are configured, `GET /api/v1/state` adds `worker_pools` with each pool's `used` count and `capacity`. The field is absent when `worker.pools` is omitted. `sortie_ssh_host_usage` counts every remote host, including hosts of named pools.
 
 | Field                                   | Type             | Required | Default                        | Description                                                                                 |
 | --------------------------------------- | ---------------- | -------- | ------------------------------ | ------------------------------------------------------------------------------------------- |
@@ -5260,6 +5345,7 @@ When `worker.ssh_hosts` is absent or empty, all agents run locally on the host w
 | `worker.ssh_strict_host_key_checking`   | string           | No       | `accept-new`                   | OpenSSH `StrictHostKeyChecking` value: `accept-new`, `yes`, or `no`.                       |
 | `worker.ssh_pass_env`                   | list of strings  | No       | _(absent)_                     | Names of environment variables to carry from Sortie's own environment into a remote session. Written literally; an entry given as a `$VAR` reference is ignored. |
 | `worker.ssh_disallow_pass_env`          | list of strings  | No       | _(absent)_                     | Names of environment variables Sortie never carries from its own environment into a remote session. Written literally; an entry given as a `$VAR` reference is ignored. |
+| `worker.pools`                          | map              | No       | _(absent)_                     | Named host pools. Each value sets `local: true` or `ssh_hosts`, and may set `max_concurrent_per_host`. See [Named host pools](#named-host-pools). |
 
 #### SSH Hook Environment
 
@@ -5679,7 +5765,7 @@ Present as a key on every render, so `{{ .park }}` and `{{ if .park }}` render u
 
 | Field                | Type   | Description                                                                                                                                                                                                                  |
 | -------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `.park.reason`       | string | `agent_blocked` or `handoff_absence`.                                                                                                                                                                                        |
+| `.park.reason`       | string | `agent_blocked`, `handoff_absence`, `protected_path`, or `question_timeout`.                                                                                                                                                 |
 | `.park.statement`    | string | The stop statement of the run the park follows: the reason after `blocked` for `agent_blocked`, and for `handoff_absence` the statement of the declaration whose handoff Sortie withheld. Empty when that run declared none or the park recorded no run. |
 | `.park.parked_at`    | string | Park time, RFC 3339 in UTC, whole seconds. Empty when the stored park time cannot be read.                                                                                                                                   |
 | `.park.released_at`  | string | Release time in the same form.                                                                                                                                                                                               |
@@ -6317,6 +6403,7 @@ Sortie watches `WORKFLOW.md` for filesystem changes and automatically re-reads a
 | `comment_feed.*`                       | Future worker attempts, not in-flight sessions. A run reads the block once, when it starts, so a reload applies to runs that start after it. |
 | `readiness.*`                          | The next dispatch. The poll tick and the retry timer read the block when they are about to start a run. |
 | `guardrails.*`                         | Future worker attempts, not in-flight sessions. The attempt copies the block when it starts, and the post-run check uses that copy. |
+| `questions.*`                          | The stall pause and the timeout park on the next reconciliation tick. The tool server reads `enabled`, `timeout_ms`, and the label when that server starts, so a session already running keeps the tools it was offered. |
 | `server.port`                          | **No effect** — requires restart.                                                              |
 | `server.host`                          | **No effect** — requires restart.                                                              |
 | `logging.level`                        | **No effect** — requires restart.                                                              |
@@ -6572,6 +6659,13 @@ These errors are raised during typed config construction from the parsed front m
 | `config: tracker.handoff_evidence: must be one of observed, strict, or off`     | `handoff_evidence` is set to a value outside the closed set.             | Use `observed`, `strict`, or `off`. Omit the field to keep the default `observed`.                                                   |
 | `config: guardrails: expected a map, got <shape>`                                | `guardrails` is not a map.                                    | Write the protected-path list under a `guardrails` map, or omit the key.                                                            |
 | `config: guardrails.<key>: unknown key`                                          | `guardrails` contains a key other than `protected_paths` or `escalation_label`. | Remove the key.                                                                                                          |
+| `config: questions: expected a map, got <shape>`                                 | `questions` is not a map.                                     | Write a map, or omit the key.                                                                                                       |
+| `config: questions.enabled: expected bool, got <type>`                           | `enabled` is not a boolean.                                   | Write `true` or `false`, or omit the key.                                                                                            |
+| `config: questions.timeout_ms: must be positive`                                 | `timeout_ms` is zero or negative.                             | Use a positive number of milliseconds, or omit the key to use 30 minutes.                                                           |
+| `config: questions.timeout_ms: <reason>`                                         | `timeout_ms` is not an integer.                               | Write a whole number of milliseconds.                                                                                                |
+| `config: questions.needs_input_label: must not be empty`                         | The label is empty or only white space.                       | Name a label, or omit the key to use `needs-input`.                                                                                  |
+| `config: questions.needs_input_label: expected a string, got <shape>`            | The label is not a string.                                    | Quote the label, or omit the key.                                                                                                    |
+| `config: questions.<key>: unknown key`                                           | `questions` contains a key other than `enabled`, `timeout_ms`, or `needs_input_label`. | Remove the key.                                                                                         |
 | `config: guardrails.protected_paths: expected list, got <type>`                  | `protected_paths` is not a list.                              | Write a list of glob patterns, or omit the key.                                                                                     |
 | `config: guardrails.protected_paths[<i>]: <reason>`                              | Pattern `<i>` is empty, absolute, contains `..` or a backslash, or is not a valid glob. | Use a repository-relative pattern such as `.github/workflows/**`.                                              |
 | `config: guardrails.escalation_label: expected a string, got <shape>`            | `escalation_label` is not a string.                           | Quote the label, or omit the key to use `needs-human`.                                                                               |
@@ -6763,6 +6857,9 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `readiness.gate.refine_agent.max_cost_usd` | number        | _(empty)_                    | _(none)_                                        | Money budget of that session; required and greater than 0 when the gate is enabled |
 | `guardrails.protected_paths`            | `[string]`       | _(absent)_                   | _(none)_                                        | Repository-relative globs. Empty disables the post-run check. `*`, `?`, and `**` as described in [§2.14](#214-guardrails-protected-paths) |
 | `guardrails.escalation_label`           | string           | `needs-human`                | _(none)_                                        | Tracker label applied when a protected path changed. An omitted label uses `needs-human` |
+| `questions.enabled`                     | boolean          | `false`                      | _(none)_                                        | Registers `ask_operator` for `claude-code` and `agent-client-protocol` sessions. Dynamic reload on the next tick for the stall pause and the park label; the tool server reads it when that server starts |
+| `questions.timeout_ms`                  | integer          | `1800000`                    | _(none)_                                        | How long `ask_operator` waits, and how long stall detection ignores that wait. Positive. An omitted value is 30 minutes |
+| `questions.needs_input_label`           | string           | `needs-input`                | _(none)_                                        | Tracker label applied when an operator question times out. An omitted label uses `needs-input`. An empty value is rejected |
 | **Extensions**                          |                  |                              |                                          |                                                                                        |
 | `server.port`                           | integer          | `7678`                       | —                                        | CLI `--port` overrides; `0` disables server                                    |
 | `server.host`                           | string (IP)      | `127.0.0.1`                  | —                                        | CLI `--host` overrides                                                         |
@@ -6772,6 +6869,8 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `worker.ssh_strict_host_key_checking`   | string           | `accept-new`                 | —                                        | `accept-new`, `yes`, `no`; dynamic reload                                              |
 | `worker.ssh_pass_env`                   | `[string]`       | _(absent)_                   | —                                        | Names of variables to carry into a remote session; dynamic reload                     |
 | `worker.ssh_disallow_pass_env`          | `[string]`       | _(absent)_                   | —                                        | Names of variables Sortie never carries from its own environment into a remote session; dynamic reload |
+| `worker.pools`                          | map              | _(absent)_                   | —                                        | Named host pools (`local` or `ssh_hosts`); dynamic reload |
+| `dispatch.rules[].worker_pool`          | string           | _(absent)_                   | —                                        | Pool the rule runs on; dynamic reload |
 
 ---
 

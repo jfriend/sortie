@@ -301,6 +301,13 @@ func TestAttentionTexts(t *testing.T) {
 			"The agent stopped because it cannot go on without a person, so Sortie parked the issue under the label `needs-human`.",
 			"Clears when a poll tick finds `needs-human` removed from the issue, or the issue moved out of In Progress.",
 		}},
+		{"question timeout park", parkedInput(func(r *orchestrator.SnapshotParkedEntry) {
+			r.Reason, r.Label = "question_timeout", "needs-input"
+		}), nil, texts{
+			"Parked: waiting for an answer",
+			"An operator question timed out before an answer arrived, so Sortie parked the issue under the label `needs-input`.",
+			"Clears when a poll tick finds `needs-input` removed from the issue.",
+		}},
 		{"handoff_absence park with the label unseen", parkedInput(func(r *orchestrator.SnapshotParkedEntry) { r.Reason, r.LabelApplied = "handoff_absence", false }), nil, texts{
 			"Parked: no evidence of work",
 			"The issue's runs ended without evidence of work as many times in a row as `agent.max_consecutive_absences` allows, so Sortie parked it under the label `needs-human` (not yet seen on the issue).",

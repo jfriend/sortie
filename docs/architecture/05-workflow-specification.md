@@ -412,6 +412,12 @@ Extra fields:
 - `delete_branch` (boolean, via Extra): whether to delete the head branch after merge. Default: `true`.
 - `poll_interval_ms` (integer, via Extra): polling interval for merge-precondition checks. Default: `60000` (1 minute). Minimum: `30000`.
 - `watch_window_ms` (integer, via Extra): bounds a pending auto-merge entry's age, measured from the entry's creation. Default: `1800000` (thirty minutes). MUST be non-negative and MUST NOT exceed `9223372036854`. `0` removes the clock bound. A standing escalation is never aged out.
+- `require_approval_for_paths` (list of strings, via Extra): repository-relative globs. A changed file that matches blocks auto-merge until the review decision is `APPROVED`. Default: empty, which disables the gate. An invalid glob is a configuration error naming `reactions.auto_merge.require_approval_for_paths[i]`.
+- `block_paths` (list of strings, via Extra): repository-relative globs. A changed file that matches blocks auto-merge regardless of reviews. A rename is matched on its new path and its previous path. Default: empty. An invalid glob is a configuration error naming `reactions.auto_merge.block_paths[i]`.
+- `max_changed_lines` (integer, via Extra): blocks auto-merge when additions plus deletions exceed this value. Default: `0`, which disables the limit. A negative value is a configuration error naming `reactions.auto_merge.max_changed_lines`.
+- `max_changed_files` (integer, via Extra): blocks auto-merge when the number of changed files exceeds this value. Default: `0`, which disables the limit. A negative value is a configuration error naming `reactions.auto_merge.max_changed_files`.
+
+When any of those four gates is set and the SCM adapter cannot list changed files, auto-merge fails closed: it does not merge and hands the issue to a person. When none is set, auto-merge does not read the file list.
 
 Example:
 
@@ -426,6 +432,13 @@ reactions:
     require_ci: true
     delete_branch: true
     poll_interval_ms: 60000
+    require_approval_for_paths:
+      - '.github/**'
+      - 'internal/storage/sqlite/sql/**'
+    block_paths:
+      - 'secrets/**'
+    max_changed_lines: 800
+    max_changed_files: 40
 ```
 
 **Reaction kind: `bot_review`**
@@ -496,9 +509,10 @@ Each `DispatchRule` has these keys and an optional settings block:
 - `template`: optional override of the prompt template path for matching issues.
 - `max_in_flight_issues` (integer, optional): the rule's cap on issues in flight that carry this rule's name. The count is the same sum as the workflow-wide cap, restricted to that name. Absent or null is unlimited and does not raise the workflow-wide cap. Zero starts no new issue on this rule. A negative value and a value that is not an integer are configuration errors. An unnamed rule cannot set it, and work whose rule name is empty is bounded only by the workflow-wide cap.
 - `max_open_prs` (integer, optional): the rule's cap on tracked pull requests that any contributing entry attributes to this rule's name. One pull request counts for every rule that has such an entry, and once in the workflow-wide count. Absent or null is unlimited. Zero starts no new issue on this rule. The same integer rules and the same exemption for work already in flight apply.
+- `worker_pool` (string, optional): the named host pool this rule's agents run on (`worker.pools`, Appendix A). Absent uses the default pool built from `worker.ssh_hosts`. The value must match `^[a-z][a-z0-9_-]*$`. A rule that sets it must have a name. An unknown name fails the load once the worker section is known, with field path `dispatch.rules[<i>].worker_pool`.
 - `<kind>`: an optional settings block named for the agent kind the rule runs.
 
-A rule MUST carry at least one of `match`, `stage`, `agent`, `template`, or a settings block; `next`, `max_in_flight_issues`, and `max_open_prs` do not satisfy this requirement. When both a workflow-wide cap and a rule cap are set, a new issue must be under both. An in-flight cap is applied before an open-pull-request cap when both are full. A rule key that names a registered agent kind, or equals the rule's own `agent` value, is its settings block; any other unrecognized key is a configuration error. `dispatch.default` carries no settings block: a key in it that names an agent kind is a configuration error, because the top-level block of each kind holds the default settings.
+A rule MUST carry at least one of `match`, `stage`, `agent`, `template`, or a settings block; `next`, `max_in_flight_issues`, `max_open_prs`, and `worker_pool` do not satisfy this requirement. When both a workflow-wide cap and a rule cap are set, a new issue must be under both. An in-flight cap is applied before an open-pull-request cap when both are full. A rule key that names a registered agent kind, or equals the rule's own `agent` value, is its settings block; any other unrecognized key is a configuration error. `dispatch.default` carries no settings block: a key in it that names an agent kind is a configuration error, because the top-level block of each kind holds the default settings.
 
 **Rule settings blocks**
 
@@ -735,6 +749,7 @@ notifications:
 | `budget.escalated` | An issue moved to another dispatch rule because the source rule's session budget was exhausted |
 | `stage.advanced` | A stage hop was made: the issue moved to the next stage, whether or not every old stage label was removed |
 | `stage.not_advanced` | A stage hop was due and not made, because the next stage's label could not be added or the hop ceiling was reached; the event carries the reason |
+| `agent.question` | Reconciliation first saw a still-pending operator question. A question this process already published is not published again. Answering, expiring, or cancelling a question publishes nothing further |
 | `agent.message` | The agent called `notify_operator` |
 
 **The `tracker_comment` destination.** The destination posts an event's body as a comment on the event's issue through the tracker adapter, and renders nothing else of the event except the agent's reason on a `session.stopped` event, which it posts after the body, separated by a blank line (Section 10.4.7, Section 21.1). A template on the entry replaces that text for its event, and the template decides where the agent's reason goes. It is available only when `tracker.kind` is configured. At most one entry has this kind. The destination receives the union of three sets: the `events` of its explicit entry, the subscriptions synthesized from `tracker.comments` and from `escalation: comment` (Section 5.3.1, Section 5.3.8), and, while no explicit entry exists, implicit subscriptions to `auto_merge.merged` and `budget.held`. The union is monotone: writing the new form never withdraws a comment an old key enabled, and one event is delivered at most once to a destination however many subscriptions select it. An operator who keeps `tracker.comments.on_completion: true` and also lists `session.completed` on a `tracker_comment` entry gets one comment per completion.
@@ -982,7 +997,7 @@ Template input variables:
   - `previous` and `previous_outcome` are frozen with the dispatch selection, so a retry or reaction continuation renders the pair its first dispatch rendered, also after a restart.
 - `park` (object or null)
   - Always present as a key, so a template that references it never fails; null except on turn 1 of the first run after a person releases a park, which a label removal or a state change does.
-  - `reason` (string): `agent_blocked` or `handoff_absence`.
+  - `reason` (string): `agent_blocked`, `handoff_absence`, `protected_path`, or `question_timeout`.
   - `statement` (string): the stop statement of the run the park follows; empty when that run declared none.
   - `parked_at` and `released_at` (strings): RFC 3339 times in UTC, whole seconds.
   - `gesture` (string): `label_removed` or `state_changed`.

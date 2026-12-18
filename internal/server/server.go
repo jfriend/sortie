@@ -55,6 +55,14 @@ type RevokeGrantFunc func(ctx context.Context, req orchestrator.RevokeRequest) o
 // issue returns every row.
 type ListGrantsFunc func(ctx context.Context, issue string) ([]storage.BudgetGrant, error)
 
+// ListQuestionsFunc reads operator questions. Called on GET /api/v1/questions
+// after the bearer check; nil answers 503.
+type ListQuestionsFunc func(ctx context.Context, filter storage.QuestionListFilter) ([]storage.Question, error)
+
+// AnswerQuestionFunc records an answer on a pending question. Called on
+// POST /api/v1/questions/{id}/answer after the bearer check; nil answers 503.
+type AnswerQuestionFunc func(ctx context.Context, id, answer, answeredBy string) (storage.Question, error)
+
 // RunEventsFunc returns a copy of a running run's retained events, oldest
 // first, and false when no running run carries dispatchID.
 type RunEventsFunc func(dispatchID string) ([]orchestrator.RunEvent, bool)
@@ -399,7 +407,8 @@ type Params struct {
 	CheckNowFn CheckNowFunc
 
 	// GrantAuth is the admin-token hashes and the grant bounds. A zero
-	// value disables POST and DELETE /api/v1/budget-grants.
+	// value disables POST and DELETE /api/v1/budget-grants and both
+	// question routes.
 	GrantAuth grantauth.Config
 
 	// GrantFn records a budget grant. Called on POST /api/v1/budget-grants
@@ -413,6 +422,14 @@ type Params struct {
 	// ListGrantsFn reads the grant history. Called on GET /api/v1/budget-grants;
 	// nil answers 503.
 	ListGrantsFn ListGrantsFunc
+
+	// ListQuestionsFn reads operator questions. Called on GET /api/v1/questions
+	// after the bearer check; nil answers 503.
+	ListQuestionsFn ListQuestionsFunc
+
+	// AnswerQuestionFn records an answer. Called on
+	// POST /api/v1/questions/{id}/answer after the bearer check; nil answers 503.
+	AnswerQuestionFn AnswerQuestionFunc
 
 	// Logger is the structured logger for request and error logging.
 	Logger *slog.Logger
@@ -502,22 +519,24 @@ type Params struct {
 // application's assets, and metrics endpoints. Construct via [New]. Safe for concurrent use
 // after construction.
 type Server struct {
-	httpServer      *http.Server
-	mux             *http.ServeMux
-	logger          *slog.Logger
-	snapshotFn      SnapshotFunc
-	refreshFn       RefreshFunc
-	retryNowFn      RetryNowFunc
-	acknowledgeFn   AcknowledgeFunc
-	checkNowFn      CheckNowFunc
-	grantAuth       grantauth.Config
-	grantFn         GrantFunc
-	revokeGrantFn   RevokeGrantFunc
-	listGrantsFn    ListGrantsFunc
-	workflowShapeFn func() orchestrator.WorkflowShape
-	healthFn        func() orchestrator.SnapshotHealth
-	version         string
-	startedAt       time.Time
+	httpServer       *http.Server
+	mux              *http.ServeMux
+	logger           *slog.Logger
+	snapshotFn       SnapshotFunc
+	refreshFn        RefreshFunc
+	retryNowFn       RetryNowFunc
+	acknowledgeFn    AcknowledgeFunc
+	checkNowFn       CheckNowFunc
+	grantAuth        grantauth.Config
+	grantFn          GrantFunc
+	revokeGrantFn    RevokeGrantFunc
+	listGrantsFn     ListGrantsFunc
+	listQuestionsFn  ListQuestionsFunc
+	answerQuestionFn AnswerQuestionFunc
+	workflowShapeFn  func() orchestrator.WorkflowShape
+	healthFn         func() orchestrator.SnapshotHealth
+	version          string
+	startedAt        time.Time
 
 	drainingFlag     atomic.Bool
 	dbPingFn         DBPingFunc
@@ -574,6 +593,8 @@ func New(params Params) *Server {
 		grantFn:          params.GrantFn,
 		revokeGrantFn:    params.RevokeGrantFn,
 		listGrantsFn:     params.ListGrantsFn,
+		listQuestionsFn:  params.ListQuestionsFn,
+		answerQuestionFn: params.AnswerQuestionFn,
 		workflowShapeFn:  params.WorkflowShapeFn,
 		healthFn:         params.HealthFn,
 		version:          params.Version,
@@ -627,6 +648,8 @@ func New(params Params) *Server {
 	mux.HandleFunc("/api/v1/attention/{id}/acknowledge", s.routeAcknowledge)
 	mux.HandleFunc("/api/v1/budget-grants", s.routeBudgetGrants)
 	mux.HandleFunc("/api/v1/budget-grants/{id}", s.routeBudgetGrant)
+	mux.HandleFunc("/api/v1/questions", s.routeQuestions)
+	mux.HandleFunc("/api/v1/questions/{id}/answer", s.routeQuestionAnswer)
 	mux.HandleFunc("/api/v1/reactions/{identifier}/{kind}/check", s.routeCheckNow)
 	mux.HandleFunc("/api/v1/events", s.routeEvents)
 	mux.HandleFunc("/api/v1/{identifier}", s.routeIssueDetail)
