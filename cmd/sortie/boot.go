@@ -111,6 +111,9 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 	if len(p.args) > 0 && p.args[0] == "grant" {
 		return bootResult{}, runGrant(ctx, p.args[1:], p.stdout, p.stderr)
 	}
+	if len(p.args) > 0 && p.args[0] == "guard" {
+		return bootResult{}, runGuard(ctx, p.args[1:], os.Stdin, p.stdout, p.stderr)
+	}
 
 	fs := flag.NewFlagSet("sortie", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)

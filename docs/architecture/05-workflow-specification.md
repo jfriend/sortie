@@ -48,6 +48,8 @@ Top-level keys:
 - `dispatch`
 - `notifications`
 - `comment_feed`
+- `readiness`
+- `guardrails`
 
 Unknown keys should be ignored for forward compatibility.
 
@@ -901,6 +903,26 @@ A scoring error, a comment error (a rate limit included), and a panic are logged
 **Validation.** The block is validated whether or not the check is enabled. A value that is not a map, an `enabled` or `comment` that is not a boolean, an unknown key anywhere under `readiness`, a threshold that is not a finite number from 0 to 5, a ready threshold below the borderline threshold, a scope limit that is not an integer greater than 0, a list that is not a list or holds a blank or non-string entry, and a pattern that does not compile each abort config construction with an error on that key. `readiness.gate.base_branch`, when set, must be a branch name without spaces. `readiness.gate.refine_agent.kind`, when non-empty, must be a registered agent kind on a load that has an agent-kind probe. `readiness.gate.refine_agent.args` must be a list of non-empty strings. `readiness.gate.refine_agent.prompt`, when set, must be non-empty template text or a readable template file under the workflow directory, without front matter, and it must parse. An absent, null, or empty block takes every default.
 
 **Reload.** The next dispatch reads the block from the configuration in force then. A reload never changes a dispatch that has already started.
+
+#### 5.3.13 `guardrails` (object, optional)
+
+Protected paths the coding agent must not change. Absent, null, or an empty `protected_paths` list checks nothing.
+
+Fields:
+
+- `protected_paths` (list of strings)
+  - Repository-relative globs. `*` and `?` match inside one path segment. `**` is a whole segment and matches across segments, including zero, so a trailing `/**` matches the directory it hangs from and everything under it. Patterns are anchored at the repository root and are case-sensitive.
+  - An absolute path, a backslash, an empty segment, `..`, or a `**` that is not its own segment is rejected when the workflow is parsed. There is no environment override and no `$VAR` indirection.
+- `escalation_label` (string)
+  - Tracker label applied when a violation is recorded. Default `needs-human`. An explicit empty string is rejected.
+
+After a run that has a workspace, the orchestrator diffs that workspace against the merge base of `HEAD` and against the commit captured before the session, including staged, unstaged, and untracked paths. The merge base is the first ref that resolves among the branch upstream, `origin/HEAD`, `origin/main`, `origin/master`, `main`, and `master`, skipping a ref that is the current branch. A rename counts both paths. A symlink counts its path and its in-repository target, and a protected symlink whose target leaves the repository is a violation because the bytes it names are outside the diff. A submodule change counts when a pattern matches the submodule path or could match a path inside it.
+
+A violation, and an inspection that cannot be read, records the run as failed with a reason that names the paths or the inspection error. The exit parks the issue, applies `escalation_label`, and does not hand the issue off, hop to a next stage, or seed auto-merge or any other exit reaction. The block is copied when the attempt starts. A refinement session is not checked. A run with no workspace path is not checked. `sortie guard pre-push` repeats the pattern check for the commits a Git pre-push hook is about to send. That command is advisory: the post-run check remains the one that blocks handoff and auto-merge when the hook is not installed or is bypassed.
+
+**Validation.** `guardrails` must be a map. Unknown keys are errors. `protected_paths` must be a list of valid globs. `escalation_label`, when set, must be a non-empty string.
+
+**Reload.** The next attempt copies the block when it starts. A reload does not change an attempt that has already started.
 
 ### 5.4 Prompt Template Contract
 

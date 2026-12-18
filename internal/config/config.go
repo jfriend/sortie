@@ -51,6 +51,10 @@ type ServiceConfig struct {
 	// value of a hand-built ServiceConfig stays off.
 	Readiness ReadinessConfig
 
+	// Guardrails is the declarative post-run policy. A zero value, including
+	// a ServiceConfig built by a test, checks nothing.
+	Guardrails GuardrailsConfig
+
 	// Reactions maps reaction kind to its configuration. An empty map
 	// means no reactions are configured. Keys are lowercase kind strings
 	// (e.g. "review_comments"). The "ci_failure" key, if present in
@@ -569,7 +573,7 @@ func mergeExtensionSection(dst map[string]any, extensions map[string]any, kind s
 // vocabulary. It never names a Go type: that detail is internal and an
 // operator writing YAML cannot act on it. Callers are the extension
 // block merge ([mergeExtensionSection]), the dispatch rule settings
-// block, and the dispatch match title phrases.
+// block, the dispatch match title phrases, and guardrails.
 func describeExtensionValue(v any) string {
 	switch v.(type) {
 	case string:
@@ -602,6 +606,7 @@ var knownTopLevelKeys = map[string]bool{
 	"reactions":     true,
 	"dispatch":      true,
 	"notifications": true,
+	"guardrails":    true,
 }
 
 // NewServiceConfig converts a raw front matter map into a validated
@@ -789,6 +794,11 @@ func NewServiceConfig(raw map[string]any, opts ...ServiceConfigOption) (ServiceC
 		advisories = append(advisories, *labelCommandsAdvisory)
 	}
 
+	guardrails, err := buildGuardrailsConfig(raw)
+	if err != nil {
+		return ServiceConfig{}, err
+	}
+
 	notifications, err := buildNotificationsConfig(raw)
 	if err != nil {
 		return ServiceConfig{}, err
@@ -815,6 +825,7 @@ func NewServiceConfig(raw map[string]any, opts ...ServiceConfigOption) (ServiceC
 		extensions:              extensions,
 		extensionsPreResolution: preResolution,
 		Notifications:           notifications,
+		Guardrails:              guardrails,
 		conversions:             conversions,
 		envSet:                  envKeys,
 	}

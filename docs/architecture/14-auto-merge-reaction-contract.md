@@ -1,6 +1,6 @@
 ## 11C. Auto-merge Reaction Contract
 
-The auto-merge reaction is default-off; enablement requires `reactions.auto_merge.provider` to be non-empty in `WORKFLOW.md`. The merge operation is irreversible: the orchestrator does NOT roll back on partial-failure tail operations (branch delete, success-event delivery). The reaction runs after the CI, review-comment, bot-review-comment, and merge-conflict reconcile passes in the tick, so the precondition reads observe the most current per-kind state; it runs before the label-review and label-fix passes, whose relative ordering does not affect correctness because each of those two is fully cross-kind isolated.
+The auto-merge reaction is default-off; enablement requires `reactions.auto_merge.provider` to be non-empty in `WORKFLOW.md`. A run whose frozen `guardrails.protected_paths` check fails does not seed an auto-merge entry; the post-run check is what blocks the merge, including when `sortie guard pre-push` was not installed. The merge operation is irreversible: the orchestrator does NOT roll back on partial-failure tail operations (branch delete, success-event delivery). The reaction runs after the CI, review-comment, bot-review-comment, and merge-conflict reconcile passes in the tick, so the precondition reads observe the most current per-kind state; it runs before the label-review and label-fix passes, whose relative ordering does not affect correctness because each of those two is fully cross-kind isolated.
 
 ### 11C.1 SCMAdapter write surface
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -340,6 +341,8 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 	var evidenceWithheld bool
 	var evidenceWorkObserved bool
 	var evidenceErr error
+	var protectedBlock bool
+	var protectedReason string
 	// A refinement session does not hand work off and does not count as
 	// an absence. Its scratch directory is not a Git work tree, and
 	// scoring it would withhold the handoff and increment the absence
@@ -407,6 +410,20 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		}
 	}
 
+	if entry.JobKind != jobKindRefinement && workerResult.ProtectedPaths.Enabled() {
+		protectedBlock, protectedReason = evaluateProtectedPaths(ctx, workerResult)
+		if protectedBlock {
+			// A protected-path failure is its own disposition. It must not
+			// also take the absence-retry lane.
+			evidenceWithheld = false
+			evidenceWorkObserved = false
+			log.Warn("protected path check blocked handoff",
+				slog.String("reason", protectedReason),
+				slog.String("label", workerResult.ProtectedPaths.EffectiveLabel()),
+			)
+		}
+	}
+
 	runError := workerResult.Error
 
 	// Distinct from a stall, terminal-state, or shutdown cancel: attribute
@@ -423,6 +440,14 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 	if evidenceWithheld {
 		status = "failed"
 		runError = evidenceErr
+	}
+	if protectedBlock {
+		status = "failed"
+		if runError != nil && runError.Error() != protectedReason {
+			runError = fmt.Errorf("%s; %w", protectedReason, runError)
+		} else {
+			runError = fmt.Errorf("%s", protectedReason)
+		}
 	}
 
 	var usageReset time.Time
@@ -783,6 +808,15 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		reactionIdentity := issueIdentityOf(entry.Issue)
 
 		switch {
+		case protectedBlock:
+			// A protected path blocks the handoff, the stage hop, and every
+			// exit-seeded reaction, auto-merge included. The park keeps the
+			// issue out of dispatch until a person releases it.
+			log.Info("continuation retry suppressed",
+				slog.String("reason", "protected_path"),
+			)
+			parkForProtectedPath(ctx, state, workerResult, entry, followedRun, observation, params, metrics, log)
+
 		case blockedSoftStop:
 			// Blocked agents have no further work; suppress continuation and
 			// release the claim.
@@ -1121,11 +1155,11 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		}
 		// A made hop leaves the issue active on its next stage, which owns any
 		// reaction from here on, so the run that hopped seeds none.
-		reactionEnqueueAllowed := claimedAtExit && (handoffPath || stillClaimed) && !terminalSuppressed && !hopMade
+		reactionEnqueueAllowed := claimedAtExit && (handoffPath || stillClaimed) && !terminalSuppressed && !hopMade && !protectedBlock
 		// A fix session leaves the issue in the handoff state and releases
 		// its claim, but its push gives the pull request a new head, so the
 		// watches keyed on that head must start over.
-		fixExit := claimedAtExit && dispatchPostureForReactionKind(entry.ReactionKind) == PostureFix && !blockedSoftStop && !terminalSuppressed
+		fixExit := claimedAtExit && dispatchPostureForReactionKind(entry.ReactionKind) == PostureFix && !blockedSoftStop && !terminalSuppressed && !protectedBlock
 		headWatchesAllowed := reactionEnqueueAllowed || fixExit
 		var seededKinds []string
 
@@ -1486,6 +1520,10 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 			storage.ReactionActivityWatch, seededKinds, now, log)
 
 	case WorkerExitCancelled:
+		if protectedBlock {
+			parkForProtectedPath(ctx, state, workerResult, entry, followedRun, entry.Issue.State, params, metrics, log)
+			break
+		}
 		// Release the claim only if reconciliation stall detection has not
 		// pre-scheduled a retry, which needs the claim to prevent duplicate
 		// dispatch.
@@ -1494,6 +1532,10 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		}
 
 	default: // WorkerExitError and any unknown kind
+		if protectedBlock {
+			parkForProtectedPath(ctx, state, workerResult, entry, followedRun, entry.Issue.State, params, metrics, log)
+			break
+		}
 		classification := classifyWorkerError(workerResult.Error)
 		var usageHold UsageLimitHold
 		if usageWaits {

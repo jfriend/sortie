@@ -4,7 +4,9 @@
 // a --log-format flag to select text or JSON output encoding, --port
 // and --host flags for the HTTP observability server, a --once flag that
 // finishes the work one poll finds and then exits, and a "validate"
-// subcommand for offline workflow file validation. Short aliases -h
+// subcommand for offline workflow file validation, and a "guard"
+// subcommand whose "pre-push" command is an advisory protected-path
+// check. Short aliases -h
 // (help) and -V (version) are supported alongside their long forms.
 // The HTTP server starts by default on port 7678; --port 0 disables it.
 // Start with [run] for the complete startup and shutdown lifecycle.

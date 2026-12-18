@@ -18,6 +18,7 @@ Commands:
   stats                     Summarize past runs: outcomes, duration, and cost
   mcp-server                Start the MCP stdio server for agent-to-orchestrator communication
   grant                     Grant extra sessions to one issue
+  guard                     Check protected paths before a push
 
 Flags:
   -h, --help                Print this help message and quit
@@ -48,6 +49,7 @@ Examples:
   sortie validate --format json w.md     Check workflow syntax, output as JSON
   sortie stats --since 24h               Summarize the last 24 hours of runs
   sortie grant add --issue PROJ-1 --sessions 2 --reason "one more pass" --approved-by alice
+  sortie guard pre-push              Fail a push that touches a protected path
 
 Exit status:
   0   Shut down normally; with --once, each issue's last run succeeded or
@@ -198,7 +200,7 @@ Global flags:
 // tokens and the POSIX "--" terminator stop the scan immediately.
 func interceptShortFlags(args []string) string {
 	for _, arg := range args {
-		if arg == "validate" || arg == "stats" || arg == "mcp-server" || arg == "grant" {
+		if arg == "validate" || arg == "stats" || arg == "mcp-server" || arg == "grant" || arg == "guard" {
 			return ""
 		}
 		if arg == "--" {
