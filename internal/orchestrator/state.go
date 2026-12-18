@@ -1474,6 +1474,13 @@ type State struct {
 	// ceiling, or until restart.
 	BudgetAnnounced map[string]BudgetAnnouncement
 
+	// QuestionAnnounced is the set of question ids this process has already
+	// published as agent.question. It dies with the process. A restart
+	// cancels pending questions, so a question whose waiter is gone is not
+	// published again. A question with no destination yet stays out of the
+	// set until one exists.
+	QuestionAnnounced map[string]struct{}
+
 	// BudgetHoldNoticed maps issue ID to the budget-hold reason already
 	// announced on the tracker item. It mirrors the budget_hold_notices
 	// table, loaded from it at startup. It MUST NOT be collapsed into
@@ -1672,6 +1679,7 @@ func NewState(pollIntervalMS, maxConcurrentAgents, maxTokens int, maxConcurrentB
 		Completed:                 make(map[string]struct{}),
 		BudgetExhausted:           make(map[string]*BudgetExhaustedEntry),
 		BudgetAnnounced:           make(map[string]BudgetAnnouncement),
+		QuestionAnnounced:         make(map[string]struct{}),
 		BudgetHoldNoticed:         make(map[string]string),
 		Parked:                    make(map[string]*ParkedEntry),
 		ParkReleases:              make(map[string]*ParkedEntry),

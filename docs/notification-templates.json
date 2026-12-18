@@ -657,6 +657,73 @@
       ]
     },
     {
+      "event": "agent.question",
+      "values": [
+        {
+          "name": "question_id",
+          "kind": "string",
+          "description": "The question id"
+        },
+        {
+          "name": "question",
+          "kind": "string",
+          "description": "The question text"
+        },
+        {
+          "name": "choices",
+          "kind": "list",
+          "element": "string",
+          "may_be_empty": true,
+          "description": "The choices, empty when the question has none"
+        },
+        {
+          "name": "has_choices",
+          "kind": "bool",
+          "description": "choices is non-empty"
+        },
+        {
+          "name": "context",
+          "kind": "string",
+          "may_be_empty": true,
+          "description": "Extra text supplied with the question, empty when none"
+        },
+        {
+          "name": "has_context",
+          "kind": "bool",
+          "description": "context is non-empty"
+        },
+        {
+          "name": "created_at",
+          "kind": "string",
+          "description": "When the question was stored"
+        },
+        {
+          "name": "expires_at",
+          "kind": "string",
+          "description": "When a pending question times out"
+        },
+        {
+          "name": "answer_path",
+          "kind": "string",
+          "description": "The route that records an answer"
+        },
+        {
+          "name": "issue_url",
+          "kind": "string",
+          "may_be_empty": true,
+          "operator_only": true,
+          "description": "The issue link, empty when the tracker reported none"
+        },
+        {
+          "name": "run_id",
+          "kind": "string",
+          "may_be_empty": true,
+          "operator_only": true,
+          "description": "The dispatch that asked, empty when none was recorded"
+        }
+      ]
+    },
+    {
       "event": "agent.message",
       "values": [
         {

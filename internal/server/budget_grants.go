@@ -247,7 +247,7 @@ func (s *Server) authorizeGrant(w http.ResponseWriter, r *http.Request) (string,
 		return "", false
 	}
 	if !requestFromLoopback(r) {
-		writeErrorJSON(w, s.logger, http.StatusForbidden, "grants_not_loopback", "budget grants are accepted only from a loopback address")
+		writeErrorJSON(w, s.logger, http.StatusForbidden, "grants_not_loopback", "this route accepts only a loopback client")
 		return "", false
 	}
 	id, status := s.grantAuth.Authenticate(r.Header.Get("Authorization"))
@@ -255,7 +255,7 @@ func (s *Server) authorizeGrant(w http.ResponseWriter, r *http.Request) (string,
 	case grantauth.AuthOK:
 		return id, true
 	case grantauth.AuthDisabled:
-		writeErrorJSON(w, s.logger, http.StatusForbidden, "grants_disabled", "budget grants are off until an admin token hash is configured")
+		writeErrorJSON(w, s.logger, http.StatusForbidden, "grants_disabled", "this route is off until an admin token hash is configured")
 		return "", false
 	case grantauth.AuthMissing:
 		writeErrorJSON(w, s.logger, http.StatusUnauthorized, "bearer_required", "this route requires Authorization: Bearer")

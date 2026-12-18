@@ -84,6 +84,23 @@ type wirePayload struct {
 	// Stage is set only for a stage event, so every other payload keeps
 	// its field set.
 	Stage *wireStage `json:"stage,omitempty"`
+
+	// Question is set only for agent.question, so every other payload
+	// keeps its field set.
+	Question *wireQuestion `json:"question,omitempty"`
+}
+
+// wireQuestion is the operator question an agent.question event reports.
+type wireQuestion struct {
+	ID         string   `json:"id"`
+	IssueURL   string   `json:"issue_url,omitempty"`
+	RunID      string   `json:"run_id"`
+	Question   string   `json:"question"`
+	Choices    []string `json:"choices"`
+	Context    string   `json:"context,omitempty"`
+	CreatedAt  string   `json:"created_at"`
+	ExpiresAt  string   `json:"expires_at"`
+	AnswerPath string   `json:"answer_path"`
 }
 
 // wireStage is the hop decision a stage event reports.
@@ -128,6 +145,34 @@ func (n *notifier) Send(ctx context.Context, notification domain.Notification) e
 			Reason:     stage.Reason,
 		}
 	}
+	if question, ok := notification.Message.Facts.(domain.QuestionFacts); ok {
+		payload.Question = questionWire(question)
+	}
 
 	return n.client.PostJSON(ctx, payload)
+}
+
+func questionWire(f domain.QuestionFacts) *wireQuestion {
+	choices := f.Choices
+	if choices == nil {
+		choices = []string{}
+	}
+	return &wireQuestion{
+		ID:         f.ID,
+		IssueURL:   f.IssueURL,
+		RunID:      f.RunID,
+		Question:   f.Question,
+		Choices:    choices,
+		Context:    f.Context,
+		CreatedAt:  questionWireTime(f.CreatedAt),
+		ExpiresAt:  questionWireTime(f.ExpiresAt),
+		AnswerPath: f.AnswerPath,
+	}
+}
+
+func questionWireTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }

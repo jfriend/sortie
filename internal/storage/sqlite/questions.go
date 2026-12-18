@@ -133,6 +133,27 @@ func (s *Store) MarkQuestionsParked(ctx context.Context, ids []string) error {
 	return nil
 }
 
+// ListQuestions returns questions matching filter, oldest first. An empty
+// status or issue does not constrain that field. Issue matches the issue id.
+func (s *Store) ListQuestions(ctx context.Context, filter storage.QuestionListFilter) ([]storage.Question, error) {
+	query := `SELECT ` + questionColumns + ` FROM questions`
+	var clauses []string
+	var args []any
+	if status := strings.TrimSpace(filter.Status); status != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, status)
+	}
+	if issue := strings.TrimSpace(filter.Issue); issue != "" {
+		clauses = append(clauses, "issue_id = ?")
+		args = append(args, issue)
+	}
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY created_at, id"
+	return s.queryQuestions(ctx, query, args...)
+}
+
 // ListQuestionsForStall returns the questions that can pause or resume
 // stall detection for issueIDs.
 func (s *Store) ListQuestionsForStall(ctx context.Context, issueIDs []string, since time.Time) ([]storage.Question, error) {

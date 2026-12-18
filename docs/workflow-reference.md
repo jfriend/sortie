@@ -1654,6 +1654,7 @@ The catalog is closed. Validation accepts exactly these names and rejects any ot
 | `budget.held` | An issue is held out of dispatch by `agent.max_sessions`, `agent.max_tokens`, or `agent.max_cost_usd`. | `warning` |
 | `stage.advanced` | A stage hop is made: the issue moves to the next stage, even when removing an old stage label failed ([Stage chains](#stage-chains)). | `info` |
 | `stage.not_advanced` | A stage hop is due and not made, because the label add failed or the hop ceiling is reached. The event carries the reason, `failed` or `ceiling`. | `warning` |
+| `agent.question` | Reconciliation first sees a still-pending operator question and a destination lists the event. A question this process already published is not published again. Answering, expiring, or cancelling a question publishes nothing further. | `warning` |
 | `agent.message` | The agent calls `notify_operator`. | Set by the agent. |
 
 A run cancelled by Sortie produces no session event. Sortie never counts its own events against `max_per_session`, and an agent that has used its cap never suppresses one.
@@ -1885,6 +1886,7 @@ The `webhook` backend posts a JSON object whose keys use the generic notifier vo
 | `event_type` | string | The event type from the catalog above. Present only on an event Sortie produces. An `agent.message` payload carries exactly the keys above and no `event_type`, so an endpoint configured before this key existed receives the same JSON as before. |
 | `agent_text` | string | The agent's reason for stopping, after the cleanup described in [The agent's reason on a stop](#the-agents-reason-on-a-stop). Present only on a `session.stopped` event whose agent wrote a reason, and never inside `body`. |
 | `stage` | object | The hop decision, with the keys `source_rule`, `target_rule`, `chain_id`, `hop_count`, and, on `stage.not_advanced` only, `reason`. Present only on a `stage.advanced` or `stage.not_advanced` event. |
+| `question` | object | The operator question, with `id`, `issue_url` when the running issue has a link, `run_id`, `question`, `choices`, `context` when set, `created_at`, `expires_at`, and `answer_path`. Present only on an `agent.question` event. An `agent.message` payload is unchanged. |
 
 **Request headers.** `headers` is a map of one value per name. Sortie trims each value and sends it on the POST. `Content-Type` stays `application/json`. A name Sortie rejects, a value that is not text, a blank value, a value containing a line break, and two names that differ only by case are errors at load, including for an entry that receives only `agent.message`. The error names the header and never includes the value.
 
@@ -2239,6 +2241,14 @@ questions:
 The agent supplies the question text, an optional list of choices, and an optional context string. The answer, when one arrives, is returned to the agent. A timeout returns a timeout result and parks the issue. Cancelling the call marks the question cancelled and does not park. A question that is already answered, expired, or cancelled is not answered a second time.
 
 The coordinator parks on its next reconciliation tick, using the same park and release rules as every other park: the label is written, removing the label releases the park, and moving the issue to another tracker state releases it. An issue that is already parked is left as it is. A timeout that has already been parked is not parked again after a person releases it. The label and the stall pause follow the live workflow on the next tick. The tool server reads `enabled`, `timeout_ms`, and the label when it starts.
+
+The same tick publishes `agent.question` for each still-pending question this process has not yet published to a destination that lists the event. The tool server writes the row and does not publish the event, so a question asked in that process is announced from the main process on the next reconciliation. A question with no subscribed destination stays unpublished until a later tick that has one. Restart cancels pending questions, so a question cancelled at startup is not announced. Answering, expiring, or cancelling a question publishes nothing further.
+
+`GET /api/v1/questions` lists questions, oldest first. `status` is `pending`, `answered`, `expired`, or `cancelled`; omitted, every status is returned. `issue` matches the issue id. Each row includes `id`, `issue_id`, `run_id`, `question`, `choices`, `context`, `status`, `created_at`, `expires_at`, and `answer_path`. `issue_identifier` and `issue_url` are present when the current snapshot knows the issue. `answer`, `answered_by`, and `answered_at` are present once the question has an answer or a resolution time.
+
+`POST /api/v1/questions/{id}/answer` records an answer. The body is `{"answer","answered_by"}`. `answer` is required and must not be only whitespace. `answered_by` may be empty. The response is the question row. The waiting `ask_operator` call reads the row and returns that answer. The route does not park or release a park.
+
+Both routes require a loopback client and `Authorization: Bearer` matching a configured admin token hash, the same check as the budget-grant routes. A non-loopback client is `403` `grants_not_loopback`. With no hash configured both routes are `403` `grants_disabled`. A missing bearer is `401` `bearer_required`. A bearer that matches no hash is `401` `bearer_rejected`. An unknown `status` is `400` `invalid_parameter`. An empty answer is `400` `empty_answer`. A body that is not the expected JSON is `400` `invalid_body`. An unknown id is `404` `question_not_found`. A question that is already answered, expired, or cancelled, including one cancelled because its session ended, is `409` `question_not_pending` and the park is left unchanged.
 
 There is no environment override and no `$VAR` indirection.
 
@@ -4949,7 +4959,7 @@ HTTP/1.1 409 Conflict
 
 A `202` also carries `display_identifier` when the issue has one. `issue_id`, `issue_identifier`, `display_identifier`, and `attempt` are the facts `outcome_text` is built from. Every `202` and `409` response carries `outcome_text`, one sentence that states what the response confirms: a retry due now, or that nothing was queued. It never states an effect still to come, because whether the retry starts is decided after the response.
 
-> **Important:** Sortie's HTTP server has no authentication on its existing routes, so anyone who can reach it can run a retry early. A deployment that others can reach must sit behind a reverse proxy with authentication or a VPN. `POST` and `DELETE /api/v1/budget-grants` are the exception: they require a loopback client and a bearer token, and they are disabled until an admin token hash is configured. A grant does not raise `agent.max_cost_usd`.
+> **Important:** Sortie's HTTP server has no authentication on its existing routes, so anyone who can reach it can run a retry early. A deployment that others can reach must sit behind a reverse proxy with authentication or a VPN. `POST` and `DELETE /api/v1/budget-grants`, and `GET` and `POST /api/v1/questions`, are the exception: they require a loopback client and a bearer token, and they are disabled until an admin token hash is configured. `GET /api/v1/budget-grants` stays unauthenticated. A grant does not raise `agent.max_cost_usd`.
 
 #### Budget grants
 

@@ -518,6 +518,209 @@
         }
       }
     },
+    "/api/v1/questions": {
+      "get": {
+        "tags": [
+          "Operator actions"
+        ],
+        "summary": "List operator questions",
+        "description": "Returns operator questions, oldest first. `status` is `pending`, `answered`, `expired`, or `cancelled`; omitted, every status is returned. `issue` matches the issue id. Each row includes `id`, `issue_id`, `run_id`, `question`, `choices`, `context`, `status`, `created_at`, `expires_at`, and `answer_path`. `issue_identifier` and `issue_url` are present when the current snapshot knows the issue. `answer`, `answered_by`, and `answered_at` are present once the question has an answer or a resolution time. Requires a loopback client and `Authorization: Bearer` matching a configured admin token hash. A non-loopback client is `403` `grants_not_loopback` even when the bearer is valid. Off, with `403` `grants_disabled`, until a hash is configured. A missing bearer is `401` `bearer_required`. A bearer that matches no hash is `401` `bearer_rejected`. An unknown `status` is `400` `invalid_parameter`.",
+        "parameters": [
+          {
+            "description": "pending, answered, expired, or cancelled. Omitted returns every status.",
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "enum": [
+                "pending",
+                "answered",
+                "expired",
+                "cancelled"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "issue",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Bearer token whose SHA-256 is configured on the daemon.",
+            "in": "header",
+            "name": "Authorization",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuestionListResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/questions/{id}/answer": {
+      "post": {
+        "tags": [
+          "Operator actions"
+        ],
+        "summary": "Answer an operator question",
+        "description": "Records an answer on a pending question and unblocks the waiting ask_operator call. The body is `{\"answer\",\"answered_by\"}`. `answer` is required and must not be only whitespace. `answered_by` names who answered and may be empty. Requires a loopback client and the same bearer as the question list. A non-loopback client is `403` `grants_not_loopback`. Off, with `403` `grants_disabled`, until a hash is configured. An unknown id is `404` `question_not_found`. A question that is already answered, expired, or cancelled, including one cancelled because its session ended, is `409` `question_not_pending` and the park is left unchanged. An empty answer is `400` `empty_answer`. A body that is not the expected JSON is `400` `invalid_body`.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Bearer token whose SHA-256 is configured on the daemon.",
+            "in": "header",
+            "name": "Authorization",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuestionResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/reactions/{identifier}/{kind}/check": {
       "post": {
         "tags": [
@@ -4062,6 +4265,108 @@
         "required": [
           "number",
           "repository"
+        ],
+        "type": "object"
+      },
+      "QuestionListResponse": {
+        "properties": {
+          "questions": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/QuestionResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "questions"
+        ],
+        "type": "object"
+      },
+      "QuestionResponse": {
+        "properties": {
+          "answer": {
+            "type": "string"
+          },
+          "answer_path": {
+            "type": "string"
+          },
+          "answered_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "answered_by": {
+            "type": "string"
+          },
+          "choices": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "context": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "issue_id": {
+            "type": "string"
+          },
+          "issue_identifier": {
+            "type": "string"
+          },
+          "issue_url": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "answered",
+              "expired",
+              "cancelled"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "issue_id",
+          "run_id",
+          "question",
+          "choices",
+          "context",
+          "status",
+          "created_at",
+          "expires_at",
+          "answer_path"
         ],
         "type": "object"
       },
