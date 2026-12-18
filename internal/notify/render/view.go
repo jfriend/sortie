@@ -150,6 +150,14 @@ func factValues(n domain.Notification) (map[string]any, error) {
 		}, nil
 	case domain.BudgetHeldFacts:
 		return budgetValues(f), nil
+	case domain.BudgetEscalatedFacts:
+		return map[string]any{
+			"source_rule":   f.SourceRule,
+			"target_rule":   f.TargetRule,
+			"session_type":  f.SessionType,
+			"session_count": f.Count,
+			"session_cap":   f.Cap,
+		}, nil
 	case domain.QuestionFacts:
 		return questionValues(f), nil
 	}

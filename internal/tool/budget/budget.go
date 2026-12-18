@@ -6,6 +6,7 @@ package budget
 import (
 	"context"
 	"encoding/json"
+	"maps"
 
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/pricing"
@@ -60,6 +61,10 @@ type BudgetUsage struct {
 	// budget_sessions at the configured base. The money ceiling is never
 	// raised by a grant.
 	GrantedSessions int
+
+	// SessionsByType counts completed agent sessions of each session type.
+	// The tool reports them only when per-type caps are configured.
+	SessionsByType map[string]int
 }
 
 // BudgetTool implements [domain.AgentTool] for the cost_budget tool.
@@ -72,6 +77,14 @@ type BudgetTool struct {
 	budgetSessions    int
 	warningTokens     int
 	budgetUSD         float64
+	sessionCaps       map[string]int
+}
+
+// sessionTypeBudget is one entry of sessions_by_type. Budget 0 means that
+// type is unlimited, the same reading as budget_sessions.
+type sessionTypeBudget struct {
+	Used   int `json:"used"`
+	Budget int `json:"budget"`
 }
 
 // costBudgetResponse is the JSON result of the cost_budget tool. The field
@@ -99,6 +112,10 @@ type costBudgetResponse struct {
 	BudgetUSD       *float64 `json:"budget_usd,omitempty"`
 	RemainingUSD    *float64 `json:"remaining_usd,omitempty"`
 	UsedUSDComplete *bool    `json:"used_usd_complete,omitempty"`
+
+	// SessionsByType is present only while agent.max_sessions_by_type is
+	// set, so a deployment that leaves the key absent stays byte-identical.
+	SessionsByType map[string]sessionTypeBudget `json:"sessions_by_type,omitempty"`
 }
 
 // New returns a [BudgetTool] for the given issue and running dispatch.
@@ -127,6 +144,18 @@ func New(query BudgetQueryFunc, issueID string, runningDispatchID string, budget
 	}
 }
 
+// SetSessionCaps records agent.max_sessions_by_type. Nil or a missing call
+// leaves sessions_by_type out of the result. The map is copied.
+func (t *BudgetTool) SetSessionCaps(caps map[string]int) {
+	if caps == nil {
+		t.sessionCaps = nil
+		return
+	}
+	copied := make(map[string]int, len(caps))
+	maps.Copy(copied, caps)
+	t.sessionCaps = copied
+}
+
 func (t *BudgetTool) Name() string { return "cost_budget" }
 
 func (t *BudgetTool) Description() string {
@@ -143,6 +172,12 @@ func (t *BudgetTool) Description() string {
 			"that threshold, and warning_reached is true once used_tokens has reached it. When " +
 			"warning_reached is true, wrap up or hand off the work in progress before the " +
 			"ceiling stops this run."
+	}
+	if t.sessionCaps != nil {
+		desc += " Per-type session caps are set: sessions_by_type reports used and budget " +
+			"for implementation, review, and fix. A budget of 0 means that type is unlimited. " +
+			"A type at its budget is not dispatched; the other types and the shared session " +
+			"budget are separate ceilings."
 	}
 	if t.budgetUSD > 0 {
 		desc += " A money ceiling is set: used_usd is this issue's estimated cost in USD, " +
@@ -191,6 +226,19 @@ func (t *BudgetTool) Execute(ctx context.Context, _ json.RawMessage) (json.RawMe
 		BudgetSessions:     sessionBudget,
 		UnmeasuredSessions: usage.UnmeasuredSessions,
 		UsedTokensComplete: usedTokensComplete,
+	}
+	if t.sessionCaps != nil {
+		response.SessionsByType = map[string]sessionTypeBudget{}
+		for _, sessionType := range storage.SessionTypes() {
+			budget, ok := t.sessionCaps[sessionType]
+			if !ok {
+				budget = t.budgetSessions
+			}
+			response.SessionsByType[sessionType] = sessionTypeBudget{
+				Used:   usage.SessionsByType[sessionType],
+				Budget: budget,
+			}
+		}
 	}
 	if usage.GrantedSessions > 0 && t.budgetSessions > 0 {
 		base, granted := t.budgetSessions, usage.GrantedSessions

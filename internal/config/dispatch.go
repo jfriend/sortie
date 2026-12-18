@@ -84,6 +84,19 @@ type DispatchRule struct {
 	// as written; empty when the rule has no next key.
 	Next string
 
+	// EscalateTo is the name of the rule an exhausted session budget moves
+	// the issue to, as written. Empty when the rule has no on_exhausted block.
+	EscalateTo string
+
+	// EscalationOnly is true when the rule has a name and no selection of
+	// its own and exists so another rule can escalate to it. Ordered
+	// evaluation skips it. A hop selects it.
+	EscalationOnly bool
+
+	// nameOnly is set while the builder decides whether a named rule with
+	// no selection is an escalation target.
+	nameOnly bool
+
 	// Match holds the per-key predicates evaluated with AND across
 	// keys and OR within a key. A zero Match matches every issue.
 	Match DispatchMatch
@@ -194,6 +207,7 @@ var ruleKeyAllowed = map[string]bool{
 	"name":                 true,
 	"stage":                true,
 	"next":                 true,
+	"on_exhausted":         true,
 	"match":                true,
 	"agent":                true,
 	"template":             true,
@@ -236,6 +250,17 @@ func (d DispatchConfig) LongestChain() []string {
 		return nil
 	}
 	return d.ruleNames(longest)
+}
+
+// RunsInLongestChain is how many runs the longest stage chain needs, and
+// the chain written with " -> " between rule names. Both are zero and
+// empty when no rule carries next.
+func (d DispatchConfig) RunsInLongestChain() (runs int, path string) {
+	chain := d.LongestChain()
+	if len(chain) == 0 {
+		return 0, ""
+	}
+	return len(chain), strings.Join(chain, chainSeparator)
 }
 
 // Chains returns each stage chain the next links form, in the order of the
@@ -339,6 +364,83 @@ func (d DispatchConfig) soleRuleNaming(name string) string {
 	return found
 }
 
+// HasEscalation reports whether any rule names a rule to move to when its
+// session budget is exhausted.
+func (d DispatchConfig) HasEscalation() bool {
+	for _, rule := range d.Rules {
+		if rule.EscalateTo != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// InEscalationChain reports whether name is a rule that escalates or a rule
+// another rule escalates to. An empty name is never in a chain. Session
+// counts for a rule outside a chain stay issue-wide.
+func (d DispatchConfig) InEscalationChain(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, rule := range d.Rules {
+		if rule.Name == name && rule.EscalateTo != "" {
+			return true
+		}
+		if rule.EscalateTo == name {
+			return true
+		}
+	}
+	return false
+}
+
+// soleEscalating returns the name of the one rule whose EscalateTo is name,
+// or "" when no rule or several rules escalate to it.
+func (d DispatchConfig) soleEscalating(name string) string {
+	if name == "" {
+		return ""
+	}
+	found := ""
+	for _, rule := range d.Rules {
+		if rule.EscalateTo != name {
+			continue
+		}
+		if found != "" {
+			return ""
+		}
+		found = rule.Name
+	}
+	return found
+}
+
+// EscalationPath returns the configured escalation path through the named
+// rule: the rule itself, the rules that lead to it while exactly one rule
+// names the path's first rule as its escalate target, and the rules that
+// follow it. No rule appears twice.
+func (d DispatchConfig) EscalationPath(ruleName string) []string {
+	if ruleName == "" {
+		return nil
+	}
+	path := []string{ruleName}
+	for {
+		predecessor := d.soleEscalating(path[0])
+		if predecessor == "" || slices.Contains(path, predecessor) {
+			break
+		}
+		path = slices.Insert(path, 0, predecessor)
+	}
+	for {
+		source, ok := d.RuleByName(path[len(path)-1])
+		if !ok || source.EscalateTo == "" || slices.Contains(path, source.EscalateTo) {
+			break
+		}
+		if _, ok := d.RuleByName(source.EscalateTo); !ok {
+			break
+		}
+		path = append(path, source.EscalateTo)
+	}
+	return path
+}
+
 func (d DispatchConfig) ruleNames(indices []int) []string {
 	names := make([]string, len(indices))
 	for i, index := range indices {
@@ -423,10 +525,16 @@ func BuildDispatchConfig(raw map[string]any, workflowDir string, agentKindProbe 
 	if err := validateNoDuplicateStageLabels(rules); err != nil {
 		return DispatchConfig{}, err
 	}
+	if err := markNameOnlyRules(rules); err != nil {
+		return DispatchConfig{}, err
+	}
 	if err := validateCatchAllPosition(rules); err != nil {
 		return DispatchConfig{}, err
 	}
 	if err := validateNextLinks(rules); err != nil {
+		return DispatchConfig{}, err
+	}
+	if err := validateEscalateLinks(rules); err != nil {
 		return DispatchConfig{}, err
 	}
 	maxHops, err := parseMaxConsecutiveHops(dispatchMap["max_consecutive_hops"], DispatchConfig{Rules: rules}.LongestChain())
@@ -560,6 +668,10 @@ func parseDispatchRule(index int, elem any, agentKindProbe func(kind string) boo
 	if err != nil {
 		return DispatchRule{}, nil, err
 	}
+	escalate, err := parseOnExhausted(ruleMap, ruleField)
+	if err != nil {
+		return DispatchRule{}, nil, err
+	}
 
 	hasMatch := ruleMap["match"] != nil
 	if hasStage && hasMatch {
@@ -576,16 +688,16 @@ func parseDispatchRule(index int, elem any, agentKindProbe func(kind string) boo
 	if v, ok := ruleMap["template"]; ok && v != nil {
 		hasTemplate = true
 	}
-	if !hasMatch && !hasStage && !hasAgent && !hasTemplate && len(blockKeys) == 0 {
+	name, err := extractRuleName(ruleMap, ruleField)
+	if err != nil {
+		return DispatchRule{}, nil, err
+	}
+	bare := !hasMatch && !hasStage && !hasAgent && !hasTemplate && len(blockKeys) == 0 && escalate == ""
+	if bare && name == "" {
 		return DispatchRule{}, nil, &ConfigError{
 			Field:   ruleField,
 			Message: "rule must specify at least one of match, stage, agent, template, or a settings block",
 		}
-	}
-
-	name, err := extractRuleName(ruleMap, ruleField)
-	if err != nil {
-		return DispatchRule{}, nil, err
 	}
 	if hasStage && name == "" {
 		return DispatchRule{}, nil, &ConfigError{
@@ -597,6 +709,12 @@ func parseDispatchRule(index int, elem any, agentKindProbe func(kind string) boo
 		return DispatchRule{}, nil, &ConfigError{
 			Field:   ruleField,
 			Message: "a rule that carries next must have a name",
+		}
+	}
+	if escalate != "" && name == "" {
+		return DispatchRule{}, nil, &ConfigError{
+			Field:   ruleField,
+			Message: "a rule that carries on_exhausted must have a name",
 		}
 	}
 
@@ -640,9 +758,11 @@ func parseDispatchRule(index int, elem any, agentKindProbe func(kind string) boo
 		Name:              name,
 		Stage:             stage,
 		Next:              next,
+		EscalateTo:        escalate,
 		Match:             match,
 		Selection:         selection,
 		IsCatchAll:        stage == "" && isEmptyMatch(match),
+		nameOnly:          bare,
 		MaxInFlightIssues: inFlight,
 		MaxOpenPRs:        openPRs,
 		WorkerPool:        workerPool,
@@ -739,6 +859,47 @@ func parseNextRule(ruleMap map[string]any, ruleField string) (string, error) {
 
 func errNextNeedsName(field string) error {
 	return &ConfigError{Field: field, Message: "needs a rule name"}
+}
+
+// parseOnExhausted reads a rule's optional on_exhausted block and returns
+// the escalate_to rule name as written, empty when the key is absent. A
+// present block must name a rule. The target is checked once every rule
+// is known.
+func parseOnExhausted(ruleMap map[string]any, ruleField string) (string, error) {
+	raw, present := ruleMap["on_exhausted"]
+	if !present {
+		return "", nil
+	}
+	field := ruleField + ".on_exhausted"
+	block, ok := raw.(map[string]any)
+	if !ok {
+		shape := "no value"
+		if raw != nil {
+			shape = describeExtensionValue(raw)
+		}
+		return "", &ConfigError{Field: field, Message: "expected a map, got " + shape}
+	}
+	for key := range block {
+		if key != "escalate_to" {
+			return "", &ConfigError{Field: field + "." + key, Message: "unknown key"}
+		}
+	}
+	targetField := field + ".escalate_to"
+	targetRaw, ok := block["escalate_to"]
+	if !ok || targetRaw == nil {
+		return "", &ConfigError{Field: targetField, Message: "needs a rule name"}
+	}
+	target, ok := targetRaw.(string)
+	if !ok {
+		return "", &ConfigError{
+			Field:   targetField,
+			Message: "expected a rule name, got " + describeExtensionValue(targetRaw),
+		}
+	}
+	if strings.TrimFunc(target, unicode.IsSpace) == "" {
+		return "", &ConfigError{Field: targetField, Message: "needs a rule name"}
+	}
+	return target, nil
 }
 
 func errStageNeedsLabel(field string) error {
@@ -1239,7 +1400,7 @@ func validateCatchAllPosition(rules []DispatchRule) error {
 			continue
 		}
 		for j := i + 1; j < len(rules); j++ {
-			if rules[j].Stage == "" {
+			if rules[j].Stage == "" && !rules[j].EscalationOnly {
 				return &ConfigError{
 					Field:   fmt.Sprintf("dispatch.rules[%d]", i),
 					Message: fmt.Sprintf("unreachable_rules: catch-all rule at index %d precedes rule at index %d", i, j),
@@ -1292,6 +1453,163 @@ func validateNextLinks(rules []DispatchRule) error {
 		}
 	}
 	return nil
+}
+
+// markNameOnlyRules accepts a named rule that carries no selection when
+// another rule escalates to it, and rejects every other such rule. The
+// accepted rule is selected only by that hop.
+func markNameOnlyRules(rules []DispatchRule) error {
+	targeted := map[string]bool{}
+	for _, rule := range rules {
+		if rule.EscalateTo != "" {
+			targeted[rule.EscalateTo] = true
+		}
+	}
+	for i := range rules {
+		if !rules[i].nameOnly {
+			continue
+		}
+		if !targeted[rules[i].Name] {
+			return &ConfigError{
+				Field:   fmt.Sprintf("dispatch.rules[%d]", i),
+				Message: "rule must specify at least one of match, stage, agent, template, or a settings block",
+			}
+		}
+		rules[i].EscalationOnly = true
+		rules[i].IsCatchAll = false
+		rules[i].nameOnly = false
+	}
+	return nil
+}
+
+// validateEscalateLinks returns the first *ConfigError among the
+// on_exhausted.escalate_to links: a target that does not exist, is the
+// rule itself, or a loop. A loop may also follow next links. It is
+// reported on the lowest-index rule of the loop that carries an
+// escalate_to edge of the loop, with the path starting there.
+func validateEscalateLinks(rules []DispatchRule) error {
+	dispatch := DispatchConfig{Rules: rules}
+	for i, rule := range rules {
+		if rule.EscalateTo == "" {
+			continue
+		}
+		field := fmt.Sprintf("dispatch.rules[%d].on_exhausted.escalate_to", i)
+		target := dispatch.ruleIndex(rule.EscalateTo)
+		switch {
+		case target < 0:
+			return &ConfigError{Field: field, Message: fmt.Sprintf("escalate_to %q names no dispatch rule", rule.EscalateTo)}
+		case target == i:
+			return &ConfigError{Field: field, Message: "escalate_to names the rule that carries it"}
+		}
+	}
+	report, path, mixed, found := escalationCycle(rules)
+	if !found {
+		return nil
+	}
+	message := "escalate_to links form a cycle: " + strings.Join(path, chainSeparator)
+	if mixed {
+		message = "escalate_to and next links form a cycle: " + strings.Join(path, chainSeparator)
+	}
+	return &ConfigError{
+		Field:   fmt.Sprintf("dispatch.rules[%d].on_exhausted.escalate_to", report),
+		Message: message,
+	}
+}
+
+// escalationLink is one edge of the graph whose nodes are rules and whose
+// edges are next and escalate_to.
+type escalationLink struct {
+	to       int
+	escalate bool
+}
+
+// escalationCycle returns one cycle that uses an escalate_to edge. report
+// is the lowest-index rule on that cycle that carries such an edge of the
+// cycle, and path starts at that rule and returns to it. mixed is true
+// when the cycle also follows a next link. Pure next cycles are left to
+// the next-link check.
+func escalationCycle(rules []DispatchRule) (report int, path []string, mixed, found bool) {
+	dispatch := DispatchConfig{Rules: rules}
+	adj := make([][]escalationLink, len(rules))
+	for i, rule := range rules {
+		if rule.Next != "" {
+			if to := dispatch.ruleIndex(rule.Next); to >= 0 && to != i {
+				adj[i] = append(adj[i], escalationLink{to: to, escalate: false})
+			}
+		}
+		if rule.EscalateTo != "" {
+			if to := dispatch.ruleIndex(rule.EscalateTo); to >= 0 && to != i {
+				adj[i] = append(adj[i], escalationLink{to: to, escalate: true})
+			}
+		}
+	}
+
+	const (
+		unseen = 0
+		open   = 1
+		closed = 2
+	)
+	color := make([]int, len(rules))
+	stack := make([]int, 0, len(rules))
+	var cycle []int
+	var walk func(int) bool
+	walk = func(node int) bool {
+		color[node] = open
+		stack = append(stack, node)
+		for _, edge := range adj[node] {
+			if color[edge.to] == open {
+				cycle = append([]int(nil), stack[slices.Index(stack, edge.to):]...)
+				return true
+			}
+			if color[edge.to] == unseen && walk(edge.to) {
+				return true
+			}
+		}
+		stack = stack[:len(stack)-1]
+		color[node] = closed
+		return false
+	}
+	for i := range rules {
+		if color[i] == unseen && walk(i) {
+			break
+		}
+	}
+	if len(cycle) == 0 {
+		return 0, nil, false, false
+	}
+
+	escalateFrom := map[int]bool{}
+	hasNext := false
+	hasEscalate := false
+	for i, from := range cycle {
+		to := cycle[0]
+		if i+1 < len(cycle) {
+			to = cycle[i+1]
+		}
+		for _, edge := range adj[from] {
+			if edge.to != to {
+				continue
+			}
+			if edge.escalate {
+				hasEscalate = true
+				escalateFrom[from] = true
+			} else {
+				hasNext = true
+			}
+		}
+	}
+	if !hasEscalate {
+		return 0, nil, false, false
+	}
+	report = -1
+	for _, node := range cycle {
+		if escalateFrom[node] && (report < 0 || node < report) {
+			report = node
+		}
+	}
+	start := slices.Index(cycle, report)
+	rotated := append(append([]int{}, cycle[start:]...), cycle[:start]...)
+	return report, dispatch.ruleNames(append(rotated, report)), hasNext, true
 }
 
 // parseMaxConsecutiveHops reads dispatch.max_consecutive_hops. An absent or

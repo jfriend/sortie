@@ -221,6 +221,13 @@ var contractEvents = []contractEvent{
 		closedStr("strategy", "The merge strategy", "merge", "squash", "rebase"),
 		str("sha", "4be7d20", "The merge commit, empty when none was reported").empty(),
 	}},
+	{event: domain.EventBudgetEscalated, values: []contractValue{
+		str("source_rule", "implement", "The rule whose session budget was exhausted"),
+		str("target_rule", "implement-stronger", "The rule the issue moved to"),
+		closedStr("session_type", "The session type whose cap was exhausted, empty when the shared session ceiling was exhausted", "implementation", "review", "fix").empty(),
+		count("session_count", "Sessions recorded under the source rule"),
+		count("session_cap", "The cap those sessions reached"),
+	}},
 	{event: domain.EventBudgetHeld, values: []contractValue{
 		closedStr("reason", "What bounded the issue", "money_budget", "token_budget", "session_budget"),
 		str("ceiling_setting", "budget.max_usd_per_issue", "The setting that bounds reason, empty when none is known").empty(),

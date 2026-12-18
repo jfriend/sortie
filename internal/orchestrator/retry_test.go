@@ -46,6 +46,9 @@ type mockRetryStore struct {
 	runHistoryCount           int
 	countRunHistoryByIssueErr error
 	countedIssueIDs           []string
+	sessionsByType            map[string]int
+	countedSessionTypes       []string
+	countByTypeErr            error
 	absenceCounts             map[string]int
 	absenceCountErr           error
 	absenceCountedIssueIDs    []string
@@ -82,6 +85,12 @@ type mockRetryStore struct {
 
 	budgetHoldNotices         []storage.BudgetHoldNotice
 	upsertBudgetHoldNoticeErr error
+
+	sessionsByRule     map[string]int
+	sessionsByRuleType map[string]map[string]int
+	grantSessions      int
+	queryBudgetErr     error
+	recordedHops       []storage.StageHop
 }
 
 var _ RetryTimerStore = (*mockRetryStore)(nil)
@@ -100,6 +109,47 @@ func (m *mockRetryStore) DeleteRetryEntry(_ context.Context, issueID string) err
 func (m *mockRetryStore) CountRunHistoryByIssue(_ context.Context, issueID string) (int, error) {
 	m.countedIssueIDs = append(m.countedIssueIDs, issueID)
 	return m.runHistoryCount, m.countRunHistoryByIssueErr
+}
+
+func (m *mockRetryStore) QueryBudgetExhaustedIssues(_ context.Context, candidateIDs []string, maxSessions int, filter storage.SessionBudgetFilter) (map[string]int, error) {
+	if m.queryBudgetErr != nil {
+		return nil, m.queryBudgetErr
+	}
+	result := map[string]int{}
+	if filter.RuleName == nil {
+		return result, nil
+	}
+	n := m.sessionsByRule[*filter.RuleName]
+	limit := maxSessions + m.grantSessions
+	if filter.Type != "" {
+		n = m.sessionsByRuleType[*filter.RuleName][filter.Type]
+		limit = filter.Cap
+		if filter.Cap <= 0 {
+			return result, nil
+		}
+	} else if maxSessions <= 0 {
+		return result, nil
+	}
+	if n >= limit {
+		for _, id := range candidateIDs {
+			result[id] = n
+		}
+	}
+	return result, nil
+}
+
+func (m *mockRetryStore) RecordStageHop(_ context.Context, hop storage.StageHop) error {
+	m.recordedHops = append(m.recordedHops, hop)
+	return nil
+}
+
+func (m *mockRetryStore) CountSessionsByType(_ context.Context, issueID, sessionType string) (int, error) {
+	m.countedIssueIDs = append(m.countedIssueIDs, issueID)
+	m.countedSessionTypes = append(m.countedSessionTypes, sessionType)
+	if m.countByTypeErr != nil {
+		return 0, m.countByTypeErr
+	}
+	return m.sessionsByType[sessionType], nil
 }
 
 func (m *mockRetryStore) QueryConsecutiveHandoffAbsenceCounts(_ context.Context, issueIDs []string) (map[string]int, error) {

@@ -676,3 +676,61 @@ func TestNew_PanicsOnEmptyIssueID(t *testing.T) {
 	New(noopQuery, "", "sess-1", 0, 0, 0, 0)
 
 }
+
+func TestBudgetTool_SessionsByType(t *testing.T) {
+	t.Parallel()
+
+	query := func(_ context.Context, _ string, _ string) (BudgetUsage, error) {
+		return BudgetUsage{
+			CompletedSessions: 4,
+			SessionsByType: map[string]int{
+				"implementation": 2,
+				"review":         2,
+			},
+		}, nil
+	}
+	tool := New(query, "10042", "", 0, 6, 0, 0)
+	tool.SetSessionCaps(map[string]int{"implementation": 3, "fix": 0})
+
+	out, err := tool.Execute(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var top struct {
+		Data struct {
+			UsedSessions   int                          `json:"used_sessions"`
+			BudgetSessions int                          `json:"budget_sessions"`
+			SessionsByType map[string]sessionTypeBudget `json:"sessions_by_type"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out, &top); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if top.Data.UsedSessions != 4 || top.Data.BudgetSessions != 6 {
+		t.Fatalf("totals = %d of %d, want 4 of 6", top.Data.UsedSessions, top.Data.BudgetSessions)
+	}
+	if got := top.Data.SessionsByType["implementation"]; got.Used != 2 || got.Budget != 3 {
+		t.Errorf("implementation = %+v, want used 2 budget 3", got)
+	}
+	if got := top.Data.SessionsByType["review"]; got.Used != 2 || got.Budget != 6 {
+		t.Errorf("review = %+v, want used 2 budget 6 (fallback)", got)
+	}
+	if got := top.Data.SessionsByType["fix"]; got.Used != 0 || got.Budget != 0 {
+		t.Errorf("fix = %+v, want used 0 budget 0", got)
+	}
+	if !strings.Contains(tool.Description(), "sessions_by_type") {
+		t.Fatal("description omits the per-type sentence")
+	}
+
+	plain := New(query, "10042", "", 0, 6, 0, 0)
+	plainOut, err := plain.Execute(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Execute without caps: %v", err)
+	}
+	if strings.Contains(string(plainOut), "sessions_by_type") {
+		t.Fatalf("result without caps includes sessions_by_type: %s", plainOut)
+	}
+	if strings.Contains(plain.Description(), "sessions_by_type") {
+		t.Fatal("description without caps names sessions_by_type")
+	}
+}

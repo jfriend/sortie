@@ -2001,7 +2001,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 		s := openTestStore(t)
 		migrateOrFatal(t, s)
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2015,7 +2015,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 		s := openTestStore(t)
 		migrateOrFatal(t, s)
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-A", "ISS-B"}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-A", "ISS-B"}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2035,7 +2035,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			appendOrFatal(t, s, run)
 		}
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-UNDER"}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-UNDER"}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2055,7 +2055,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			appendOrFatal(t, s, run)
 		}
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-EXACT"}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-EXACT"}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2075,7 +2075,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			appendOrFatal(t, s, run)
 		}
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-OVER"}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-OVER"}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2104,6 +2104,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			context.Background(),
 			[]string{"ISS-OVER-COUNT", "ISS-UNDER-COUNT"},
 			3,
+			storage.SessionBudgetFilter{},
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -2140,6 +2141,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			context.Background(),
 			[]string{"ISS-EXHAUST", "ISS-OK", "ISS-NONE"},
 			3,
+			storage.SessionBudgetFilter{},
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -2158,7 +2160,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 		run.IssueID = "ISS-SINGLE"
 		appendOrFatal(t, s, run)
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-SINGLE"}, 1)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-SINGLE"}, 1, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2179,7 +2181,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			appendOrFatal(t, s, run)
 		}
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-CANDIDATE"}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-CANDIDATE"}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2197,7 +2199,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 
-		_, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-A"}, 3)
+		_, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-A"}, 3, storage.SessionBudgetFilter{})
 		if err == nil {
 			t.Fatal("expected error from closed DB, got nil")
 		}
@@ -2219,7 +2221,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			appendOrFatal(t, s, run)
 		}
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-TRANSIENT-BUDGET"}, 2)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-TRANSIENT-BUDGET"}, 2, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2233,7 +2235,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			run.Status = "succeeded"
 			appendOrFatal(t, s, run)
 		}
-		result, err = s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-TRANSIENT-BUDGET"}, 3)
+		result, err = s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-TRANSIENT-BUDGET"}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2259,7 +2261,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			appendOrFatal(t, s, run)
 		}
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-CI-BUDGET"}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-CI-BUDGET"}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2283,7 +2285,7 @@ func TestQueryBudgetExhaustedIssues(t *testing.T) {
 			appendOrFatal(t, s, run)
 		}
 
-		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-EXHAUST-CI"}, 3)
+		result, err := s.QueryBudgetExhaustedIssues(context.Background(), []string{"ISS-EXHAUST-CI"}, 3, storage.SessionBudgetFilter{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}

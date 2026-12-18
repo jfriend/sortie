@@ -504,13 +504,22 @@ func handleCIFailure(
 		escalateCIFailure(state, params, pending, result, ref, attempts, EscalationTriggerBudget, now, base, log, ctx, metrics)
 		return
 	}
+	if sessionTypeBlocked(state, pending.IssueID, storage.SessionTypeFix) {
+		log.Debug("CI fix held by session type budget",
+			slog.Int("attempts", attempts),
+			slog.Int("max_retries", maxRetries),
+		)
+		pending.PendingRetryAt = now.Add(base)
+		requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindCI), pending, waitPollInterval)
+		return
+	}
 	state.ReactionAttempts[rkey] = attempts + 1
 
 	ciContext := result.ToTemplateMap()
 
 	nextAttempt := pending.Attempt
 
-	scheduleReactionContinuation(ctx, state, params.Store, ScheduleRetryParams{
+	if !scheduleReactionContinuation(ctx, state, params.Store, ScheduleRetryParams{
 		IssueID:     pending.IssueID,
 		Identifier:  pending.Identifier,
 		DisplayID:   pending.DisplayID,
@@ -533,7 +542,12 @@ func handleCIFailure(
 
 		IssueIdentity: pending.IssueIdentity,
 		Trigger:       triggerCIFix,
-	}, params.OnRetryFire, now)
+	}, params.OnRetryFire, now) {
+		state.ReactionAttempts[rkey] = attempts
+		pending.PendingRetryAt = now.Add(base)
+		requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindCI), pending, waitPollInterval)
+		return
+	}
 	metrics.IncRetries(triggerCIFix)
 
 	log.Info("CI failure detected, scheduling CI fix dispatch",

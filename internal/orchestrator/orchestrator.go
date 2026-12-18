@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -904,6 +905,7 @@ func (o *Orchestrator) Run(ctx context.Context) {
 				Ctx:                    ctx,
 				Logger:                 o.logger,
 				MaxSessions:            cfg.Agent.MaxSessions,
+				SessionCaps:            cfg.Agent.MaxSessionsByType,
 				MaxConsecutiveAbsences: cfg.Agent.MaxConsecutiveAbsences,
 				HandoffParkingLabel:    o.handoffParkingLabel,
 				HandoffEvidencePolicy:  cfg.Tracker.HandoffEvidence,
@@ -1232,6 +1234,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	o.state.MaxCostUSD = cfg.Agent.MaxCostUSD
 	o.state.StallTimeoutMS = cfg.Agent.StallTimeoutMS
 	o.state.MaxSessions = cfg.Agent.MaxSessions
+	o.state.MaxSessionsByType = maps.Clone(cfg.Agent.MaxSessionsByType)
 	o.state.StageChains = cfg.Dispatch.Chains()
 	o.state.RuleAgents = o.ruleAgents(cfg)
 	o.prepareConfiguredModels(cfg)
@@ -2429,12 +2432,13 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 	if grantErr != nil {
 		o.logger.Warn("budget grant query failed, retaining previous grants", slog.Any("error", grantErr))
 	}
-	if cfg.Agent.MaxSessions == 0 && cfg.Agent.MaxTokens == 0 && cfg.Agent.MaxCostUSD == 0 {
+	if cfg.Agent.MaxSessions == 0 && cfg.Agent.MaxTokens == 0 && cfg.Agent.MaxCostUSD == 0 && !cfg.Agent.TypedSessionCaps() {
 		prior := o.state.BudgetExhausted
 		o.state.BudgetExhausted = make(map[string]*BudgetExhaustedEntry)
 		syncBudgetPasses(ctx, o.store, prior, o.state.BudgetExhausted, o.logger)
 		o.state.TokenBudgetIncomplete = make(map[string]struct{})
 		o.state.MoneyBudgetIncomplete = make(map[string]struct{})
+		o.state.SessionTypeBlocked = map[string]map[string]struct{}{}
 		releaseAllBudgetHoldNotices(ctx, o.state, o.store, o.logger)
 		return
 	}
@@ -2443,16 +2447,41 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 	identifierByID := make(map[string]string, len(sorted))
 	displayIDByID := make(map[string]string, len(sorted))
 	identityByID := make(map[string]IssueIdentity, len(sorted))
+	issueByID := make(map[string]domain.Issue, len(sorted))
 	for i, issue := range sorted {
 		candidateIDs[i] = issue.ID
 		identifierByID[issue.ID] = issue.Identifier
 		displayIDByID[issue.ID] = issue.DisplayID
 		identityByID[issue.ID] = issueIdentityOf(issue)
+		issueByID[issue.ID] = issue
 	}
 
 	prior := o.state.BudgetExhausted
 	fresh := make(map[string]*BudgetExhaustedEntry)
 	now := time.Now().UTC()
+	budgets := o.loadRuleBudgets(ctx, cfg, candidateIDs)
+	if budgets.ok && cfg.Dispatch.HasEscalation() {
+		for _, issue := range sorted {
+			granted := 0
+			if grantErr == nil {
+				granted = grants[issue.ID].Sessions
+			}
+			if _, _, _, err := escalateOnBudget(ctx, escalationDeps{
+				state:    o.state,
+				store:    o.store,
+				tracker:  o.trackerAdapter,
+				router:   o.router,
+				dispatch: cfg.Dispatch,
+				now:      now,
+				log:      o.logger,
+			}, issue, func(ruleName string) (sessionSpend, bool, error) {
+				spend, exhausted := budgets.spend(cfg, ruleName, issue.ID, granted)
+				return spend, exhausted, nil
+			}); err != nil {
+				continue
+			}
+		}
+	}
 
 	// foldedForward tracks IDs carried forward from the prior set by an
 	// axis's query-error branch, so the notice pass can skip them: a hold
@@ -2468,7 +2497,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 	budgetEvidenceComplete := true
 
 	if cfg.Agent.MaxSessions > 0 {
-		counts, qErr := o.store.QueryBudgetExhaustedIssues(ctx, candidateIDs, cfg.Agent.MaxSessions)
+		counts, qErr := o.store.QueryBudgetExhaustedIssues(ctx, candidateIDs, cfg.Agent.MaxSessions, storage.SessionBudgetFilter{})
 		if qErr != nil {
 			o.logger.Warn("budget exhaustion query failed, retaining previous set",
 				slog.Any("error", qErr),
@@ -2483,12 +2512,25 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 			}
 		} else {
 			for id, count := range counts {
+				used := count
+				if budgets.ok {
+					if issue, known := issueByID[id]; known {
+						ruleName := currentDispatchRule(o.state, issue, cfg.Dispatch, cfg.Agent.Kind)
+						if cfg.Dispatch.InEscalationChain(ruleName) {
+							perRule, exhausted := budgets.sharedExhausted(ruleName, id)
+							if !exhausted {
+								continue
+							}
+							used = perRule
+						}
+					}
+				}
 				entry := &BudgetExhaustedEntry{
 					Identifier:     identifierByID[id],
 					DisplayID:      displayIDByID[id],
 					IssueIdentity:  identityByID[id],
 					Reason:         budgetReasonSession,
-					UsedSessions:   count,
+					UsedSessions:   used,
 					BudgetSessions: cfg.Agent.MaxSessions,
 					BudgetTokens:   int64(cfg.Agent.MaxTokens),
 					BudgetUSD:      cfg.Agent.MaxCostUSD,
@@ -2684,6 +2726,58 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 	}
 
 	o.state.BudgetExhausted = fresh
+	o.rebuildSessionTypeBlocked(ctx, cfg, sorted, identifierByID, budgets)
+}
+
+// rebuildSessionTypeBlocked replaces SessionTypeBlocked from run_history.
+// A type whose cap is not in force is absent. A query error keeps the
+// previous set, so a transient read never drops a hold mid-tick. A type
+// entering the set logs once and does not increment the shared
+// budget-exhaustion counter: the hold blocks only that type.
+func (o *Orchestrator) rebuildSessionTypeBlocked(ctx context.Context, cfg config.ServiceConfig, sorted []domain.Issue, identifierByID map[string]string, budgets ruleBudgetSnapshot) {
+	if !cfg.Agent.TypedSessionCaps() {
+		o.state.SessionTypeBlocked = map[string]map[string]struct{}{}
+		return
+	}
+	candidateIDs := make([]string, len(sorted))
+	issueByID := make(map[string]domain.Issue, len(sorted))
+	for i, issue := range sorted {
+		candidateIDs[i] = issue.ID
+		issueByID[issue.ID] = issue
+	}
+	prior := o.state.SessionTypeBlocked
+	fresh := map[string]map[string]struct{}{}
+	for _, sessionType := range storage.SessionTypes() {
+		cap, ok := cfg.Agent.SessionTypeCap(sessionType)
+		if !ok {
+			continue
+		}
+		counts, err := o.store.QueryBudgetExhaustedIssues(ctx, candidateIDs, 0, storage.SessionBudgetFilter{Type: sessionType, Cap: cap})
+		if err != nil {
+			o.logger.Warn("session type budget query failed, retaining previous holds",
+				slog.String("session_type", sessionType),
+				slog.Any("error", err),
+			)
+			return
+		}
+		for id, count := range counts {
+			if budgets.ok {
+				ruleName := currentDispatchRule(o.state, issueByID[id], cfg.Dispatch, cfg.Agent.Kind)
+				if cfg.Dispatch.InEscalationChain(ruleName) && !budgets.typeExhausted(ruleName, sessionType, id) {
+					continue
+				}
+			}
+			if fresh[id] == nil {
+				fresh[id] = map[string]struct{}{}
+			}
+			fresh[id][sessionType] = struct{}{}
+			if _, known := prior[id][sessionType]; known {
+				continue
+			}
+			logSessionTypeHold(logging.WithIssue(o.logger, id, identifierByID[id]), sessionType, count, cap)
+		}
+	}
+	o.state.SessionTypeBlocked = fresh
 }
 
 // describeBudgetHolds gives each record in fresh the context of the dispatch

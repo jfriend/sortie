@@ -216,6 +216,7 @@ func sessionToolParamsFromEnv(getenv func(string) string, cfg config.ServiceConf
 		MaxTokens:             cfg.Agent.MaxTokens,
 		MaxCostUSD:            cfg.Agent.MaxCostUSD,
 		MaxSessions:           cfg.Agent.MaxSessions,
+		MaxSessionsByType:     cfg.Agent.MaxSessionsByType,
 		TokenWarningThreshold: cfg.Agent.TokenWarningThreshold(),
 		Notifications:         cfg.Notifications.Backends,
 		Questions:             cfg.Questions,
@@ -314,6 +315,14 @@ func buildBudgetQuery(store budgetSource) budget.BudgetQueryFunc {
 		var status pricing.CostStatus
 		usage.UsedUSD, status = pricing.IssueCost(recordedOf(completed), session, spendComplete)
 		usage.UsedUSDComplete = status == pricing.CostEstimated
+		usage.SessionsByType = map[string]int{}
+		for _, sessionType := range storage.SessionTypes() {
+			n, err := store.CountSessionsByType(ctx, issueID, sessionType)
+			if err != nil {
+				return budget.BudgetUsage{}, err
+			}
+			usage.SessionsByType[sessionType] = n
+		}
 		if reader, ok := store.(interface {
 			ActiveIssueGrants(context.Context, string) (storage.IssueGrantView, error)
 		}); ok {

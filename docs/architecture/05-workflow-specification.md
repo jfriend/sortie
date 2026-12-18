@@ -226,6 +226,14 @@ Fields:
   - Changes are re-applied at runtime and affect future retry timer evaluations.
   - The separate `max_consecutive_absences` governs the consecutive-absence ceiling.
   - Reaching the ceiling also posts one comment on the issue naming the session budget and `agent.max_sessions` as the setting that raises it.
+- `max_sessions_by_type` (map of `implementation`, `review`, and `fix` to integer)
+  - Default: absent. An absent key enforces no per-type cap.
+  - Each value is a non-negative integer with the same reading as `max_sessions`, including `0` for unlimited. A type omitted from a present map uses `max_sessions`. An unknown key, a non-integer, or a negative value fails config load on `agent.max_sessions_by_type.<key>`.
+  - A row counts as `implementation` when `reaction_kind` and `job_kind` are both empty, as `review` for `review`, `bot-review`, and `label-review`, and as `fix` for `ci`, `merge-conflict`, `pr-repair`, and `label-fix`. `merge`, `merge-completion`, any other reaction kind, and every `job_kind` of `refinement` count only toward `max_sessions`. Review-fix and bot-review-fix continuations keep `reaction_kind` `review` and `bot-review`, so they count as review. Self-review does not write its own row.
+  - A type at its cap is not dispatched. The other types still are. The hold is not the exhausted-issue set, posts no budget-hold comment, and does not consume `reactions.<kind>.max_retries` or `max_continuation_turns`. Those limits stay authoritative for their own reactions.
+  - A session grant raises `max_sessions` only. It does not raise a per-type cap, including a type that falls back to `max_sessions`.
+  - When the implementation cap is positive and smaller than the longest stage chain, the load path emits the advisory `dispatch.next.max_sessions_by_type` in addition to the `max_sessions` advisory.
+  - A rule that carries `on_exhausted.escalate_to`, and a rule some other rule escalates to, counts only the sessions recorded under its own `rule_name`. Every other rule keeps the issue-wide count, and a stage chain still shares that count. The per-rule count uses the same ceilings, including active session grants on the shared ceiling and not on a per-type cap.
 - `max_tokens` (integer)
   - Default: `0` (unlimited; no token budget enforced).
   - Cumulative per-issue token ceiling, counted in uncached tokens: a run's `total_tokens` less its `cache_read_tokens`, floored at zero, with cache writes counted (Section 13.5). Prompt-cache reads never count toward the ceiling. The orchestrator sums the uncached tokens of the issue's completed `run_history` entries, adds the running session's own uncached tokens, and stops re-dispatching once the sum reaches `max_tokens`.
@@ -582,9 +590,15 @@ When the hop is not made, the exit takes the disposition it would have taken had
 
 Until a read observes the label a hop added, the issue is dispatched on no rule other than the hop's target, because a candidate listing can lag a write and would otherwise run the previous stage again. When a candidate listing shows the issue without the target label, the orchestrator reads the issue directly. A read that shows the label dispatches the target. A read that shows neither the label nor a terminal or inactive state releases the hold, and the issue routes by the labels that read shows. A failed read holds the issue for that tick. The hold survives a restart.
 
-Two guards bound a chain. At load, `next` MUST name an existing rule other than its own, the named rule MUST carry a stage label, and the `next` links MUST NOT form a cycle; `next` also requires `tracker.handoff_state`. At runtime, the orchestrator keeps a durable count of consecutive hops per issue, and a hop that would exceed `dispatch.max_consecutive_hops` is not made. The count resets when the issue is observed in a terminal state or in any state outside the active states, when a handoff transition succeeds, when the issue is parked, and when a park on it is released. It does not reset when a stage label changes while the issue stays active, because a label move cannot be told apart from tracker automation that rebuilds a cycle. The load path also emits an advisory when `agent.max_sessions` is positive and smaller than the number of runs the longest chain needs.
+Two guards bound a chain. At load, `next` MUST name an existing rule other than its own, the named rule MUST carry a stage label, and the `next` links MUST NOT form a cycle; `next` also requires `tracker.handoff_state`. At runtime, the orchestrator keeps a durable count of consecutive hops per issue, and a hop that would exceed `dispatch.max_consecutive_hops` is not made. The count resets when the issue is observed in a terminal state or in any state outside the active states, when a handoff transition succeeds, when the issue is parked, and when a park on it is released. It does not reset when a stage label changes while the issue stays active, because a label move cannot be told apart from tracker automation that rebuilds a cycle. The load path also emits an advisory when `agent.max_sessions` is positive and smaller than the number of runs the longest chain needs, and another when the implementation cap is positive and smaller than that number of runs.
 
 Prompt templates see the chain through the `stage` object (Section 5.4).
+
+**Budget escalation**
+
+`dispatch.rules[].on_exhausted.escalate_to` names another rule by `name`. When the current rule's own session budget is exhausted, the orchestrator moves the issue to that rule instead of holding it, using the same hop record, hop ceiling, label add and removal, and runtime-state release as a stage hop. The recorded outcome is `exhausted`. A target with a stage label is waited on the same way a stage hop waits. A target with no stage label is selected on the next resolution without a wait. The walk repeats while the rule it landed on is exhausted and names a further rule, and stops when that rule names none, when the hop ceiling refuses the next hop, or when adding the target's stage label fails. The rule the walk stops on takes the ordinary hold: the exhausted-issue set when the shared ceiling fired, or the per-type block when a type cap fired. Token and money ceilings stay issue-wide and are not a reason to escalate.
+
+The load path rejects an `escalate_to` that names no rule, names its own rule, or forms a cycle, including a cycle that also follows `next`. A rule must have a `name` to carry `on_exhausted` and to be a target. The hop ceiling's load-time minimum still counts `next` links only. A named rule with no selection of its own is accepted when another rule escalates to it, and ordered evaluation skips it.
 
 ```yaml
 dispatch:
@@ -732,6 +746,7 @@ notifications:
 | `escalation.ci_failure`, `escalation.review_comments`, `escalation.bot_review`, `escalation.merge_conflicts`, `escalation.auto_merge`, `escalation.merge_completion` | The matching reaction (Section 5.3.8) handed its subject to a person, under any `escalation` value |
 | `auto_merge.merged` | The auto-merge reaction merged a pull request, or its merge call found the pull request already merged |
 | `budget.held` | An issue was held out of dispatch by `agent.max_sessions`, `agent.max_tokens`, or `agent.max_cost_usd` |
+| `budget.escalated` | An issue moved to another dispatch rule because the source rule's session budget was exhausted |
 | `stage.advanced` | A stage hop was made: the issue moved to the next stage, whether or not every old stage label was removed |
 | `stage.not_advanced` | A stage hop was due and not made, because the next stage's label could not be added or the hop ceiling was reached; the event carries the reason |
 | `agent.question` | Reconciliation first saw a still-pending operator question. A question this process already published is not published again. Answering, expiring, or cancelling a question publishes nothing further |

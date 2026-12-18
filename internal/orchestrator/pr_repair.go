@@ -217,6 +217,7 @@ type PRRepairStore interface {
 	storage.PRRepairRoundStore
 	storage.ReactionActivityStore
 	CountRunHistoryByIssue(ctx context.Context, issueID string) (int, error)
+	CountSessionsByType(ctx context.Context, issueID, sessionType string) (int, error)
 	CountWorkerRunsCompletedSince(ctx context.Context, issueID string, since time.Time) (int, error)
 	ActiveIssueGrants(ctx context.Context, issueID string) (storage.IssueGrantView, error)
 }
@@ -525,19 +526,38 @@ func (rt *PRRepairRuntime) sessionBudgetSpent(ctx context.Context, state *State,
 	if _, held := state.BudgetExhausted[issueID]; held {
 		return "budget exhausted"
 	}
-	if state.MaxSessions <= 0 {
+	if state.MaxSessions > 0 {
+		count, err := rt.Store.CountRunHistoryByIssue(ctx, issueID)
+		if err == nil {
+			granted := 0
+			if view, gErr := rt.Store.ActiveIssueGrants(ctx, issueID); gErr == nil {
+				granted = view.Sessions
+			}
+			if limit := storage.EffectiveSessions(state.MaxSessions, granted); count >= limit {
+				return fmt.Sprintf("session budget spent (%d of %d)", count, limit)
+			}
+		}
+	}
+	return rt.fixTypeBudgetSpent(ctx, state, issueID)
+}
+
+// fixTypeBudgetSpent reports a spent fix cap. The shared ceiling above is
+// independent: a fix cap can bind while sessions remain, and a grant does
+// not raise the fix cap. A count that cannot be read fails open.
+func (rt *PRRepairRuntime) fixTypeBudgetSpent(ctx context.Context, state *State, issueID string) string {
+	if sessionTypeBlocked(state, issueID, storage.SessionTypeFix) {
+		return "fix session budget spent"
+	}
+	cap, ok := (config.AgentConfig{MaxSessions: state.MaxSessions, MaxSessionsByType: state.MaxSessionsByType}).SessionTypeCap(storage.SessionTypeFix)
+	if !ok {
 		return ""
 	}
-	count, err := rt.Store.CountRunHistoryByIssue(ctx, issueID)
+	count, err := rt.Store.CountSessionsByType(ctx, issueID, storage.SessionTypeFix)
 	if err != nil {
 		return ""
 	}
-	granted := 0
-	if view, gErr := rt.Store.ActiveIssueGrants(ctx, issueID); gErr == nil {
-		granted = view.Sessions
-	}
-	if limit := storage.EffectiveSessions(state.MaxSessions, granted); count >= limit {
-		return fmt.Sprintf("session budget spent (%d of %d)", count, limit)
+	if count >= cap {
+		return fmt.Sprintf("fix session budget spent (%d of %d)", count, cap)
 	}
 	return ""
 }

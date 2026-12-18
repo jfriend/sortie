@@ -478,6 +478,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	)
 	state.TokenWarningThreshold = br.cfg.Agent.TokenWarningThreshold()
 	state.MaxSessions = br.cfg.Agent.MaxSessions
+	state.MaxSessionsByType = maps.Clone(br.cfg.Agent.MaxSessionsByType)
 	state.MaxCostUSD = br.cfg.Agent.MaxCostUSD
 	orchestrator.PopulateRetries(state, pendingRetries, br.logger)
 
@@ -1014,6 +1015,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 			MaxTokens:             br.cfg.Agent.MaxTokens,
 			MaxCostUSD:            live.Agent.MaxCostUSD,
 			MaxSessions:           br.cfg.Agent.MaxSessions,
+			MaxSessionsByType:     live.Agent.MaxSessionsByType,
 			TokenWarningThreshold: live.Agent.TokenWarningThreshold(),
 			Notifications:         live.Notifications.Backends,
 			Questions:             live.Questions,

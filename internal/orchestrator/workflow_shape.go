@@ -48,6 +48,7 @@ type ShapeAgent struct {
 	StallTimeoutMS             *int           `json:"stall_timeout_ms"`
 	MaxRetryBackoffMS          int            `json:"max_retry_backoff_ms"`
 	MaxSessions                *int           `json:"max_sessions"`
+	MaxSessionsByType          map[string]int `json:"max_sessions_by_type,omitempty"`
 	MaxTokens                  *int           `json:"max_tokens"`
 	MaxCostUSD                 *float64       `json:"max_cost_usd"`
 	MaxConcurrentAgents        int            `json:"max_concurrent_agents"`
@@ -87,6 +88,7 @@ type ShapeRule struct {
 	Stage             string      `json:"stage,omitempty"`
 	Match             *ShapeMatch `json:"match,omitempty"`
 	Next              string      `json:"next,omitempty"`
+	EscalateTo        string      `json:"escalate_to,omitempty"`
 	AgentKind         string      `json:"agent_kind"`
 	UsageArrival      string      `json:"usage_arrival"`
 	MaxInFlightIssues *int        `json:"max_in_flight_issues,omitempty"`
@@ -221,6 +223,7 @@ func (o *Orchestrator) WorkflowShape() WorkflowShape {
 			StallTimeoutMS:             positiveOrNil(cfg.Agent.StallTimeoutMS),
 			MaxRetryBackoffMS:          cfg.Agent.MaxRetryBackoffMS,
 			MaxSessions:                positiveOrNil(cfg.Agent.MaxSessions),
+			MaxSessionsByType:          maps.Clone(cfg.Agent.MaxSessionsByType),
 			MaxTokens:                  positiveOrNil(cfg.Agent.MaxTokens),
 			MaxCostUSD:                 positiveOrNil(cfg.Agent.MaxCostUSD),
 			MaxConcurrentAgents:        cfg.Agent.MaxConcurrentAgents,
@@ -282,6 +285,7 @@ func (o *Orchestrator) shapeDispatch(cfg config.ServiceConfig) ShapeDispatch {
 		shaped := ShapeRule{
 			Name:              rule.Name,
 			Next:              rule.Next,
+			EscalateTo:        rule.EscalateTo,
 			AgentKind:         kind,
 			UsageArrival:      o.usageArrival(kind),
 			MaxInFlightIssues: copyLimit(rule.MaxInFlightIssues),
@@ -292,6 +296,8 @@ func (o *Orchestrator) shapeDispatch(cfg config.ServiceConfig) ShapeDispatch {
 		case rule.Stage != "":
 			shaped.SelectedBy = "stage"
 			shaped.Stage = rule.Stage
+		case rule.EscalationOnly:
+			shaped.SelectedBy = "escalation"
 		case rule.IsCatchAll:
 			shaped.SelectedBy = "catch_all"
 		default:

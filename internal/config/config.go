@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -301,6 +302,14 @@ type AgentConfig struct {
 	MaxConcurrentByState map[string]int
 	MaxSessions          int
 
+	// MaxSessionsByType is agent.max_sessions_by_type. Nil when the key
+	// is absent, which keeps the shared MaxSessions ceiling as the only
+	// session cap. A present map, including an empty one, gives each
+	// named type its own cap: a key that is absent falls back to
+	// MaxSessions, and 0 means that type is unlimited. Grants do not
+	// raise a per-type cap.
+	MaxSessionsByType map[string]int
+
 	// StopGraceMS is the period an adapter waits, after sending a
 	// catchable termination signal, for the agent to exit on its own
 	// before it force-terminates the process group. Always positive:
@@ -349,6 +358,82 @@ type AgentConfig struct {
 	// deployment that wants no absence checking sets
 	// tracker.handoff_evidence to off instead.
 	MaxConsecutiveAbsences int
+}
+
+// TypedSessionCaps reports whether agent.max_sessions_by_type was present.
+func (a AgentConfig) TypedSessionCaps() bool {
+	return a.MaxSessionsByType != nil
+}
+
+// SessionTypeCap is the ceiling for one session type. The boolean is false
+// when per-type caps are not configured, when sessionType is not one of the
+// capped types, or when the ceiling in force is unlimited (0). An explicit
+// entry wins. A type omitted from a present map falls back to MaxSessions.
+func (a AgentConfig) SessionTypeCap(sessionType string) (int, bool) {
+	if a.MaxSessionsByType == nil || !slices.Contains([]string{"implementation", "review", "fix"}, sessionType) {
+		return 0, false
+	}
+	cap, ok := a.MaxSessionsByType[sessionType]
+	if !ok {
+		cap = a.MaxSessions
+	}
+	if cap <= 0 {
+		return 0, false
+	}
+	return cap, true
+}
+
+// parseMaxSessionsByType reads agent.max_sessions_by_type. A missing or
+// null key is nil. Any other shape, an unknown key, a non-integer, or a
+// negative value is a configuration error on that field path.
+func parseMaxSessionsByType(m map[string]any) (map[string]int, error) {
+	raw, exists := m["max_sessions_by_type"]
+	if !exists || raw == nil {
+		return nil, nil
+	}
+	vm, ok := raw.(map[string]any)
+	if !ok {
+		return nil, &ConfigError{
+			Field:   "agent.max_sessions_by_type",
+			Message: "must be a mapping",
+		}
+	}
+	allowed := map[string]struct{}{
+		"implementation": {},
+		"review":         {},
+		"fix":            {},
+	}
+	out := make(map[string]int, len(vm))
+	for _, key := range slices.Sorted(maps.Keys(vm)) {
+		if _, known := allowed[key]; !known {
+			return nil, &ConfigError{
+				Field:   "agent.max_sessions_by_type." + key,
+				Message: "unknown session type",
+			}
+		}
+		value := vm[key]
+		if value == nil {
+			return nil, &ConfigError{
+				Field:   "agent.max_sessions_by_type." + key,
+				Message: "must be non-negative",
+			}
+		}
+		n, err := coerceInt(value)
+		if err != nil {
+			return nil, &ConfigError{
+				Field:   "agent.max_sessions_by_type." + key,
+				Message: integerFaultMessage(err, fmt.Sprintf("invalid integer value: %v", value)),
+			}
+		}
+		if n < 0 {
+			return nil, &ConfigError{
+				Field:   "agent.max_sessions_by_type." + key,
+				Message: "must be non-negative",
+			}
+		}
+		out[key] = n
+	}
+	return out, nil
 }
 
 // TurnLimit returns the most turns a session runs: MaxTurns, or 1 when
@@ -1322,6 +1407,11 @@ func buildAgentConfig(m map[string]any) (AgentConfig, error) {
 		}
 	}
 
+	maxSessionsByType, err := parseMaxSessionsByType(m)
+	if err != nil {
+		return AgentConfig{}, err
+	}
+
 	maxTokens, err := coerceIntField(m, "max_tokens", "agent.max_tokens")
 	if err != nil {
 		return AgentConfig{}, err
@@ -1411,6 +1501,7 @@ func buildAgentConfig(m map[string]any) (AgentConfig, error) {
 		MaxRetryBackoffMS:      maxRetryBackoff,
 		MaxConcurrentByState:   byState,
 		MaxSessions:            maxSessions,
+		MaxSessionsByType:      maxSessionsByType,
 		MaxTokens:              maxTokens,
 		MaxCostUSD:             maxCostUSD,
 		MaxDailyCostUSD:        maxDailyCostUSD,

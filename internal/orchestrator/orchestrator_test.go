@@ -143,6 +143,23 @@ type stubStore struct {
 	deletedRetryIDs []string
 	// budgetExhaustedIDs maps an issue to its run-history session count.
 	budgetExhaustedIDs map[string]int
+
+	// sessionsByType maps an issue to per-type session counts. A typed
+	// budget query reads it; the shared query does not.
+	sessionsByType map[string]map[string]int
+
+	// sessionsByRule maps a rule name to an issue's session count. A
+	// budget query with RuleName set reads it. Nil RuleName keeps the
+	// issue-wide map.
+	sessionsByRule map[string]map[string]int
+
+	// sessionsByRuleType maps a rule name to a session type to an issue
+	// count. A typed query with RuleName set reads it.
+	sessionsByRuleType map[string]map[string]map[string]int
+
+	// sessionGrants maps an issue to active session grants. A per-rule
+	// shared query adds them to maxSessions. The issue-wide stub does not.
+	sessionGrants      map[string]int
 	budgetExhaustedErr error
 	absenceCounts      map[string]int
 	absenceCountErr    error
@@ -387,11 +404,29 @@ func (s *stubStore) UsageCompletedBetween(context.Context, time.Time, time.Time)
 	return s.windowUsage, nil
 }
 
-func (s *stubStore) QueryBudgetExhaustedIssues(_ context.Context, candidateIDs []string, _ int) (map[string]int, error) {
+func (s *stubStore) QueryBudgetExhaustedIssues(_ context.Context, candidateIDs []string, maxSessions int, filter storage.SessionBudgetFilter) (map[string]int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.budgetExhaustedErr != nil {
 		return nil, s.budgetExhaustedErr
+	}
+	if filter.RuleName != nil {
+		return s.ruleBudgetExhausted(candidateIDs, maxSessions, filter), nil
+	}
+	if filter.Type != "" {
+		result := map[string]int{}
+		if filter.Cap <= 0 {
+			return result, nil
+		}
+		for id, counts := range s.sessionsByType {
+			if s.scopeBudgetToCandidates && !slices.Contains(candidateIDs, id) {
+				continue
+			}
+			if n := counts[filter.Type]; n >= filter.Cap {
+				result[id] = n
+			}
+		}
+		return result, nil
 	}
 	result := make(map[string]int, len(s.budgetExhaustedIDs))
 	maps.Copy(result, s.budgetExhaustedIDs)
@@ -399,6 +434,43 @@ func (s *stubStore) QueryBudgetExhaustedIssues(_ context.Context, candidateIDs [
 		maps.DeleteFunc(result, func(id string, _ int) bool { return !slices.Contains(candidateIDs, id) })
 	}
 	return result, nil
+}
+
+func (s *stubStore) ruleBudgetExhausted(candidateIDs []string, maxSessions int, filter storage.SessionBudgetFilter) map[string]int {
+	result := map[string]int{}
+	rule := *filter.RuleName
+	inScope := func(id string) bool {
+		return !s.scopeBudgetToCandidates || slices.Contains(candidateIDs, id)
+	}
+	if filter.Type != "" {
+		if filter.Cap <= 0 {
+			return result
+		}
+		for id, n := range s.sessionsByRuleType[rule][filter.Type] {
+			if inScope(id) && n >= filter.Cap {
+				result[id] = n
+			}
+		}
+		return result
+	}
+	if maxSessions <= 0 {
+		return result
+	}
+	for id, n := range s.sessionsByRule[rule] {
+		if !inScope(id) {
+			continue
+		}
+		if n >= maxSessions+s.sessionGrants[id] {
+			result[id] = n
+		}
+	}
+	return result
+}
+
+func (s *stubStore) CountSessionsByType(_ context.Context, issueID, sessionType string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionsByType[issueID][sessionType], nil
 }
 
 func (s *stubStore) QueryConsecutiveHandoffAbsenceCounts(_ context.Context, candidateIDs []string) (map[string]int, error) {

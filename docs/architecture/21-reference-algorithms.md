@@ -658,9 +658,10 @@ The `resolve_rule` call takes the hop route first, then the stage labels, and th
 ```text
 function resolve_rule(issue, dispatch_cfg, hop, default_agent_kind, default_template_id):
   // The hop route names the rule the issue's latest hop advanced to. It
-  // wins while the issue carries the target's stage label, so a leftover
-  // label of a downstream stage cannot pull the issue past its target.
-  if hop.target_rule is set and issue.labels contains hop.target_label (case-insensitive):
+  // wins when the hop added no stage label, and while the issue carries
+  // the label a hop added, so a leftover label of a downstream stage
+  // cannot pull the issue past its target.
+  if hop.target_rule is set and (hop.target_label is empty or issue.labels contains hop.target_label (case-insensitive)):
     rule = dispatch_cfg.rule_named(hop.target_rule)
     if rule exists:
       return selection_of(rule)
@@ -673,8 +674,8 @@ function resolve_rule(issue, dispatch_cfg, hop, default_agent_kind, default_temp
     return selection_of(most_downstream(staged))
 
   for rule in dispatch_cfg.rules:
-    if rule.stage is set:
-      continue                                      // a staged rule never matches here
+    if rule.stage is set or rule is escalation-only:
+      continue                                      // a staged rule never matches here; an escalation-only rule is selected by its hop
     if rule is catch_all or rule.match succeeds for issue:
       return selection_of(rule)
 
@@ -689,7 +690,7 @@ See §5.3.9 for match semantics and stage labels. The resolved triple is recorde
 
 `resolve_attempt_settings` lays the frozen rule's settings block over the top-level block of the frozen kind (§5.3.9) and returns the resolved block, the usage-reporting disposition of the frozen kind, and the error-severity settings checks the block fails. The disposition derives from the sources the kind attaches, so neither the settings block nor the launch mode changes it. It runs on the event loop once per attempt, from the configuration snapshot the dispatching lane already holds, and the worker receives the result by value. The first dispatch, every retry, and every reaction continuation resolve it the same way (§8.4).
 
-A poll tick holds an issue that carries a stage hop record until a read shows the hop's target label, so a candidate listing that lags the label write cannot send the issue back to the stage it just left. The hold runs after the issue is admitted as a candidate and before `resolve_rule`:
+A poll tick holds an issue that carries a stage hop record with a target label until a read shows that label, so a candidate listing that lags the label write cannot send the issue back to the stage it just left. A hop recorded with no target label, which a budget escalation to a rule without `stage` writes, does not wait. The hold runs after the issue is admitted as a candidate and before `resolve_rule`:
 
 ```text
 function hold_for_stage_hop(issue, state):

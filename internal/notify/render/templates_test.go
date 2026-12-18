@@ -633,6 +633,9 @@ var tplFacts = map[string]domain.MessageFacts{
 	"escalation.merge_completion/transition_failed": domain.MergeCompletionFacts{Owner: "o", Repo: "r", PRNumber: 7, TargetState: "Done", Attempts: 2},
 	"escalation.merge_completion/missing_sha":       domain.MergeCompletionMissingSHAFacts{Owner: "o", Repo: "r", PRNumber: 7, TargetState: "Done"},
 	"auto_merge.merged":                             domain.AutoMergedFacts{Owner: "o", Repo: "r", PRNumber: 7, Strategy: "squash", SHA: "abc"},
+	"budget.escalated": domain.BudgetEscalatedFacts{
+		SourceRule: "implement", TargetRule: "implement-stronger", SessionType: "implementation", Count: 3, Cap: 3,
+	},
 	"budget.held": domain.BudgetHeldFacts{
 		Reason: domain.BudgetHoldReasonMoney, UsedSessions: 1, BudgetSessions: 2, UsedTokens: new(int64(5)), BudgetTokens: 10,
 		UsedUSD: new(1.5), BudgetUSD: 2, StoppedInFlight: new(1),

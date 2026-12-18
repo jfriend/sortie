@@ -5986,6 +5986,12 @@
               }
             ]
           },
+          "max_sessions_by_type": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "max_tokens": {
             "anyOf": [
               {
@@ -6399,6 +6405,9 @@
       "ShapeRule": {
         "properties": {
           "agent_kind": {
+            "type": "string"
+          },
+          "escalate_to": {
             "type": "string"
           },
           "match": {

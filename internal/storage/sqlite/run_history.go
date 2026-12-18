@@ -665,6 +665,24 @@ func (s *Store) RecordRunStageResult(ctx context.Context, runID int64, targetRul
 // counts unless it is one of these.
 const sessionBudgetRow = `status NOT IN ('ci_failed', 'usage_limited', 'provider_transient')`
 
+// sessionTypeExpr classifies a row the same way [storage.SessionType] does.
+// The kind lists come from that function's tables so the two cannot drift.
+var sessionTypeExpr = `CASE
+  WHEN COALESCE(job_kind, '') = '` + storage.RefinementJobKind + `' THEN ''
+  WHEN COALESCE(reaction_kind, '') = '' AND COALESCE(job_kind, '') = '' THEN '` + storage.SessionTypeImplementation + `'
+  WHEN COALESCE(reaction_kind, '') IN (` + sqlStringList(storage.ReviewReactionKinds()) + `) THEN '` + storage.SessionTypeReview + `'
+  WHEN COALESCE(reaction_kind, '') IN (` + sqlStringList(storage.FixReactionKinds()) + `) THEN '` + storage.SessionTypeFix + `'
+  ELSE ''
+END`
+
+func sqlStringList(values []string) string {
+	quoted := make([]string, len(values))
+	for i, value := range values {
+		quoted[i] = "'" + value + "'"
+	}
+	return strings.Join(quoted, ", ")
+}
+
 // sessionBudgetCount sums sessionBudgetRow rows in a grouped or filtered query.
 const sessionBudgetCount = `COALESCE(SUM(CASE WHEN ` + sessionBudgetRow + ` THEN 1 ELSE 0 END), 0)`
 
@@ -678,6 +696,24 @@ func (s *Store) CountRunHistoryByIssue(ctx context.Context, issueID string) (int
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count run history by issue %q: %w", issueID, err)
+	}
+	return count, nil
+}
+
+// CountSessionsByType returns how many of the issue's agent sessions are of
+// sessionType. The same rows [CountRunHistoryByIssue] leaves out are left
+// out here. An unknown sessionType matches nothing.
+func (s *Store) CountSessionsByType(ctx context.Context, issueID, sessionType string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM run_history
+		 WHERE issue_id = ?
+		   AND `+sessionBudgetRow+`
+		   AND `+sessionTypeExpr+` = ?`,
+		issueID, sessionType,
+	).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count sessions of type %q for issue %q: %w", sessionType, issueID, err)
 	}
 	return count, nil
 }
@@ -790,17 +826,32 @@ func (s *Store) ResetHandoffAbsenceSequence(ctx context.Context, issueID string)
 // session grants, and maxSessions alone when it has none. Rows with status
 // "ci_failed", "usage_limited", or "provider_transient" are not counted.
 // Returns an empty non-nil map when none qualify or candidateIDs is empty.
-func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []string, maxSessions int) (map[string]int, error) {
+//
+// A filter with a session type counts only rows of that type and compares
+// them with filter.Cap. That comparison does not add session grants, and
+// maxSessions is not consulted. Cap of 0 reports nobody.
+//
+// A filter with RuleName set counts only rows recorded under that rule.
+// The shared ceiling still adds the issue's active session grants.
+func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []string, maxSessions int, filter storage.SessionBudgetFilter) (map[string]int, error) {
 	if len(candidateIDs) == 0 {
 		return map[string]int{}, nil
+	}
+	if filter.Type != "" {
+		return s.queryTypedBudgetExhausted(ctx, candidateIDs, filter)
 	}
 
 	placeholders := strings.Repeat("?,", len(candidateIDs))
 	placeholders = placeholders[:len(placeholders)-1]
 
-	args := make([]any, 0, len(candidateIDs)+1)
+	args := make([]any, 0, len(candidateIDs)+2)
 	for _, id := range candidateIDs {
 		args = append(args, id)
+	}
+	ruleClause := ""
+	if filter.RuleName != nil {
+		ruleClause = " AND run_history.rule_name = ?"
+		args = append(args, *filter.RuleName)
 	}
 	args = append(args, maxSessions)
 
@@ -808,10 +859,10 @@ func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []s
 		`SELECT run_history.issue_id, `+sessionBudgetCount+`
 		FROM run_history
 		`+sessionGrantJoin+`
-		WHERE run_history.issue_id IN (%s)
+		WHERE run_history.issue_id IN (%s)%s
 		GROUP BY run_history.issue_id
 		HAVING `+sessionBudgetCount+` >= `+sessionGrantCeiling,
-		placeholders,
+		placeholders, ruleClause,
 	)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -831,6 +882,60 @@ func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []s
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("query budget exhausted issues: %w", err)
+	}
+	return exhausted, nil
+}
+
+// queryTypedBudgetExhausted applies one per-type cap. The shared ceiling
+// and its grants are not part of this comparison.
+func (s *Store) queryTypedBudgetExhausted(ctx context.Context, candidateIDs []string, filter storage.SessionBudgetFilter) (map[string]int, error) {
+	if filter.Cap <= 0 {
+		return map[string]int{}, nil
+	}
+
+	placeholders := strings.Repeat("?,", len(candidateIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+
+	args := make([]any, 0, len(candidateIDs)+3)
+	for _, id := range candidateIDs {
+		args = append(args, id)
+	}
+	args = append(args, filter.Type)
+	ruleClause := ""
+	if filter.RuleName != nil {
+		ruleClause = " AND rule_name = ?"
+		args = append(args, *filter.RuleName)
+	}
+	args = append(args, filter.Cap)
+
+	query := fmt.Sprintf( //nolint:gosec // placeholders is "?,?,..." built from len(candidateIDs); no user data in format string
+		`SELECT issue_id, COUNT(*)
+		FROM run_history
+		WHERE issue_id IN (%s)
+		  AND `+sessionBudgetRow+`
+		  AND `+sessionTypeExpr+` = ?%s
+		GROUP BY issue_id
+		HAVING COUNT(*) >= ?`,
+		placeholders, ruleClause,
+	)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query typed budget exhausted issues: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck // read-only query; close error is non-actionable
+
+	exhausted := map[string]int{}
+	for rows.Next() {
+		var issueID string
+		var count int
+		if err := rows.Scan(&issueID, &count); err != nil {
+			return nil, fmt.Errorf("scan typed budget exhausted issue: %w", err)
+		}
+		exhausted[issueID] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("query typed budget exhausted issues: %w", err)
 	}
 	return exhausted, nil
 }

@@ -98,6 +98,11 @@ var knownFieldsRegistry = map[string]SectionSchema{
 			{Name: "max_retry_backoff_ms", Type: FieldInt},
 			{Name: "max_concurrent_agents_by_state", Type: FieldMap},
 			{Name: "max_sessions", Type: FieldInt},
+			{Name: "max_sessions_by_type", Type: FieldMap, Nested: []FieldDef{
+				{Name: "implementation", Type: FieldInt},
+				{Name: "review", Type: FieldInt},
+				{Name: "fix", Type: FieldInt},
+			}},
 			{Name: "max_tokens", Type: FieldInt},
 			{Name: "max_cost_usd", Type: FieldNumber},
 			{Name: "max_daily_cost_usd", Type: FieldNumber},
@@ -818,6 +823,20 @@ func descendDispatchRules(warnings []FrontMatterWarning, rulesVal any, defaultKi
 					Field:   rulePath + "." + key,
 					Message: fmt.Sprintf("unknown key %q in dispatch rule", key),
 				})
+			}
+		}
+		if exhaustedRaw, exists := ruleMap["on_exhausted"]; exists && exhaustedRaw != nil {
+			if exhausted, ok := exhaustedRaw.(map[string]any); ok {
+				for _, key := range maputil.SortedKeys(exhausted) {
+					if key == "escalate_to" {
+						continue
+					}
+					warnings = append(warnings, FrontMatterWarning{
+						Check:   "unknown_sub_key",
+						Field:   rulePath + ".on_exhausted." + key,
+						Message: fmt.Sprintf("unknown key %q in on_exhausted", key),
+					})
+				}
 			}
 		}
 		matchRaw, exists := ruleMap["match"]
