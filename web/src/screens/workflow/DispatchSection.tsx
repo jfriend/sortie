@@ -3,7 +3,7 @@ import { Fragment } from "react";
 import { Code } from "@/components/Code";
 import { ArrowRightIcon } from "@/components/icons";
 import { MONO } from "@/components/ui/mono";
-import { fmtCount } from "@/lib/format";
+import { fmtCount, plural } from "@/lib/format";
 import { Panel } from "@/components/Panel";
 import { Parts } from "@/components/Parts";
 import { StateBadge } from "@/components/StateBadge";
@@ -231,14 +231,16 @@ function wipNote(dispatch: ShapeDispatch): ReactNode | undefined {
       {inFlight == null ? undefined : (
         <>
           {" "}
-          At most {fmtCount(inFlight)} issues in flight (<Code>dispatch.max_in_flight_issues</Code>
+          At most {plural(inFlight, "issue", "issues")} in flight (
+          <Code>dispatch.max_in_flight_issues</Code>
           ).
         </>
       )}
       {openPRs == null ? undefined : (
         <>
           {" "}
-          At most {fmtCount(openPRs)} open pull requests (<Code>dispatch.max_open_prs</Code>).
+          At most {plural(openPRs, "open pull request", "open pull requests")} (
+          <Code>dispatch.max_open_prs</Code>).
         </>
       )}
       {rules.length === 0
@@ -250,9 +252,10 @@ function wipNote(dispatch: ShapeDispatch): ReactNode | undefined {
               {rule.max_in_flight_issues == null
                 ? undefined
                 : ` in flight ${fmtCount(rule.max_in_flight_issues)}`}
+              {rule.max_in_flight_issues != null && rule.max_open_prs != null ? "," : undefined}
               {rule.max_open_prs == null
                 ? undefined
-                : ` open pull requests ${fmtCount(rule.max_open_prs)}`}
+                : ` ${plural(rule.max_open_prs, "open pull request", "open pull requests")}`}
               .
             </Fragment>
           ))}
