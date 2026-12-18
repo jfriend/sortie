@@ -404,6 +404,12 @@ Extra fields:
 - `delete_branch` (boolean, via Extra): whether to delete the head branch after merge. Default: `true`.
 - `poll_interval_ms` (integer, via Extra): polling interval for merge-precondition checks. Default: `60000` (1 minute). Minimum: `30000`.
 - `watch_window_ms` (integer, via Extra): bounds a pending auto-merge entry's age, measured from the entry's creation. Default: `1800000` (thirty minutes). MUST be non-negative and MUST NOT exceed `9223372036854`. `0` removes the clock bound. A standing escalation is never aged out.
+- `require_approval_for_paths` (list of strings, via Extra): repository-relative globs. A changed file that matches blocks auto-merge until the review decision is `APPROVED`. Default: empty, which disables the gate. An invalid glob is a configuration error naming `reactions.auto_merge.require_approval_for_paths[i]`.
+- `block_paths` (list of strings, via Extra): repository-relative globs. A changed file that matches blocks auto-merge regardless of reviews. A rename is matched on its new path and its previous path. Default: empty. An invalid glob is a configuration error naming `reactions.auto_merge.block_paths[i]`.
+- `max_changed_lines` (integer, via Extra): blocks auto-merge when additions plus deletions exceed this value. Default: `0`, which disables the limit. A negative value is a configuration error naming `reactions.auto_merge.max_changed_lines`.
+- `max_changed_files` (integer, via Extra): blocks auto-merge when the number of changed files exceeds this value. Default: `0`, which disables the limit. A negative value is a configuration error naming `reactions.auto_merge.max_changed_files`.
+
+When any of those four gates is set and the SCM adapter cannot list changed files, auto-merge fails closed: it does not merge and hands the issue to a person. When none is set, auto-merge does not read the file list.
 
 Example:
 
@@ -418,6 +424,13 @@ reactions:
     require_ci: true
     delete_branch: true
     poll_interval_ms: 60000
+    require_approval_for_paths:
+      - '.github/**'
+      - 'internal/storage/sqlite/sql/**'
+    block_paths:
+      - 'secrets/**'
+    max_changed_lines: 800
+    max_changed_files: 40
 ```
 
 **Reaction kind: `bot_review`**

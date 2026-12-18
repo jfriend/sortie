@@ -173,6 +173,7 @@ func (s *reviewReconcileStore) ListReactionHandedOffComments(_ context.Context, 
 type reviewTrackerStub struct {
 	addLabelCalled    int
 	commentIssueCalls int
+	labels            []string
 }
 
 var _ domain.TrackerAdapter = (*reviewTrackerStub)(nil)
@@ -208,8 +209,9 @@ func (s *reviewTrackerStub) CommentIssue(_ context.Context, _ string, _ string) 
 	s.commentIssueCalls++
 	return testCommentID, nil
 }
-func (s *reviewTrackerStub) AddLabel(_ context.Context, _ string, _ string) error {
+func (s *reviewTrackerStub) AddLabel(_ context.Context, _ string, label string) error {
 	s.addLabelCalled++
+	s.labels = append(s.labels, label)
 	return nil
 }
 

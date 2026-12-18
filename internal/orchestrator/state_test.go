@@ -1638,7 +1638,7 @@ func TestBuildAutoMergeReactionConfig_DefaultsAndOverrides(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildAutoMergeReactionConfig() unexpected error: %v", err)
 			}
-			if got != tt.want {
+			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("BuildAutoMergeReactionConfig() = %+v, want %+v", got, tt.want)
 			}
 		})

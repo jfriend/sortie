@@ -142,13 +142,54 @@ func mergeConflictEscalationBody(f domain.MergeConflictFacts) string {
 }
 
 // autoMergeEscalationBody returns the escalation used when MaxRetries is
-// exhausted.
+// exhausted, and the one used when a diff gate blocks the merge.
 func autoMergeEscalationBody(f domain.AutoMergeEscalationFacts) string {
-	return fmt.Sprintf(
-		"Sortie auto_merge attempted %d time(s) and could not complete the merge for PR #%d. Manual merge required.",
-		f.Turns,
-		f.PRNumber,
-	)
+	if f.Gate == "" {
+		return fmt.Sprintf(
+			"Sortie auto_merge attempted %d time(s) and could not complete the merge for PR #%d. Manual merge required.",
+			f.Turns,
+			f.PRNumber,
+		)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Sortie did not auto-merge PR #%d because %s.", f.PRNumber, autoMergeGateSentence(f.Gate))
+	if len(f.Paths) > 0 {
+		fmt.Fprintf(&b, " Matching paths: %s.", strings.Join(f.Paths, ", "))
+	}
+	if f.DiffRead {
+		fmt.Fprintf(&b, " Changed files: %d. Changed lines: %d.", f.ChangedFiles, f.ChangedLines)
+	}
+	if f.HeadSHA != "" {
+		fmt.Fprintf(&b, " Head: %s.", f.HeadSHA)
+	}
+	b.WriteString(" Manual review required.")
+	return b.String()
+}
+
+func autoMergeGateSentence(gate string) string {
+	parts := strings.Split(gate, ",")
+	phrases := make([]string, 0, len(parts))
+	for _, part := range parts {
+		phrases = append(phrases, autoMergeGatePhrase(part))
+	}
+	return strings.Join(phrases, "; ")
+}
+
+func autoMergeGatePhrase(gate string) string {
+	switch gate {
+	case "block_paths":
+		return "a changed path is blocked"
+	case "max_changed_lines":
+		return "the diff exceeds the changed-line limit"
+	case "max_changed_files":
+		return "the diff exceeds the changed-file limit"
+	case "require_approval_for_paths":
+		return "a changed path requires an approving review"
+	case "changed_files_unavailable":
+		return "the changed files could not be listed"
+	default:
+		return "a diff gate blocked the merge (" + gate + ")"
+	}
 }
 
 // autoMergedBody returns the text used on a successful auto-merge. The
