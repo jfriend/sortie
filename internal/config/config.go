@@ -868,6 +868,9 @@ func registerCredentialLeaves(source string, m map[string]any, registerURLsWhole
 		case string:
 			registerCredentialString(path, key, value, registerURLsWhole)
 		case map[string]any:
+			if key == "headers" {
+				registerHeaderValues(path, value)
+			}
 			registerCredentialLeaves(path, value, registerURLsWhole)
 		case []any:
 			for _, elem := range value {
@@ -883,6 +886,19 @@ func registerCredentialString(path, key, value string, registerURLsWhole bool) {
 	redact.AddNamed(path, key, value)
 	if registerURLsWhole && strings.Contains(value, "://") {
 		redact.Add(path, value)
+	}
+}
+
+// registerHeaderValues registers every webhook header value whole. A
+// header name does not have to look like a credential for its value to
+// be one, so the name-based registration in the walk is not enough.
+func registerHeaderValues(path string, headers map[string]any) {
+	for name, raw := range headers {
+		value, ok := raw.(string)
+		if !ok {
+			continue
+		}
+		redact.Add(path+"."+name, value)
 	}
 }
 

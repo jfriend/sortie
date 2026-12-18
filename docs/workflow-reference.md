@@ -1577,6 +1577,9 @@ notifications: # ordered list of destinations; optional
     events: [agent.message, session.failed]
   - kind: webhook
     url: $SORTIE_OPS_WEBHOOK_URL            # SORTIE_-prefixed reference (mandatory)
+    headers:                                # optional; values may be $VAR references
+      Authorization: $SORTIE_OPS_WEBHOOK_TOKEN
+    signing_secret: $SORTIE_OPS_WEBHOOK_SIGNING_SECRET # optional HMAC-SHA256 secret
     events: [session.started, session.completed, session.stopped, session.failed]
 ```
 
@@ -1599,6 +1602,8 @@ Per-backend fields depend on `kind` and are passed through to the backend untype
 | `kind` | Field | Description |
 | ------ | ----- | ----------- |
 | `webhook` | `url` | Endpoint that receives an HTTP POST of the notification as a JSON object using generic field names. |
+| `webhook` | `headers` | Optional map of header names to values. A value may contain `$VAR` or `${VAR}`, expanded like other notification fields. `Host`, `Content-Type`, and the hop-by-hop headers `Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, and `Upgrade` are rejected, without regard to case, as are `X-Sortie-Timestamp` and `X-Sortie-Signature-256`, which Sortie sets when signing. An unset or empty variable is rejected when the workflow loads. Values are trimmed and never logged. |
+| `webhook` | `signing_secret` | Optional HMAC-SHA256 secret, usually a `$SORTIE_` reference. When set, each request carries `X-Sortie-Timestamp` and `X-Sortie-Signature-256`. An unset or empty variable, or a blank value, is rejected when the workflow loads. The secret is never logged. |
 | `slack` | `webhook_url` | Slack incoming webhook URL that receives a Slack-shaped JSON body with a `text` field. |
 | `telegram` | `bot_token` | The bot's token, given as a `SORTIE_`-prefixed reference. Required. Sortie never logs it. |
 | `telegram` | `chat_id` | The target chat. A numeric id written as a number or as a string, or a public channel's or supergroup's `@username`. Required. |
@@ -1856,6 +1861,17 @@ The `webhook` backend posts a JSON object whose keys use the generic notifier vo
 | `event_type` | string | The event type from the catalog above. Present only on an event Sortie produces. An `agent.message` payload carries exactly the keys above and no `event_type`, so an endpoint configured before this key existed receives the same JSON as before. |
 | `agent_text` | string | The agent's reason for stopping, after the cleanup described in [The agent's reason on a stop](#the-agents-reason-on-a-stop). Present only on a `session.stopped` event whose agent wrote a reason, and never inside `body`. |
 | `stage` | object | The hop decision, with the keys `source_rule`, `target_rule`, `chain_id`, `hop_count`, and, on `stage.not_advanced` only, `reason`. Present only on a `stage.advanced` or `stage.not_advanced` event. |
+
+**Request headers.** `headers` is a map of one value per name. Sortie trims each value and sends it on the POST. `Content-Type` stays `application/json`. A name Sortie rejects, a value that is not text, a blank value, a value containing a line break, and two names that differ only by case are errors at load, including for an entry that receives only `agent.message`. The error names the header and never includes the value.
+
+**Request signing.** When `signing_secret` is set, Sortie adds two headers:
+
+| Header | Value |
+| --- | --- |
+| `X-Sortie-Timestamp` | Unix time in whole seconds. |
+| `X-Sortie-Signature-256` | `sha256=` plus the lowercase hex HMAC-SHA256 of `<timestamp>.<body>`. |
+
+`<body>` is the exact JSON bytes on the wire, after the notification text is rendered and JSON encoding has escaped characters such as `&` and `<`. A receiver checks the signature over those raw bytes. Re-encoding the JSON, or signing the text before it was escaped, produces a different digest. The timestamp in the header is the timestamp inside the signed message.
 
 **`SORTIE_`-prefixed secret rule:**
 
@@ -6455,6 +6471,16 @@ These errors are raised during typed config construction from the parsed front m
 | `config: notifications[N].<key>: kind tracker_comment takes only kind and events` | A `tracker_comment` entry carries a key other than `kind` and `events`. | Remove the key. |
 | `config: notifications[N].kind: <reason>` | The entry receives an event Sortie produces and its `kind` is not a registered backend. | Use `webhook`, `slack`, `telegram`, `discord`, or `tracker_comment`. |
 | `config: notifications[N]: <reason>` | The entry receives an event Sortie produces and its backend cannot be built, such as a required secret that resolved to an empty string. | Fix the field the reason names. |
+| `config: notifications[N].headers: expected mapping, got <type>` | `headers` on a `webhook` entry is not a map. | Write a map of header names to values. |
+| `config: notifications[N].headers.<name>: header "<name>" is forbidden` | The header is `Host`, `Content-Type`, or a hop-by-hop header, without regard to case. | Remove the header. Sortie sets `Content-Type` itself. |
+| `config: notifications[N].headers.<name>: header "<name>" is reserved` | The header is `X-Sortie-Timestamp` or `X-Sortie-Signature-256`. | Remove it. Sortie sets both when `signing_secret` is set. |
+| `config: notifications[N].headers.<name>: header "<name>" repeats "<other>"` | Two header names differ only by case. | Keep one of them. |
+| `config: notifications[N].headers.<name>: resolved to empty (check environment variable)` | The header value is blank, or a `$VAR` in it resolved to a blank value. | Set the variable, or remove the header. |
+| `config: notifications[N].headers.<name>: environment variable "<var>" is unset or empty` | A `$VAR` or `${VAR}` in the header value is unset or blank. | Set the variable. The error does not include the rest of the value. |
+| `config: notifications[N].headers.<name>: contains a line break` | The header value contains a line break. | Remove the line break. The error does not include the value. |
+| `config: notifications[N].signing_secret: resolved to empty (check environment variable)` | `signing_secret` is blank. | Set a non-empty secret, or remove the key to send unsigned requests. |
+| `config: notifications[N].signing_secret: environment variable "<var>" is unset or empty` | The `$VAR` or `${VAR}` in `signing_secret` is unset or blank. | Set the variable, or remove the key. |
+| `config: notifications[N].signing_secret: expected string, got <type>` | `signing_secret` is not a string. | Quote the secret or use a `$VAR` reference. |
 | `config: reactions.<kind>.escalation: must be "label", "comment", or "none", got "<v>"` | `escalation` of a reaction is any other value. | Use `label`, `none`, or the deprecated `comment`. |
 
 ### 9.3 Environment Variable Errors
@@ -6577,6 +6603,8 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `notifications[].kind`                  | string           | _(required)_                 | —                                        | Destination discriminator; v1: `webhook`, `slack`, `telegram`, `discord`, and the built-in `tracker_comment`  |
 | `notifications[].events`                | `[string]`       | `[agent.message]` for every backend kind; _(required)_ for `tracker_comment` | — | Event types the entry receives; names from the closed catalog, none repeated; omitting it on a backend kind is deprecated; `agent.message` is rejected on `tracker_comment` |
 | `notifications[].max_per_session`       | integer          | `20`                         | —                                        | `notify_operator` cap for the whole agent run, drawn from entries that receive `agent.message`; `0` selects the default; never unlimited; non-negative |
+| `notifications[].headers`               | map              | _(absent)_                   | —                                        | `webhook` only; header name to value; `$VAR` expanded; `Host`, `Content-Type`, hop-by-hop headers, and the two `X-Sortie-*` signing headers are rejected; values are never logged |
+| `notifications[].signing_secret`        | string or `$VAR` | _(absent)_                   | —                                        | `webhook` only; HMAC-SHA256 secret for `X-Sortie-Signature-256` over `<unix seconds>.<body>`; never logged |
 | `comment_feed.enabled`                  | boolean          | `true`                       | _(none)_                           | Turns on delivery of the issue comments a conversation has not been given, at every turn |
 | `comment_feed.authors`                  | string           | `members`                    | _(none)_                                        | `members` or `all`; `members` delivers comments from people with write access, plus `include_authors` |
 | `comment_feed.include_authors`          | `[string]`       | `[]` (empty)                 | _(none)_                                        | Author identities delivered without a kind or access check; exact, case-sensitive match |

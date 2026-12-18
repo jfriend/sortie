@@ -1,11 +1,14 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/notify/notifyhttp"
 	"github.com/sortie-ai/sortie/internal/typeutil"
 )
 
@@ -157,6 +160,15 @@ func parseNotificationBackend(index int, elem any) (NotificationBackend, error) 
 		passthrough[key] = val
 	}
 
+	// Captured before $VAR resolution so a webhook header or signing
+	// secret can name the variable that was unset. Header maps are
+	// cloned because resolution rewrites them in place.
+	var webhookSecret, webhookHeaders any
+	if kind == "webhook" {
+		webhookSecret = passthrough["signing_secret"]
+		webhookHeaders = cloneHeaderValues(passthrough["headers"])
+	}
+
 	// A typed knownTopLevelKeys section is excluded from extensions, and
 	// the only existing $VAR walker runs over extensions, so resolve the
 	// entry leaves here. An unset reference resolves to the empty string,
@@ -164,6 +176,12 @@ func parseNotificationBackend(index int, elem any) (NotificationBackend, error) 
 	var snapshot map[string]string
 	for key, val := range passthrough {
 		passthrough[key] = resolveExtensionEnvValue(key, val, &snapshot)
+	}
+
+	if kind == "webhook" {
+		if err := validateWebhookAuth(field, webhookSecret, webhookHeaders, passthrough); err != nil {
+			return NotificationBackend{}, err
+		}
 	}
 
 	return NotificationBackend{
@@ -175,6 +193,118 @@ func parseNotificationBackend(index int, elem any) (NotificationBackend, error) 
 		Templates:      entry["templates"],
 		Locale:         entry["locale"],
 	}, nil
+}
+
+// validateWebhookAuth rejects a webhook entry whose headers or signing
+// secret cannot be sent. secret and headers are the values before $VAR
+// resolution, so an unset reference can be named. resolved is the entry
+// after resolution. Header values and the secret are registered for
+// masking before any error is returned, and no error text contains them.
+func validateWebhookAuth(field string, secret, headers any, resolved map[string]any) error {
+	notifyhttp.RegisterAuthSecrets(field, resolved)
+	if err := rejectUnsetWebhookValue(field+".signing_secret", secret); err != nil {
+		return err
+	}
+	if err := rejectUnsetWebhookHeaders(field, headers); err != nil {
+		return err
+	}
+	normalized, signing, err := notifyhttp.NormalizeAuth(resolved)
+	if err != nil {
+		return webhookAuthError(field, err)
+	}
+	if _, ok := resolved["headers"]; ok {
+		stored := make(map[string]any, len(normalized))
+		for name, value := range normalized {
+			stored[name] = value
+		}
+		resolved["headers"] = stored
+	}
+	if _, ok := resolved["signing_secret"]; ok {
+		resolved["signing_secret"] = signing
+	}
+	return nil
+}
+
+func webhookAuthError(field string, err error) error {
+	var auth *notifyhttp.AuthError
+	if errors.As(err, &auth) {
+		path := field
+		if auth.Field != "" {
+			path += "." + auth.Field
+		}
+		return &ConfigError{Field: path, Message: auth.Message}
+	}
+	return &ConfigError{Field: field, Message: err.Error()}
+}
+
+// cloneHeaderValues returns headers with its string values copied. A
+// non-map is returned unchanged so a later type check can name it.
+func cloneHeaderValues(headers any) any {
+	entry, ok := headers.(map[string]any)
+	if !ok {
+		return headers
+	}
+	cloned := make(map[string]any, len(entry))
+	for name, value := range entry {
+		cloned[name] = value
+	}
+	return cloned
+}
+
+func rejectUnsetWebhookHeaders(field string, headers any) error {
+	if headers == nil {
+		return nil
+	}
+	entry, ok := headers.(map[string]any)
+	if !ok {
+		return nil
+	}
+	names := make([]string, 0, len(entry))
+	for name := range entry {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if err := rejectUnsetWebhookValue(field+".headers."+name, entry[name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rejectUnsetWebhookValue(field string, value any) error {
+	text, ok := value.(string)
+	if !ok {
+		return nil
+	}
+	missing := unsetEnvNames(text)
+	if len(missing) == 0 {
+		return nil
+	}
+	return &ConfigError{
+		Field:   field,
+		Message: fmt.Sprintf("environment variable %q is unset or empty", missing[0]),
+	}
+}
+
+// unsetEnvNames returns the environment variables referenced by s that
+// are unset or empty, in the order [os.Expand] reads them. The scan
+// follows the same substitution rules as notification $VAR resolution.
+func unsetEnvNames(s string) []string {
+	var missing []string
+	seen := map[string]bool{}
+	_ = os.Expand(s, func(name string) string {
+		if seen[name] {
+			return ""
+		}
+		seen[name] = true
+		value, ok := os.LookupEnv(name)
+		if !ok || strings.TrimSpace(value) == "" {
+			missing = append(missing, name)
+		}
+		return ""
+	})
+	return missing
 }
 
 // parseNotificationEvents reads the events key of one entry. A missing

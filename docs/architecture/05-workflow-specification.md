@@ -652,6 +652,9 @@ notifications:
     events: [agent.message, session.failed]
   - kind: webhook
     url: $SORTIE_OPS_WEBHOOK_URL
+    headers:
+      Authorization: $SORTIE_OPS_WEBHOOK_TOKEN
+    signing_secret: $SORTIE_OPS_WEBHOOK_SIGNING_SECRET
     events: [session.started, session.completed, session.stopped, session.failed]
 ```
 
@@ -676,6 +679,10 @@ Per-entry fields:
   - Optional `users` and `roles` lists of at most 100 Discord ids each, where an id is a string or an integer. When the key is absent, no mention pings. When present, exactly those users and roles can ping and `@everyone` and `@here` never do.
 - backend-specific fields
   - Passed through to the backend constructor untyped, with `$VAR` references resolved. The `webhook` backend requires `url`; the `slack` backend requires `webhook_url`; the `telegram` backend requires `bot_token` and `chat_id`, which is an integer or a string; the `discord` backend requires `webhook_url`. A `tracker_comment` entry carries no key other than `kind`, `events`, `templates`, and `locale`.
+- `headers` (map, optional, `webhook` only)
+  - Header names mapped to values. A value may contain `$VAR` or `${VAR}`, resolved with the other notification fields. Values are trimmed. `Host`, `Content-Type`, and the hop-by-hop headers `Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, and `Upgrade` are rejected without regard to case. `X-Sortie-Timestamp` and `X-Sortie-Signature-256` are reserved. A value that is not a string, a blank value, a value containing a line break, two names that differ only by case, and an unset or empty variable are rejected when the config is parsed. The error names the header and never includes the value. `Content-Type` on the wire stays `application/json`.
+- `signing_secret` (string, optional, `webhook` only)
+  - HMAC-SHA256 secret. When set, each request carries `X-Sortie-Timestamp` (Unix time in whole seconds) and `X-Sortie-Signature-256` (`sha256=` plus the lowercase hex digest of `<timestamp>.<body>`, where `<body>` is the exact JSON bytes on the wire after notification text is rendered). An unset or empty variable, a blank value, and a non-string value are rejected when the config is parsed. The secret never appears in the error. Absent, the request is unsigned and those two headers are not sent.
 
 An entry that words its own messages, one in English with a mention and one in Russian on the issue itself:
 
@@ -761,6 +768,7 @@ Validation and resolution:
 
 - The list is structurally validated when the config is parsed: a non-sequence value, an entry that is not a map, an entry with an empty `kind`, or a negative `max_per_session` aborts config construction (Section 6.3).
 - `events` is validated at the same point. A non-sequence value, a non-string element, a name outside the catalog, a repeated name, `agent.message` on `tracker_comment`, a `tracker_comment` entry without `events`, a second `tracker_comment` entry, a `tracker_comment` entry while `tracker.kind` is empty, and a `tracker_comment` entry carrying any key other than `kind`, `events`, `templates`, and `locale` each abort config construction.
+- A `webhook` entry's `headers` and `signing_secret` are validated at the same point. A forbidden or reserved header, a non-string value, a blank value, a line break, two header names that differ only by case, and an unset or empty variable each abort config construction. The error never includes a header value or the secret.
 - `templates` and `locale` are checked by the destination check that workflow validation runs, never by config construction, because the `sortie mcp-server` sidecar runs config construction and a template mistake MUST NOT cost an agent its tools. Config construction lets the two keys through on every kind and reads neither, and the destination check rejects them on an entry whose kind sends no text, which is `webhook`. `allowed_mentions` is a backend-specific field of the `discord` kind and is validated by its constructor like that kind's other fields. The destination check covers every entry that carries `templates` or `locale`, including an entry that receives only `agent.message`. It first checks the entry, event, case, and locale rules, then parses and kind-checks every template, renders it against synthetic events, and rejects the load on the first error. A template mistake therefore fails startup, is rejected on reload with the previous configuration kept, and is reported by `sortie validate` under the check `config.notifications[<i>].templates[<event>]`, or `config.notifications[<i>].templates[<event>][<case>]` for a case. An error at a place in the template text carries its line and, except for a syntax error, its column, because the parser reports a syntax error by line alone.
 - Workflow validation constructs every destination for orchestrator events, so an unknown `kind` or a required secret that resolves to the empty string on such an entry fails startup and rejects a reload (Section 6.2).
 - When more than one entry receives `agent.message`, the effective cap is the maximum non-zero `max_per_session` across those entries, falling back to the default when each is `0` or unset. The cap belongs to the dispatch (Section 10.4.5): a runtime that starts a new tool server process for each turn shares the same count across every turn of the run rather than restarting it.

@@ -8,6 +8,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/notify/notifyhttp"
@@ -30,13 +31,30 @@ type notifier struct {
 // newNotifier constructs a webhook [domain.Notifier] from the entry's
 // pass-through config. It requires a non-empty url; an absent or empty
 // value (including a secret reference that resolved to the empty string)
-// is rejected.
+// is rejected. headers and signing_secret are optional. A forbidden
+// header, an empty header value, or an empty signing secret is rejected,
+// and neither a header value nor the secret appears in the error.
 func newNotifier(config map[string]any) (domain.Notifier, error) {
+	return buildNotifier(config, nil)
+}
+
+// buildNotifier is newNotifier with the clock used for request signatures.
+// A nil now uses the current time.
+func buildNotifier(config map[string]any, now func() time.Time) (domain.Notifier, error) {
 	endpoint, err := typeutil.RequiredString(config, "url")
 	if err != nil {
 		return nil, fmt.Errorf("webhook notifier: %w", err)
 	}
-	client := notifyhttp.NewClient(endpoint)
+	notifyhttp.RegisterAuthSecrets("webhook", config)
+	headers, secret, err := notifyhttp.NormalizeAuth(config)
+	if err != nil {
+		return nil, fmt.Errorf("webhook notifier: %w", err)
+	}
+	client := notifyhttp.NewClientWith(endpoint, notifyhttp.ClientOptions{
+		Headers:       headers,
+		SigningSecret: secret,
+		Now:           now,
+	})
 	return &notifier{client: client}, nil
 }
 
