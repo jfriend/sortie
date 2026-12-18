@@ -79,6 +79,7 @@ type ShapeRule struct {
 	Stage             string      `json:"stage,omitempty"`
 	Match             *ShapeMatch `json:"match,omitempty"`
 	Next              string      `json:"next,omitempty"`
+	EscalateTo        string      `json:"escalate_to,omitempty"`
 	AgentKind         string      `json:"agent_kind"`
 	UsageArrival      string      `json:"usage_arrival"`
 	MaxInFlightIssues *int        `json:"max_in_flight_issues,omitempty"`
@@ -263,6 +264,7 @@ func (o *Orchestrator) shapeDispatch(cfg config.ServiceConfig) ShapeDispatch {
 		shaped := ShapeRule{
 			Name:              rule.Name,
 			Next:              rule.Next,
+			EscalateTo:        rule.EscalateTo,
 			AgentKind:         kind,
 			UsageArrival:      o.usageArrival(kind),
 			MaxInFlightIssues: copyLimit(rule.MaxInFlightIssues),
@@ -272,6 +274,8 @@ func (o *Orchestrator) shapeDispatch(cfg config.ServiceConfig) ShapeDispatch {
 		case rule.Stage != "":
 			shaped.SelectedBy = "stage"
 			shaped.Stage = rule.Stage
+		case rule.EscalationOnly:
+			shaped.SelectedBy = "escalation"
 		case rule.IsCatchAll:
 			shaped.SelectedBy = "catch_all"
 		default:

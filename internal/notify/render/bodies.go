@@ -298,6 +298,21 @@ func budgetHeldBody(f domain.BudgetHeldFacts) string {
 	return strings.Join(lines, "\n")
 }
 
+// budgetEscalatedBody returns the public text of a budget escalation. It
+// names no error, session, or agent, so a tracker comment may post it.
+func budgetEscalatedBody(f domain.BudgetEscalatedFacts) string {
+	lines := []string{
+		"Sortie moved this issue to another dispatch rule after its session budget was exhausted.",
+		"From: " + f.SourceRule,
+		"To: " + f.TargetRule,
+		fmt.Sprintf("Sessions: %d of %d", f.Count, f.Cap),
+	}
+	if f.SessionType != "" {
+		lines = append(lines, "Session type: "+f.SessionType)
+	}
+	return strings.Join(lines, "\n")
+}
+
 // stageBody returns the public text of a stage event. It names no error,
 // session, or agent, so a tracker comment may post it.
 func stageBody(eventType domain.EventType, stage domain.StageTransition) string {

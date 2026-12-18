@@ -13,7 +13,7 @@ type StageHop struct {
 	SourceRule       string
 	TargetRule       string
 	TargetLabel      string
-	PreviousOutcome  string // "succeeded" or "no_change"
+	PreviousOutcome  string // "succeeded", "no_change", or "exhausted"
 	SourceDispatchID string // dispatch of the run whose exit made the hop
 	TargetObserved   bool   // a read has shown TargetLabel on the issue
 	HoppedAt         string // RFC 3339

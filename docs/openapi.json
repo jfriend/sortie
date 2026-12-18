@@ -6102,6 +6102,9 @@
           "agent_kind": {
             "type": "string"
           },
+          "escalate_to": {
+            "type": "string"
+          },
           "match": {
             "$ref": "#/components/schemas/ShapeMatch"
           },

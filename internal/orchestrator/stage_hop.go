@@ -28,6 +28,7 @@ const (
 const (
 	stageOutcomeSucceeded = "succeeded"
 	stageOutcomeNoChange  = "no_change"
+	stageOutcomeExhausted = "exhausted"
 )
 
 // Results of a hop decision, recorded on the run that reached it.
@@ -158,12 +159,28 @@ func advanceStage(ctx context.Context, state *State, entry *RunningEntry, result
 		return stageHopDecision{}
 	}
 
-	issueID := result.IssueID
-	count := 0
-	if hop := state.StageHops[issueID]; hop != nil {
-		count = hop.Count
+	now := time.Now().UTC()
+	if params.NowFunc != nil {
+		now = params.NowFunc()
 	}
-	ceiling := params.Dispatch.HopCeiling()
+	previousOutcome := stageOutcomeSucceeded
+	if declared {
+		previousOutcome = stageOutcomeNoChange
+	}
+	issue := entry.Issue
+	issue.ID = result.IssueID
+	moved := commitRuleTransition(ctx, state, params.Store, params.TrackerAdapter, params.Dispatch, ruleTransition{
+		Issue:            issue,
+		Identifier:       result.Identifier,
+		Source:           source,
+		Target:           target,
+		Outcome:          previousOutcome,
+		SourceDispatchID: entry.DispatchID,
+		ChainID:          entry.StageLineage.ChainID,
+		DispatchedAt:     entry.StageLineage.DispatchedAt,
+		DispatchLabels:   entry.DispatchLabels,
+		Now:              now,
+	}, log)
 	decide := func(result string, hopCount int) stageHopDecision {
 		return stageHopDecision{
 			Result:     result,
@@ -174,114 +191,184 @@ func advanceStage(ctx context.Context, state *State, entry *RunningEntry, result
 		}
 	}
 	chainPath := strings.Join(params.Dispatch.ChainPath(source.Name), stageChainSeparator)
-	notMade := func(reason string, extra ...slog.Attr) {
+	if !moved.made {
 		attrs := []slog.Attr{
-			slog.String("reason", reason),
+			slog.String("reason", moved.reason),
 			slog.String("source_rule", source.Name),
 			slog.String("target_rule", target.Name),
 			slog.String("target_label", target.Stage),
-			slog.Int("hop_count", count),
-			slog.Int("hop_ceiling", ceiling),
+			slog.Int("hop_count", moved.hopCount),
+			slog.Int("hop_ceiling", moved.ceiling),
 			slog.String("chain_path", chainPath),
 		}
-		log.LogAttrs(ctx, slog.LevelWarn, "stage hop not made", append(attrs, extra...)...)
-	}
-
-	if count+1 > ceiling {
-		notMade("ceiling")
-		return decide(stageResultCeiling, count)
-	}
-
-	if err := params.TrackerAdapter.AddLabel(ctx, issueID, target.Stage); err != nil {
-		missing, readErr := missingStageLabels(ctx, params.TrackerAdapter, params.Dispatch, entry.DispatchLabels, issueID)
-		extra := []slog.Attr{slog.Any("error", err)}
-		if readErr != nil {
-			extra = append(extra, slog.Any("stage_label_read_error", readErr))
-		} else {
-			extra = append(extra, slog.Any("missing_stage_labels", missing))
-		}
-		notMade("add_failed", extra...)
-		return decide(stageResultFailed, count)
-	}
-
-	now := time.Now().UTC()
-	if params.NowFunc != nil {
-		now = params.NowFunc()
-	}
-	previousOutcome := stageOutcomeSucceeded
-	if declared {
-		previousOutcome = stageOutcomeNoChange
-	}
-	identity := issueIdentityOf(entry.Issue)
-	identity.Labels = labelsAfterHop(entry.DispatchLabels, params.Dispatch.Rules, target.Stage)
-	state.StageHops[issueID] = &StageHopEntry{
-		Identifier:       result.Identifier,
-		Count:            count + 1,
-		SourceRule:       source.Name,
-		TargetRule:       target.Name,
-		TargetLabel:      target.Stage,
-		PreviousOutcome:  previousOutcome,
-		SourceDispatchID: entry.DispatchID,
-		HoppedAt:         now,
-		ChainID:          entry.StageLineage.ChainID,
-		DisplayID:        entry.Issue.DisplayID,
-		IssueIdentity:    identity,
-		DispatchedAt:     entry.StageLineage.DispatchedAt,
-	}
-	row := storage.StageHop{
-		IssueID:          issueID,
-		Identifier:       result.Identifier,
-		HopCount:         count + 1,
-		SourceRule:       source.Name,
-		TargetRule:       target.Name,
-		TargetLabel:      target.Stage,
-		PreviousOutcome:  previousOutcome,
-		SourceDispatchID: entry.DispatchID,
-		HoppedAt:         now.Format(time.RFC3339),
-		ChainID:          entry.StageLineage.ChainID,
-		DisplayID:        entry.Issue.DisplayID,
-		IssueTitle:       entry.Issue.Title,
-		IssueURL:         entry.Issue.URL,
-		IssueType:        identity.IssueType,
-		IssueLabels:      identity.Labels,
-		IssueState:       identity.State,
-		DispatchedAt:     formatDispatchedAt(entry.StageLineage.DispatchedAt),
-	}
-	if err := params.Store.RecordStageHop(ctx, row); err != nil {
-		log.Error("failed to persist stage hop", slog.Any("error", err))
-	}
-
-	releaseIssueRuntimeState(ctx, state, params.Store, issueID, log)
-
-	var left []string
-	var firstErr error
-	for _, label := range carriedStageLabels(params.Dispatch.Rules, entry.DispatchLabels) {
-		if config.StageLabelsEqual(label, target.Stage) {
-			continue
-		}
-		if err := params.TrackerAdapter.RemoveLabel(ctx, issueID, label); err != nil {
-			left = append(left, label)
-			if firstErr == nil {
-				firstErr = err
+		if moved.addErr != nil {
+			attrs = append(attrs, slog.Any("error", moved.addErr))
+			if moved.labelReadErr != nil {
+				attrs = append(attrs, slog.Any("stage_label_read_error", moved.labelReadErr))
+			} else {
+				attrs = append(attrs, slog.Any("missing_stage_labels", moved.missingLabels))
 			}
 		}
+		log.LogAttrs(ctx, slog.LevelWarn, "stage hop not made", attrs...)
+		resultName := stageResultCeiling
+		if moved.reason == "add_failed" {
+			resultName = stageResultFailed
+		}
+		return decide(resultName, moved.hopCount)
 	}
 
 	madeAttrs := []slog.Attr{
 		slog.String("source_rule", source.Name),
 		slog.String("target_rule", target.Name),
 		slog.String("target_label", target.Stage),
-		slog.Int("hop_count", count+1),
-		slog.Int("hop_ceiling", ceiling),
+		slog.Int("hop_count", moved.hopCount),
+		slog.Int("hop_ceiling", moved.ceiling),
 		slog.String("chain_path", chainPath),
 	}
-	if len(left) == 0 {
+	if len(moved.labelsLeft) == 0 {
 		log.LogAttrs(ctx, slog.LevelInfo, "stage hop made", madeAttrs...)
-		return decide(stageResultAdvanced, count+1)
+		return decide(stageResultAdvanced, moved.hopCount)
 	}
-	madeAttrs = append(madeAttrs, slog.Any("stage_labels_left", left), slog.Any("error", firstErr))
+	madeAttrs = append(madeAttrs, slog.Any("stage_labels_left", moved.labelsLeft), slog.Any("error", moved.removeErr))
 	log.LogAttrs(ctx, slog.LevelWarn, "stage hop made, stage labels left on the issue", madeAttrs...)
-	return decide(stageResultPartial, count+1)
+	return decide(stageResultPartial, moved.hopCount)
+}
+
+// ruleTransitionStore persists a hop and clears the issue's retry bookkeeping.
+type ruleTransitionStore interface {
+	storage.StageHopStore
+	retryEntryDeleter
+}
+
+// ruleTransition is one move from a source rule to a target rule. Outcome
+// is the previous run's result: succeeded, no_change, or exhausted.
+type ruleTransition struct {
+	Issue            domain.Issue
+	Identifier       string
+	Source           config.DispatchRule
+	Target           config.DispatchRule
+	Outcome          string
+	SourceDispatchID string
+	ChainID          string
+	DispatchedAt     time.Time
+	DispatchLabels   []string
+	Now              time.Time
+}
+
+// ruleTransitionResult is the outcome of [commitRuleTransition]. made is
+// true when the hop was recorded. reason is ceiling or add_failed when it
+// was not.
+type ruleTransitionResult struct {
+	made          bool
+	reason        string
+	hopCount      int
+	ceiling       int
+	labelsLeft    []string
+	removeErr     error
+	addErr        error
+	missingLabels []string
+	labelReadErr  error
+}
+
+// commitRuleTransition applies the hop ceiling, adds the target stage
+// label when the target has one, records the hop, releases the issue's
+// runtime state, and removes the other stage labels the dispatch read
+// showed. A target with no stage label records the hop as already
+// observed. log must already carry issue_id and issue_identifier. A
+// failed write of the hop record is logged and the in-memory hop stands.
+func commitRuleTransition(ctx context.Context, state *State, store ruleTransitionStore, tracker domain.TrackerAdapter, dispatch config.DispatchConfig, move ruleTransition, log *slog.Logger) ruleTransitionResult {
+	issueID := move.Issue.ID
+	count := 0
+	if hop := state.StageHops[issueID]; hop != nil {
+		count = hop.Count
+	}
+	ceiling := dispatch.HopCeiling()
+	if count+1 > ceiling {
+		return ruleTransitionResult{reason: "ceiling", hopCount: count, ceiling: ceiling}
+	}
+
+	if move.Target.Stage != "" {
+		if err := tracker.AddLabel(ctx, issueID, move.Target.Stage); err != nil {
+			missing, readErr := missingStageLabels(ctx, tracker, dispatch, move.DispatchLabels, issueID)
+			return ruleTransitionResult{
+				reason:        "add_failed",
+				hopCount:      count,
+				ceiling:       ceiling,
+				addErr:        err,
+				missingLabels: missing,
+				labelReadErr:  readErr,
+			}
+		}
+	}
+
+	identity := issueIdentityOf(move.Issue)
+	identity.Labels = labelsAfterHop(move.DispatchLabels, dispatch.Rules, move.Target.Stage)
+	observed := move.Target.Stage == ""
+	identifier := move.Identifier
+	if identifier == "" {
+		identifier = move.Issue.Identifier
+	}
+	state.StageHops[issueID] = &StageHopEntry{
+		Identifier:       identifier,
+		Count:            count + 1,
+		SourceRule:       move.Source.Name,
+		TargetRule:       move.Target.Name,
+		TargetLabel:      move.Target.Stage,
+		TargetObserved:   observed,
+		PreviousOutcome:  move.Outcome,
+		SourceDispatchID: move.SourceDispatchID,
+		HoppedAt:         move.Now,
+		ChainID:          move.ChainID,
+		DisplayID:        move.Issue.DisplayID,
+		IssueIdentity:    identity,
+		DispatchedAt:     move.DispatchedAt,
+	}
+	row := storage.StageHop{
+		IssueID:          issueID,
+		Identifier:       identifier,
+		HopCount:         count + 1,
+		SourceRule:       move.Source.Name,
+		TargetRule:       move.Target.Name,
+		TargetLabel:      move.Target.Stage,
+		TargetObserved:   observed,
+		PreviousOutcome:  move.Outcome,
+		SourceDispatchID: move.SourceDispatchID,
+		HoppedAt:         move.Now.Format(time.RFC3339),
+		ChainID:          move.ChainID,
+		DisplayID:        move.Issue.DisplayID,
+		IssueTitle:       move.Issue.Title,
+		IssueURL:         move.Issue.URL,
+		IssueType:        identity.IssueType,
+		IssueLabels:      identity.Labels,
+		IssueState:       identity.State,
+		DispatchedAt:     formatDispatchedAt(move.DispatchedAt),
+	}
+	if err := store.RecordStageHop(ctx, row); err != nil {
+		log.Error("failed to persist stage hop", slog.Any("error", err))
+	}
+
+	releaseIssueRuntimeState(ctx, state, store, issueID, log)
+
+	var left []string
+	var firstErr error
+	for _, label := range carriedStageLabels(dispatch.Rules, move.DispatchLabels) {
+		if config.StageLabelsEqual(label, move.Target.Stage) {
+			continue
+		}
+		if err := tracker.RemoveLabel(ctx, issueID, label); err != nil {
+			left = append(left, label)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return ruleTransitionResult{
+		made:       true,
+		hopCount:   count + 1,
+		ceiling:    ceiling,
+		labelsLeft: left,
+		removeErr:  firstErr,
+	}
 }
 
 // reportStageHop records the decision on the run's history row and routes
@@ -372,9 +459,10 @@ func labelsAfterHop(labels []string, rules []config.DispatchRule, targetLabel st
 			after = append(after, label)
 		}
 	}
-	if !carriesLabel(after, targetLabel) {
-		after = append(after, strings.ToLower(targetLabel))
+	if targetLabel == "" || carriesLabel(after, targetLabel) {
+		return after
 	}
+	after = append(after, strings.ToLower(targetLabel))
 	return after
 }
 
@@ -386,7 +474,7 @@ func labelsAfterHop(labels []string, rules []config.DispatchRule, targetLabel st
 // activeSet and terminalSet hold lowercased state names.
 func (o *Orchestrator) holdForStageHop(ctx context.Context, issue domain.Issue, activeSet, terminalSet map[string]struct{}) (domain.Issue, []domain.Comment, bool) {
 	hop := o.state.StageHops[issue.ID]
-	if hop == nil || hop.TargetObserved {
+	if hop == nil || hop.TargetObserved || hop.TargetLabel == "" {
 		return issue, nil, true
 	}
 	log := logging.WithIssue(o.logger, issue.ID, issue.Identifier)

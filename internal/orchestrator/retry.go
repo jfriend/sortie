@@ -28,6 +28,7 @@ const pausedRetryMaxDwell = 30 * time.Minute
 // [HandleRetryTimer].
 type RetryTimerStore interface {
 	storage.RetryEntryStore
+	storage.ReactionEscalationStore
 	storage.LivePassStore
 	storage.RunHistoryStore
 	storage.ReactionFingerprintStore
@@ -439,6 +440,10 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		blocked = true
 	}
 
+	// chainMoved is set when a per-type escalation recorded a hop. The
+	// caller dispatches the rule that hop names instead of holding the retry.
+	var chainMoved bool
+
 	// holdSessionType holds one retry whose own session type is at its
 	// cap. It does not mark the issue budget-exhausted. An empty session
 	// type, including a refinement, is not held.
@@ -458,16 +463,51 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		if !ok {
 			return false
 		}
-		count, countErr := params.Store.CountSessionsByType(ctx, issueID, sessionType)
-		if countErr != nil {
-			log.Warn("session type budget check failed, proceeding with dispatch",
-				slog.String("session_type", sessionType),
-				slog.Any("error", countErr),
-			)
-			return false
-		}
-		if count < cap {
-			return false
+		issue := issueFromRetry(issueID, popped)
+		ruleName := currentDispatchRule(state, issue, params.Dispatch, params.DefaultAgentKind)
+		var count int
+		if params.Dispatch.InEscalationChain(ruleName) {
+			landed, exhausted, moved, countErr := escalateOnBudget(ctx, escalationDeps{
+				state:    state,
+				store:    params.Store,
+				tracker:  params.TrackerAdapter,
+				router:   params.Router,
+				dispatch: params.Dispatch,
+				now:      retryClock(params).UTC(),
+				log:      log,
+			}, issue, func(name string) (sessionSpend, bool, error) {
+				return queryRuleSessionSpend(ctx, params.Store, issueID, name, sessionType, cap, params.MaxSessions, 0)
+			})
+			if countErr != nil {
+				log.Warn("session type budget check failed, proceeding with dispatch",
+					slog.String("session_type", sessionType),
+					slog.Any("error", countErr),
+				)
+				return false
+			}
+			if moved {
+				chainMoved = true
+				noteEscalatedRule(popped, state, params.Dispatch)
+				return true
+			}
+			if !exhausted {
+				return false
+			}
+			count = landed.count
+			cap = landed.cap
+		} else {
+			var countErr error
+			count, countErr = params.Store.CountSessionsByType(ctx, issueID, sessionType)
+			if countErr != nil {
+				log.Warn("session type budget check failed, proceeding with dispatch",
+					slog.String("session_type", sessionType),
+					slog.Any("error", countErr),
+				)
+				return false
+			}
+			if count < cap {
+				return false
+			}
 		}
 		if reactionKind != "" {
 			if _, known := state.SessionTypeBlocked[issueID][sessionType]; !known {
@@ -549,20 +589,51 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		}
 	}
 	if params.MaxSessions > 0 {
-		count, countErr := params.Store.CountRunHistoryByIssue(ctx, issueID)
-		sessionLimit := storage.EffectiveSessions(params.MaxSessions, grantView.Sessions)
-		if countErr != nil {
-			log.Warn("effort budget check failed, proceeding with dispatch",
-				slog.Any("error", countErr),
-			)
-		} else if count >= sessionLimit {
-			log.Warn("effort budget exhausted, blocking re-dispatch",
-				slog.String("reason", budgetReasonSession),
-				slog.Int("count", count),
-				slog.Int("max_sessions", sessionLimit),
-				slog.Int("granted_sessions", grantView.Sessions),
-			)
-			blockBudget(budgetReasonSession, count, nil)
+		issue := issueFromRetry(issueID, popped)
+		ruleName := currentDispatchRule(state, issue, params.Dispatch, params.DefaultAgentKind)
+		if params.Dispatch.InEscalationChain(ruleName) {
+			landed, exhausted, moved, countErr := escalateOnBudget(ctx, escalationDeps{
+				state:    state,
+				store:    params.Store,
+				tracker:  params.TrackerAdapter,
+				router:   params.Router,
+				dispatch: params.Dispatch,
+				now:      retryClock(params).UTC(),
+				log:      log,
+			}, issue, func(name string) (sessionSpend, bool, error) {
+				return queryRuleSessionSpend(ctx, params.Store, issueID, name, "", 0, params.MaxSessions, grantView.Sessions)
+			})
+			if countErr != nil {
+				log.Warn("effort budget check failed, proceeding with dispatch",
+					slog.Any("error", countErr),
+				)
+			} else if exhausted {
+				log.Warn("effort budget exhausted, blocking re-dispatch",
+					slog.String("reason", budgetReasonSession),
+					slog.Int("count", landed.count),
+					slog.Int("max_sessions", landed.cap),
+					slog.Int("granted_sessions", grantView.Sessions),
+				)
+				blockBudget(budgetReasonSession, landed.count, nil)
+			} else if moved {
+				noteEscalatedRule(popped, state, params.Dispatch)
+			}
+		} else {
+			count, countErr := params.Store.CountRunHistoryByIssue(ctx, issueID)
+			sessionLimit := storage.EffectiveSessions(params.MaxSessions, grantView.Sessions)
+			if countErr != nil {
+				log.Warn("effort budget check failed, proceeding with dispatch",
+					slog.Any("error", countErr),
+				)
+			} else if count >= sessionLimit {
+				log.Warn("effort budget exhausted, blocking re-dispatch",
+					slog.String("reason", budgetReasonSession),
+					slog.Int("count", count),
+					slog.Int("max_sessions", sessionLimit),
+					slog.Int("granted_sessions", grantView.Sessions),
+				)
+				blockBudget(budgetReasonSession, count, nil)
+			}
 		}
 	}
 
@@ -655,7 +726,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		return
 	}
 
-	if popped.ReactionKind != "" && holdSessionType(popped.ReactionKind, "", "") {
+	if popped.ReactionKind != "" && holdSessionType(popped.ReactionKind, "", "") && !chainMoved {
 		return params.ReleaseHeld
 	}
 
@@ -1095,7 +1166,23 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		jobKind = storage.RefinementJobKind
 	}
 	if popped.ReactionKind == "" && holdSessionType("", jobKind, host) {
-		return
+		if !chainMoved {
+			return
+		}
+		// The type walk records its hop after the selection above was
+		// resolved, so a move dispatches the rule the hop names.
+		agentKind = popped.AgentKind
+		if agentKind == "" {
+			agentKind = params.DefaultAgentKind
+		}
+		templateID = popped.TemplateID
+		ruleName = popped.RuleName
+		if params.ResolveSelection != nil {
+			frozen := DispatchResolution{AgentKind: agentKind, TemplateID: templateID, RuleName: ruleName}
+			selection := params.ResolveSelection(frozen, issue)
+			resumeSessionID = resumeSessionFor(resumeSessionID, frozen, selection)
+			agentKind, templateID, ruleName = selection.AgentKind, selection.TemplateID, selection.RuleName
+		}
 	}
 	DispatchIssue(dispatchCtx, state, issue, &attempt, host, params.MakeWorkerFn(resumeSessionID, host, ruleName, agentKind, templateID, popped.ReactionKind, adapter, attemptSettings))
 	if entry := state.Running[issue.ID]; entry != nil {

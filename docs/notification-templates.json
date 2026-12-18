@@ -494,6 +494,42 @@
       ]
     },
     {
+      "event": "budget.escalated",
+      "values": [
+        {
+          "name": "source_rule",
+          "kind": "string",
+          "description": "The rule whose session budget was exhausted"
+        },
+        {
+          "name": "target_rule",
+          "kind": "string",
+          "description": "The rule the issue moved to"
+        },
+        {
+          "name": "session_type",
+          "kind": "string",
+          "values": [
+            "implementation",
+            "review",
+            "fix"
+          ],
+          "may_be_empty": true,
+          "description": "The session type whose cap was exhausted, empty when the shared session ceiling was exhausted"
+        },
+        {
+          "name": "session_count",
+          "kind": "int",
+          "description": "Sessions recorded under the source rule"
+        },
+        {
+          "name": "session_cap",
+          "kind": "int",
+          "description": "The cap those sessions reached"
+        }
+      ]
+    },
+    {
       "event": "budget.held",
       "values": [
         {

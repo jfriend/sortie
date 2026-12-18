@@ -830,6 +830,9 @@ func (s *Store) ResetHandoffAbsenceSequence(ctx context.Context, issueID string)
 // A filter with a session type counts only rows of that type and compares
 // them with filter.Cap. That comparison does not add session grants, and
 // maxSessions is not consulted. Cap of 0 reports nobody.
+//
+// A filter with RuleName set counts only rows recorded under that rule.
+// The shared ceiling still adds the issue's active session grants.
 func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []string, maxSessions int, filter storage.SessionBudgetFilter) (map[string]int, error) {
 	if len(candidateIDs) == 0 {
 		return map[string]int{}, nil
@@ -841,9 +844,14 @@ func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []s
 	placeholders := strings.Repeat("?,", len(candidateIDs))
 	placeholders = placeholders[:len(placeholders)-1]
 
-	args := make([]any, 0, len(candidateIDs)+1)
+	args := make([]any, 0, len(candidateIDs)+2)
 	for _, id := range candidateIDs {
 		args = append(args, id)
+	}
+	ruleClause := ""
+	if filter.RuleName != nil {
+		ruleClause = " AND run_history.rule_name = ?"
+		args = append(args, *filter.RuleName)
 	}
 	args = append(args, maxSessions)
 
@@ -851,10 +859,10 @@ func (s *Store) QueryBudgetExhaustedIssues(ctx context.Context, candidateIDs []s
 		`SELECT run_history.issue_id, `+sessionBudgetCount+`
 		FROM run_history
 		`+sessionGrantJoin+`
-		WHERE run_history.issue_id IN (%s)
+		WHERE run_history.issue_id IN (%s)%s
 		GROUP BY run_history.issue_id
 		HAVING `+sessionBudgetCount+` >= `+sessionGrantCeiling,
-		placeholders,
+		placeholders, ruleClause,
 	)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -888,21 +896,27 @@ func (s *Store) queryTypedBudgetExhausted(ctx context.Context, candidateIDs []st
 	placeholders := strings.Repeat("?,", len(candidateIDs))
 	placeholders = placeholders[:len(placeholders)-1]
 
-	args := make([]any, 0, len(candidateIDs)+2)
+	args := make([]any, 0, len(candidateIDs)+3)
 	for _, id := range candidateIDs {
 		args = append(args, id)
 	}
-	args = append(args, filter.Type, filter.Cap)
+	args = append(args, filter.Type)
+	ruleClause := ""
+	if filter.RuleName != nil {
+		ruleClause = " AND rule_name = ?"
+		args = append(args, *filter.RuleName)
+	}
+	args = append(args, filter.Cap)
 
 	query := fmt.Sprintf( //nolint:gosec // placeholders is "?,?,..." built from len(candidateIDs); no user data in format string
 		`SELECT issue_id, COUNT(*)
 		FROM run_history
 		WHERE issue_id IN (%s)
 		  AND `+sessionBudgetRow+`
-		  AND `+sessionTypeExpr+` = ?
+		  AND `+sessionTypeExpr+` = ?%s
 		GROUP BY issue_id
 		HAVING COUNT(*) >= ?`,
-		placeholders,
+		placeholders, ruleClause,
 	)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)

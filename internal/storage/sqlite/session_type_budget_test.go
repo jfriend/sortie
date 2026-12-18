@@ -145,3 +145,64 @@ func TestQueryBudgetExhaustedIssues_ByType(t *testing.T) {
 		t.Errorf("grant changed the typed cap: %v", still)
 	}
 }
+
+func TestQueryBudgetExhaustedIssues_ByRule(t *testing.T) {
+	t.Parallel()
+
+	s := openTestStore(t)
+	migrateOrFatal(t, s)
+
+	for i, rule := range []string{"implement", "implement", "stronger", "implement"} {
+		run := newTestRun(i + 1)
+		run.IssueID = "ISS-RULE"
+		run.RuleName = rule
+		if i == 3 {
+			run.ReactionKind = "review"
+		}
+		appendOrFatal(t, s, run)
+	}
+	other := newTestRun(5)
+	other.IssueID = "ISS-OTHER"
+	other.RuleName = "implement"
+	appendOrFatal(t, s, other)
+
+	ctx := context.Background()
+	implement := "implement"
+	got, err := s.QueryBudgetExhaustedIssues(ctx, []string{"ISS-RULE", "ISS-OTHER"}, 2, storage.SessionBudgetFilter{RuleName: &implement})
+	if err != nil {
+		t.Fatalf("QueryBudgetExhaustedIssues: %v", err)
+	}
+	if got["ISS-RULE"] != 3 || len(got) != 1 {
+		t.Errorf("per-rule exhausted = %v, want only ISS-RULE at 3", got)
+	}
+
+	review := storage.SessionBudgetFilter{Type: storage.SessionTypeReview, Cap: 1, RuleName: &implement}
+	typed, err := s.QueryBudgetExhaustedIssues(ctx, []string{"ISS-RULE"}, 99, review)
+	if err != nil {
+		t.Fatalf("typed per-rule query: %v", err)
+	}
+	if typed["ISS-RULE"] != 1 {
+		t.Errorf("typed per-rule = %v, want ISS-RULE at 1", typed)
+	}
+
+	if _, err := s.InsertBudgetGrant(ctx, storage.BudgetGrant{
+		IssueID: "ISS-RULE", Identifier: "MT-9", Kind: storage.BudgetGrantSessions,
+		Amount: 2, Reason: "more", ApprovedBy: "alice", GrantedBy: "supervisor", CreatedAt: time.Now().UTC(), Source: storage.BudgetGrantSourceCLI,
+	}); err != nil {
+		t.Fatalf("InsertBudgetGrant: %v", err)
+	}
+	raised, err := s.QueryBudgetExhaustedIssues(ctx, []string{"ISS-RULE"}, 2, storage.SessionBudgetFilter{RuleName: &implement})
+	if err != nil {
+		t.Fatalf("per-rule query after grant: %v", err)
+	}
+	if _, ok := raised["ISS-RULE"]; ok {
+		t.Errorf("grant did not raise the per-rule ceiling: %v", raised)
+	}
+	typedAfter, err := s.QueryBudgetExhaustedIssues(ctx, []string{"ISS-RULE"}, 99, review)
+	if err != nil {
+		t.Fatalf("typed per-rule query after grant: %v", err)
+	}
+	if typedAfter["ISS-RULE"] != 1 {
+		t.Errorf("grant changed the typed per-rule cap: %v", typedAfter)
+	}
+}

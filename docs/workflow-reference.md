@@ -1158,13 +1158,14 @@ dispatch:
 | `rules` | list of rule objects | No | _(none)_ | Dispatch rules. A rule with `stage` is selected by its label first; the other rules are evaluated in YAML order and the first match wins. |
 | `default` | map | No | _(none)_ | Fallback selection when no rule matches. Keys: `agent`, `template`. |
 
-Each rule in `dispatch.rules` is a map with the following keys. A rule must carry at least one of `match`, `stage`, `agent`, `template`, or a settings block; `next`, `max_in_flight_issues`, and `max_open_prs` alone do not count. A key that names a registered agent kind is the rule's settings block; any other key is unrecognized and fails the load.
+Each rule in `dispatch.rules` is a map with the following keys. A rule must carry at least one of `match`, `stage`, `agent`, `template`, a settings block, or `on_exhausted`; `next`, `max_in_flight_issues`, and `max_open_prs` alone do not count. A rule that carries only a `name`, and that some other rule names with `on_exhausted.escalate_to`, is accepted and is selected only by that escalation. A key that names a registered agent kind is the rule's settings block; any other key is unrecognized and fails the load.
 
 | Field | Type | Required | Default | Description |
 | ----- | ---- | -------- | ------- | ----------- |
-| `name` | string | With a settings block, `stage`, `next`, or a work-in-progress limit | _(absent)_ | Operator-supplied identifier used in logs, in run history, and to find the rule again after a reload. Must match `^[a-z][a-z0-9_-]*$` when present, and must not be `default`, the name run history and statistics give the `dispatch.default` selection, when the rule carries a settings block. Names are unique. |
+| `name` | string | With a settings block, `stage`, `next`, `on_exhausted`, or a work-in-progress limit | _(absent)_ | Operator-supplied identifier used in logs, in run history, and to find the rule again after a reload. Must match `^[a-z][a-z0-9_-]*$` when present, and must not be `default`, the name run history and statistics give the `dispatch.default` selection, when the rule carries a settings block. Names are unique. A rule must have a `name` to be named by `on_exhausted.escalate_to`. |
 | `stage` | string | No | _(absent)_ | Label that selects this rule. An issue that carries the label runs on the rule wherever it sits in the list. Compared case-insensitively against the adapter-normalized label set; no glob characters and no `$VAR` resolution. A rule with `stage` cannot carry `match` and must have a `name`. See [Stage labels](#stage-labels). |
 | `next` | string | No | _(absent)_ | Name of the rule a successful run advances the issue to. The named rule must exist, must differ from this rule, and must carry `stage`. The rule that carries `next` must have a `name` and may be any rule, with or without `stage`. See [Stage chains](#stage-chains). |
+| `on_exhausted` | map | No | _(absent)_ | What to do when this rule's own session budget is exhausted. The only key is `escalate_to`, the `name` of another rule. See [Budget escalation](#budget-escalation). |
 | `match` | map | No | _(absent)_ | Predicate block. On a rule without `stage`, an absent or empty block matches every issue (catch-all). |
 | `agent` | string | No | _(fallback)_ | Agent adapter kind for matching issues. Falls through to `dispatch.default.agent`, then to `agent.kind`. |
 | `template` | string | No | _(fallback)_ | Prompt template path (relative to `WORKFLOW.md` directory). Falls through to `dispatch.default.template`, then to the Markdown body. |
@@ -1307,7 +1308,27 @@ Each reset logs `stage hop count reset` with the `trigger`. Moving a stage label
 
 **The `stage` object.** Every prompt render carries `stage` with `stage.current`, `stage.previous`, and `stage.previous_outcome`, so a template can tell what the earlier stage was and read what it left in the workspace. See [Section 5.2](#52-template-input-variables).
 
-**Validation.** `sortie validate`, startup, reload, and the check before each tick reject a `next` that is not a rule name, names no rule, names its own rule, names a rule without `stage`, or forms a cycle; a `next` on a rule without a `name`; `next` without `tracker.handoff_state`; and a `dispatch.max_consecutive_hops` that is not an integer, is not positive, or is below the longest chain's hops. When `agent.max_sessions` is above `0` and below the number of runs the longest chain needs, an advisory warns that an issue on the chain exhausts its session budget before the chain ends. The checks are listed in [Section 8](#8-dispatch-preflight-validation) and the errors in [Section 9.2](#92-configuration-errors).
+**Validation.** `sortie validate`, startup, reload, and the check before each tick reject a `next` that is not a rule name, names no rule, names its own rule, names a rule without `stage`, or forms a cycle; a `next` on a rule without a `name`; `next` without `tracker.handoff_state`; an `on_exhausted.escalate_to` that is not a rule name, names no rule, names its own rule, or forms a cycle, including a cycle that also follows `next`; an `on_exhausted` block on a rule without a `name`; and a `dispatch.max_consecutive_hops` that is not an integer, is not positive, or is below the longest stage chain's hops. The hop ceiling's minimum counts `next` links only. When `agent.max_sessions` is above `0` and below the number of runs the longest stage chain needs, an advisory warns that an issue on the chain exhausts its session budget before the chain ends. Stage chains share one issue-wide session budget. The checks are listed in [Section 8](#8-dispatch-preflight-validation) and the errors in [Section 9.2](#92-configuration-errors).
+
+#### Budget escalation
+
+`dispatch.rules[].on_exhausted.escalate_to` names the rule an issue moves to when the sessions recorded under the current rule reach that rule's session budget. The budget is `agent.max_sessions` plus the issue's active session grants, and any `agent.max_sessions_by_type` cap that is in force. Each rule in the chain counts only the `run_history` rows whose `rule_name` is that rule. A workflow with no `on_exhausted` block keeps one issue-wide count, and a stage chain still shares that count.
+
+```yaml
+dispatch:
+  rules:
+    - name: implement
+      match:
+        labels: ["bug"]
+      on_exhausted:
+        escalate_to: implement-stronger
+    - name: implement-stronger
+      agent: codex
+```
+
+When `implement` has spent its budget, Sortie records a hop whose outcome is `exhausted`, releases the issue's claim, queued retry, and pending reactions, and the next dispatch runs `implement-stronger` under that rule's own budget. A target that carries `stage` is labeled the way a stage hop labels its target, and Sortie waits for the label the same way. A target with no stage label is selected immediately. The same `dispatch.max_consecutive_hops` ceiling bounds these hops together with stage hops. A hop the ceiling refuses is not made, and the rule the walk stopped on takes the ordinary hold: the exhausted-issue set for the shared ceiling, or the per-type block for a type cap. The last rule of a chain, the one with no `escalate_to`, takes that same hold when its own budget is spent. Token and money ceilings stay issue-wide.
+
+Sortie logs `rule escalated on session budget` when the hop is made and `rule escalation not made` with `reason` `ceiling` or `add_failed` when it is not. It sends `budget.escalated` to the notification entries that list it. The event names the source rule, the target rule, the session type when a per-type cap fired, and the count and cap. `stage.previous_outcome` on the next run is `exhausted`.
 
 #### Matching semantics
 
@@ -1663,6 +1684,7 @@ The catalog is closed. Validation accepts exactly these names and rejects any ot
 | `escalation.ci_failure`, `escalation.review_comments`, `escalation.bot_review`, `escalation.merge_conflicts`, `escalation.auto_merge`, `escalation.merge_completion` | The matching reaction ([Section 2.9](#29-reactions--reaction-based-feedback-loops)) hands its subject to a person, under any `escalation` value. | `warning` |
 | `auto_merge.merged` | The auto-merge reaction merges a pull request, or its merge call finds the pull request already merged. | `info` |
 | `budget.held` | An issue is held out of dispatch by `agent.max_sessions`, `agent.max_tokens`, or `agent.max_cost_usd`. | `warning` |
+| `budget.escalated` | An issue moved to another dispatch rule because the source rule's session budget was exhausted ([Budget escalation](#budget-escalation)). | `info` |
 | `stage.advanced` | A stage hop is made: the issue moves to the next stage, even when removing an old stage label failed ([Stage chains](#stage-chains)). | `info` |
 | `stage.not_advanced` | A stage hop is due and not made, because the label add failed or the hop ceiling is reached. The event carries the reason, `failed` or `ceiling`. | `warning` |
 | `agent.message` | The agent calls `notify_operator`. | Set by the agent. |
@@ -3214,7 +3236,7 @@ Each row of `retrying`, and the `retry` object of the per-issue response, carrie
 | `agent_kind`          | string or absent  | The agent kind of the run the retry follows. Omitted when empty. |
 | `configured_model`    | string or absent  | The `model` the resolved settings block of the run the retry follows carries. Omitted when empty. Sortie stores it with the retry and restores it at startup. |
 | `dispatched_at`       | string or `null`  | When Sortie dispatched the first run of the pass the retry belongs to, in UTC, as a running row's `dispatched_at` describes it. Always present. `null` when the retry was restored from a record that predates it and run history holds no run to date it from. |
-| `stage_lineage`       | object or `null`  | Always present. `null` unless a stage hop reached the run the retry follows, which includes a chain's first stage. Otherwise an object with `chain_id` (the run's stage chain), `previous` (the rule whose hop reached the run), and `previous_outcome` (`succeeded` or `no_change`), each omitted when empty. |
+| `stage_lineage`       | object or `null`  | Always present. `null` unless a stage hop reached the run the retry follows, which includes a chain's first stage. Otherwise an object with `chain_id` (the run's stage chain), `previous` (the rule whose hop reached the run), and `previous_outcome` (`succeeded`, `no_change`, or `exhausted`), each omitted when empty. |
 | `stage_position`      | object or `null`  | Always present. Where the retry's rule stands on its stage chain, under the rules of a running row's `stage_position`. |
 | `paused`              | boolean           | Always present. `true` when the retry was last put back because its issue's state does not permit dispatching it, which is when `error` is `reaction retry paused by an open blocking issue` or `reaction retry paused by issue state`. |
 
@@ -3573,7 +3595,7 @@ A session whose `usage_arrival` is `none` contributes nothing to the token total
 
 **Workflow shape (`config`):**
 
-`config` describes the workflow in effect, so a client draws the rules, stages, and reactions the workflow has and assumes none it lacks. It reports the configuration promoted at the last successful load, kept when a reload fails. A setting whose change needs a restart reports what the process applies: every reaction except `ci_failure` is the one built at startup, and `tracker.kind` and `tracker.project` are the ones the tracker adapter was built with. So `config` names no reaction a reload added, keeps naming one a reload removed, and keeps the tracker kind and project of startup, until the restart that applies the edit. A member reports the WORKFLOW.md key of its name; the derived members are `selected_by`, `agent_kind`, `usage_arrival`, `chains`, `hop_ceiling`, and `complete`. A member whose setting imposes no ceiling is `null`, present and never `0`. An optional string is omitted when unset, and a list member is `[]` when empty.
+`config` describes the workflow in effect, so a client draws the rules, stages, and reactions the workflow has and assumes none it lacks. It reports the configuration promoted at the last successful load, kept when a reload fails. A setting whose change needs a restart reports what the process applies: every reaction except `ci_failure` is the one built at startup, and `tracker.kind` and `tracker.project` are the ones the tracker adapter was built with. So `config` names no reaction a reload added, keeps naming one a reload removed, and keeps the tracker kind and project of startup, until the restart that applies the edit. A member reports the WORKFLOW.md key of its name; the derived members are `selected_by`, `agent_kind`, `usage_arrival`, `chains`, `hop_ceiling`, and `complete`. `escalate_to` reports `on_exhausted.escalate_to`. A member whose setting imposes no ceiling is `null`, present and never `0`. An optional string is omitted when unset, and a list member is `[]` when empty.
 
 | Field | Type | Description |
 | ----- | ---- | ----------- |
@@ -3600,7 +3622,8 @@ A session whose `usage_arrival` is `none` contributes nothing to the token total
 | `worker.max_concurrent_agents_per_host` | integer or `null` | The per-host cap when hosts are configured and the cap is positive. `null` otherwise. |
 | `dispatch.rules` | array of objects | The dispatch rules in configuration order, which is the order match rules are tried; a rule selected by its stage label is chosen ahead of them. `[]` when there are none. |
 | `dispatch.rules[].name` | string or absent | The rule's name. Omitted when it has none. |
-| `dispatch.rules[].selected_by` | string | `stage` for a rule that carries a stage label, `catch_all` for a rule with no `match` block, and `match` otherwise. |
+| `dispatch.rules[].selected_by` | string | `stage` for a rule that carries a stage label, `escalation` for a rule that exists only so another rule can escalate to it, `catch_all` for a rule with no `match` block, and `match` otherwise. |
+| `dispatch.rules[].escalate_to` | string or absent | The rule named by `on_exhausted.escalate_to`. Omitted when the rule has none. |
 | `dispatch.rules[].stage` | string or absent | The stage label as written. Present only when `selected_by` is `stage`. |
 | `dispatch.rules[].match` | object or absent | Present exactly when `selected_by` is `match`. Holds each non-empty key of the rule's `match` block: `labels`, `issue_type`, `title`, `identifier`, and `assignee` as lists in the order written, and `priority` as `{"op": "<op>", "value": n}` for `eq`, `lt`, `lte`, `gt`, and `gte`, or `{"op": "in", "values": [...]}` for `in`. |
 | `dispatch.rules[].next` | string or absent | The rule that follows this one. Omitted when the rule has none. |
@@ -4095,7 +4118,7 @@ The response is ordered by descending `run_id`, the order Sortie recorded the ru
 | `model_usage`            | array              | The run's spend split by model, one element per model the run spent tokens on, ordered by `model`. Always present, never `null`. `[]` when the run recorded no per-model spend: an unmeasured run, a run that spent nothing, and a run recorded before per-model spend was kept that no start has priced yet. The members of an element are below. |
 | `skills`                 | array or absent    | Every skill call of the run, in completion order, repeats included and with no limit. Each element holds `skill`, the skill name, and `tool_error` as `true` when the call failed; a failed call loaded no skill. Omitted when the run made no skill call, when its agent reports none, and for a run recorded before the list was kept. The list stays complete when the run's oldest events are no longer kept. |
 | `chain_id`               | string or absent   | The stage chain identifier of the run. Omitted when empty. |
-| `stage_previous`, `stage_previous_outcome` | string or absent | The rule whose hop led to the run's dispatch and that hop's outcome, `succeeded` or `no_change`. Omitted when empty. |
+| `stage_previous`, `stage_previous_outcome` | string or absent | The rule whose hop led to the run's dispatch and that hop's outcome, `succeeded`, `no_change`, or `exhausted`. Omitted when empty. |
 | `stage_target`, `stage_result` | string or absent | The rule the run's exit targeted with a hop decision and its result: `advanced`, `partial`, `failed`, or `ceiling`. Omitted when the run reached no decision. A read taken just after the run completes can precede the decision, and the next read carries it. |
 | `self_review`            | object or `null`   | `null` when the run carries no self-review record. Otherwise `final_verdict` (`none` when the run recorded an empty verdict, masked like `issue_title`), `total_iterations`, and `cap_reached`. |
 | `origin_recorded`        | boolean            | `false` for a run recorded before the origin keys below existed. Every origin key is then `null`. |
@@ -5642,7 +5665,7 @@ Present on every render, first turn and continuation turns alike, and never nil,
 | ------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `.stage.current`         | string | Name of the rule this dispatch runs, when that rule carries `stage`. Empty for a rule without `stage`, for `dispatch.default`, and when no rule applies. It is read from the configuration in force at each dispatch. |
 | `.stage.previous`        | string | Name of the rule whose hop led to this dispatch. Filled when the dispatch selects the target of the issue's latest hop and the hop count has not reset since; empty otherwise.   |
-| `.stage.previous_outcome` | string | `succeeded`, or `no_change` when the previous stage's run declared that nothing needed changing. Empty when `.stage.previous` is empty.                                         |
+| `.stage.previous_outcome` | string | `succeeded`, `no_change` when the previous stage's run declared that nothing needed changing, or `exhausted` when the previous rule's session budget moved the issue here. Empty when `.stage.previous` is empty. |
 
 A retry or reaction continuation that keeps its rule renders the `previous` pair its dispatch had, also after a restart. See [Stage chains](#stage-chains) and [Freeze-on-dispatch](#freeze-on-dispatch).
 
@@ -6498,6 +6521,15 @@ These errors are raised during typed config construction from the parsed front m
 | `config: dispatch.rules[<i>].next: next names the rule that carries it` | A rule names itself. | Name the rule that follows it. |
 | `config: dispatch.rules[<i>].next: next "<value>" names a rule without a stage label; the rule a next names must carry stage` | The rule `next` names has no `stage`. | Add `stage` to the named rule. |
 | `config: dispatch.rules[<s>].next: next links form a cycle: <a> -> <b> -> <a>` | Following `next` leads back to a rule already on the path. `<s>` is the first rule of the loop in list order, and the path starts at it. | Remove one `next` of the loop. |
+| `config: dispatch.rules[<i>].on_exhausted: expected a map, got <shape>` | The `on_exhausted` value is not a map. `<shape>` includes `no value` for a bare `on_exhausted:` line. | Write a map with `escalate_to`, or remove the key. |
+| `config: dispatch.rules[<i>].on_exhausted.<key>: unknown key` | The block holds a key other than `escalate_to`. | Remove the key. |
+| `config: dispatch.rules[<i>].on_exhausted.escalate_to: expected a rule name, got <shape>` | The value is not text. | Write the name of a rule as text. |
+| `config: dispatch.rules[<i>].on_exhausted.escalate_to: needs a rule name` | The value is absent, null, empty, or only white space. | Write the name of a rule, or remove `on_exhausted`. |
+| `config: dispatch.rules[<i>]: a rule that carries on_exhausted must have a name` | A rule carries `on_exhausted` and no `name`. | Give the rule a `name`. |
+| `config: dispatch.rules[<i>].on_exhausted.escalate_to: escalate_to "<value>" names no dispatch rule` | No rule has the name `<value>`. A rule without a `name` cannot be a target. | Write the `name` of a rule in `dispatch.rules`. |
+| `config: dispatch.rules[<i>].on_exhausted.escalate_to: escalate_to names the rule that carries it` | A rule names itself. | Name another rule. |
+| `config: dispatch.rules[<s>].on_exhausted.escalate_to: escalate_to links form a cycle: <a> -> <b> -> <a>` | Following `escalate_to` leads back to a rule already on the path. `<s>` is the lowest-index rule of the loop that carries an `escalate_to` edge of the loop, and the path starts at it. | Remove one `escalate_to` of the loop. |
+| `config: dispatch.rules[<s>].on_exhausted.escalate_to: escalate_to and next links form a cycle: <a> -> <b> -> <a>` | The loop follows both `escalate_to` and `next`. The field and the start of the path are chosen as for an `escalate_to` cycle. | Remove one link of the loop. |
 | `config: dispatch.max_consecutive_hops: invalid integer value: <val>` | Non-integer value. | Use a plain integer, or remove the key for the default. |
 | `config: dispatch.max_consecutive_hops: must be greater than 0` | `0` or a negative value. | Use a positive integer, or remove the key for the default. |
 | `config: dispatch.max_consecutive_hops: must be at least <n>, the number of hops in the longest stage chain (<path>)` | The value is below the hops of the longest chain, `<path>`. | Raise the value to at least `<n>`, or shorten the chain. |

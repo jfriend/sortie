@@ -79,18 +79,19 @@ type HopRoute struct {
 
 // ResolveRule selects the dispatch agent kind, template ID, and rule
 // name for an issue against a [config.DispatchConfig]. The target of the
-// issue's latest hop is selected first while the issue carries the stage
-// label that hop added and a rule of that name exists. Otherwise a rule
-// whose stage label the issue carries is selected, the most downstream one
-// along next links when the issue carries several, the one lowest in the
-// list among equals. Otherwise the rules without a stage label are tried
-// in order. It is pure: no I/O, no logging, no time dependence, no
-// goroutine. defaultAgentKind is the workflow-wide agent kind (typically
-// cfg.Agent.Kind); defaultTemplateID is the body-template sentinel
-// (typically the empty string). The same inputs always produce the same
-// output.
+// issue's latest hop is selected first while a rule of that name exists
+// and either the hop added no stage label or the issue carries the label
+// it added. Otherwise a rule whose stage label the issue carries is
+// selected, the most downstream one along next links when the issue
+// carries several, the one lowest in the list among equals. Otherwise the
+// rules without a stage label are tried in order, skipping a rule that
+// exists only as an escalation target. It is pure: no I/O, no logging, no
+// time dependence, no goroutine. defaultAgentKind is the workflow-wide
+// agent kind (typically cfg.Agent.Kind); defaultTemplateID is the
+// body-template sentinel (typically the empty string). The same inputs
+// always produce the same output.
 func ResolveRule(issue domain.Issue, dispatch config.DispatchConfig, hop HopRoute, defaultAgentKind, defaultTemplateID string) DispatchResolution {
-	if hop.TargetRule != "" && carriesLabel(issue.Labels, hop.TargetLabel) {
+	if hop.TargetRule != "" && (hop.TargetLabel == "" || carriesLabel(issue.Labels, hop.TargetLabel)) {
 		if rule, ok := dispatch.RuleByName(hop.TargetRule); ok {
 			return ruleResolution(rule, dispatch, defaultAgentKind, defaultTemplateID)
 		}
@@ -101,7 +102,7 @@ func ResolveRule(issue domain.Issue, dispatch config.DispatchConfig, hop HopRout
 	}
 
 	for _, rule := range dispatch.Rules {
-		if rule.Stage != "" {
+		if rule.Stage != "" || rule.EscalationOnly {
 			continue
 		}
 		if !rule.IsCatchAll && !matchRule(rule.Match, issue) {

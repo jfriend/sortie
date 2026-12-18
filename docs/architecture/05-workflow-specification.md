@@ -233,6 +233,7 @@ Fields:
   - A type at its cap is not dispatched. The other types still are. The hold is not the exhausted-issue set, posts no budget-hold comment, and does not consume `reactions.<kind>.max_retries` or `max_continuation_turns`. Those limits stay authoritative for their own reactions.
   - A session grant raises `max_sessions` only. It does not raise a per-type cap, including a type that falls back to `max_sessions`.
   - When the implementation cap is positive and smaller than the longest stage chain, the load path emits the advisory `dispatch.next.max_sessions_by_type` in addition to the `max_sessions` advisory.
+  - A rule that carries `on_exhausted.escalate_to`, and a rule some other rule escalates to, counts only the sessions recorded under its own `rule_name`. Every other rule keeps the issue-wide count, and a stage chain still shares that count. The per-rule count uses the same ceilings, including active session grants on the shared ceiling and not on a per-type cap.
 - `max_tokens` (integer)
   - Default: `0` (unlimited; no token budget enforced).
   - Cumulative per-issue token ceiling, counted in uncached tokens: a run's `total_tokens` less its `cache_read_tokens`, floored at zero, with cache writes counted (Section 13.5). Prompt-cache reads never count toward the ceiling. The orchestrator sums the uncached tokens of the issue's completed `run_history` entries, adds the running session's own uncached tokens, and stops re-dispatching once the sum reaches `max_tokens`.
@@ -579,6 +580,12 @@ Two guards bound a chain. At load, `next` MUST name an existing rule other than 
 
 Prompt templates see the chain through the `stage` object (Section 5.4).
 
+**Budget escalation**
+
+`dispatch.rules[].on_exhausted.escalate_to` names another rule by `name`. When the current rule's own session budget is exhausted, the orchestrator moves the issue to that rule instead of holding it, using the same hop record, hop ceiling, label add and removal, and runtime-state release as a stage hop. The recorded outcome is `exhausted`. A target with a stage label is waited on the same way a stage hop waits. A target with no stage label is selected on the next resolution without a wait. The walk repeats while the rule it landed on is exhausted and names a further rule, and stops when that rule names none, when the hop ceiling refuses the next hop, or when adding the target's stage label fails. The rule the walk stops on takes the ordinary hold: the exhausted-issue set when the shared ceiling fired, or the per-type block when a type cap fired. Token and money ceilings stay issue-wide and are not a reason to escalate.
+
+The load path rejects an `escalate_to` that names no rule, names its own rule, or forms a cycle, including a cycle that also follows `next`. A rule must have a `name` to carry `on_exhausted` and to be a target. The hop ceiling's load-time minimum still counts `next` links only. A named rule with no selection of its own is accepted when another rule escalates to it, and ordered evaluation skips it.
+
 ```yaml
 dispatch:
   max_consecutive_hops: 10
@@ -725,6 +732,7 @@ notifications:
 | `escalation.ci_failure`, `escalation.review_comments`, `escalation.bot_review`, `escalation.merge_conflicts`, `escalation.auto_merge`, `escalation.merge_completion` | The matching reaction (Section 5.3.8) handed its subject to a person, under any `escalation` value |
 | `auto_merge.merged` | The auto-merge reaction merged a pull request, or its merge call found the pull request already merged |
 | `budget.held` | An issue was held out of dispatch by `agent.max_sessions`, `agent.max_tokens`, or `agent.max_cost_usd` |
+| `budget.escalated` | An issue moved to another dispatch rule because the source rule's session budget was exhausted |
 | `stage.advanced` | A stage hop was made: the issue moved to the next stage, whether or not every old stage label was removed |
 | `stage.not_advanced` | A stage hop was due and not made, because the next stage's label could not be added or the hop ceiling was reached; the event carries the reason |
 | `agent.message` | The agent called `notify_operator` |

@@ -61,6 +61,8 @@ func bodyOf(n domain.Notification) string {
 		return mergeCompletionMissingSHABody(f)
 	case domain.BudgetHeldFacts:
 		return budgetHeldBody(f)
+	case domain.BudgetEscalatedFacts:
+		return budgetEscalatedBody(f)
 	case domain.StageFacts:
 		return stageBody(n.Envelope.EventType, n.Envelope.Stage)
 	default:

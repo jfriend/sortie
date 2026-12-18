@@ -135,6 +135,16 @@ type MergeCompletionMissingSHAFacts struct {
 // content is the envelope's Stage.
 type StageFacts struct{}
 
+// BudgetEscalatedFacts is the content of budget.escalated: the rule whose
+// session budget was exhausted and the rule the issue moved to.
+type BudgetEscalatedFacts struct {
+	SourceRule  string
+	TargetRule  string
+	SessionType string
+	Count       int
+	Cap         int
+}
+
 // BudgetHeldFacts carries the budget-hold entry's reported fields under
 // their entry names and types.
 type BudgetHeldFacts struct {
@@ -183,4 +193,5 @@ func (AutoMergedFacts) messageFacts()                {}
 func (MergeCompletionFacts) messageFacts()           {}
 func (MergeCompletionMissingSHAFacts) messageFacts() {}
 func (StageFacts) messageFacts()                     {}
+func (BudgetEscalatedFacts) messageFacts()           {}
 func (BudgetHeldFacts) messageFacts()                {}

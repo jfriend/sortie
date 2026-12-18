@@ -968,6 +968,7 @@ export interface ShapeRule {
   stage?: string;
   match?: ShapeMatch;
   next?: string;
+  escalate_to?: string;
   agent_kind: string;
   usage_arrival: string;
   max_in_flight_issues?: number;
