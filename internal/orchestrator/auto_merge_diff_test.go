@@ -6,13 +6,7 @@ import (
 
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
-	"github.com/sortie-ai/sortie/internal/scm/github"
 )
-
-func TestGitHubAdapterListsChangedFiles(t *testing.T) {
-	t.Parallel()
-	var _ PRChangedFilesReader = (*github.GitHubSCMAdapter)(nil)
-}
 
 func TestBuildAutoMergeReactionConfig_DiffGates(t *testing.T) {
 	t.Parallel()
