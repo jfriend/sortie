@@ -186,6 +186,12 @@ func TestApplySessionOptions(t *testing.T) {
 	ordered := mode + "," + modelOption("vendor/model-a") + "," + offers
 	orderedResults := map[string]string{"mode": configOptions(orderedList("vendor/model-a")), "model": configOptions(orderedList(chosen))}
 	reviewer := selectOptionJSON("agent", "_runtime", "reviewer", "default", "reviewer")
+	const pairDefault = `["gateway","deepseek/deepseek-v4-flash"]`
+	const pairValue = `["gateway","deepseek/deepseek-v4.1-flash-1214"]`
+	const pairChosen = "gateway/deepseek/deepseek-v4.1-flash-1214"
+	pairOption := func(current string) string {
+		return selectOptionJSON("model", "model", current, pairDefault, pairValue)
+	}
 	noModelOption := logRecord(slog.LevelWarn, "model not applied by the agent", "model", chosen, "reason", "no_option")
 	tests := []struct {
 		name, options, effort, setResult, model string
@@ -230,6 +236,12 @@ func TestApplySessionOptions(t *testing.T) {
 		{name: "a model answer with no option list fails the start when the model was already current", options: modelOption(chosen), model: chosen, setResult: "{}", wantSet: "model=" + chosen, wantKind: domain.ErrResponseError, wantInMessage: []string{strconv.Quote(chosen), "lists no current model"}},
 		{name: "a model answer that omits the model option fails the start", options: modelOption("vendor/model-a"), model: chosen, setResult: configOptions(mode), wantSet: "model=" + chosen, wantKind: domain.ErrResponseError, wantInMessage: []string{strconv.Quote(chosen), "lists no current model"}},
 		{name: "a session listing no model option starts and warns once", options: mode, model: chosen, want: []agenttest.LogSpyEntry{noModelOption}},
+		{name: "a provider/model is sent as the offered JSON pair it names and confirmed", options: pairOption(pairDefault), model: pairChosen, setResult: configOptions(pairOption(pairValue)), wantSet: "model=" + pairValue},
+		{name: "a continued session sends a provider/model as the offered JSON pair it names", options: pairOption(pairDefault), model: pairChosen, setResult: configOptions(pairOption(pairValue)), continued: true, wantSet: "model=" + pairValue},
+		{name: "a verbatim offered model wins over a JSON pair naming the same model", options: selectOptionJSON("model", "model", pairDefault, pairDefault, pairChosen, pairValue), model: pairChosen, setResult: configOptions(selectOptionJSON("model", "model", pairChosen, pairDefault, pairChosen, pairValue)), wantSet: "model=" + pairChosen},
+		{name: "a provider/model no offered JSON pair names fails the start and sends nothing", options: pairOption(pairDefault), model: "gateway/deepseek/other", wantKind: domain.ErrResponseError, wantInMessage: []string{strconv.Quote("gateway/deepseek/other"), pairValue}},
+		{name: "a JSON pair answer listing another current value fails the start and names the configured model", options: pairOption(pairDefault), model: pairChosen, setResult: configOptions(pairOption(pairDefault)), wantSet: "model=" + pairValue, wantKind: domain.ErrResponseError, wantInMessage: []string{strconv.Quote(pairChosen), strconv.Quote(pairDefault)}},
+		{name: "a JSON pair answer with no option list fails the start", options: pairOption(pairDefault), model: pairChosen, setResult: "{}", wantSet: "model=" + pairValue, wantKind: domain.ErrResponseError, wantInMessage: []string{strconv.Quote(pairChosen), "lists no current model"}},
 	}
 
 	for _, tt := range tests {
@@ -323,6 +335,40 @@ func TestValidateConfig(t *testing.T) {
 			}
 			if strings.HasSuffix(tt.wantCheck, "wrong_type") {
 				assertStartRefusalMatches(t, tt.settings, diags[0])
+			}
+		})
+	}
+}
+
+func TestResolveModelOptionValue(t *testing.T) {
+	t.Parallel()
+
+	const pair = `["gateway","deepseek/deepseek-v4.1-flash-1214"]`
+	tests := []struct {
+		name       string
+		configured string
+		offered    []string
+		want       string
+	}{
+		{"a verbatim plain value is kept", "gateway/deepseek/deepseek-v4.1-flash-1214", []string{"gateway/deepseek/deepseek-v4.1-flash-1214", pair}, "gateway/deepseek/deepseek-v4.1-flash-1214"},
+		{"a verbatim JSON pair is kept", pair, []string{pair}, pair},
+		{"a provider/model names the JSON pair whose model contains slashes", "gateway/deepseek/deepseek-v4.1-flash-1214", []string{`["gateway","other"]`, pair}, pair},
+		{"a provider/model names a JSON pair with whitespace", "gateway/model-a", []string{`[ "gateway" , "model-a" ]`}, `[ "gateway" , "model-a" ]`},
+		{"a model without its provider names no pair", "deepseek/deepseek-v4.1-flash-1214", []string{pair}, "deepseek/deepseek-v4.1-flash-1214"},
+		{"an array of three strings names no pair", "gateway/a/b", []string{`["gateway","a","b"]`}, "gateway/a/b"},
+		{"an array with an empty element names no pair", "gateway/", []string{`["gateway",""]`}, "gateway/"},
+		{"an array of non-strings names no pair", "gateway/1", []string{`["gateway",1]`}, "gateway/1"},
+		{"a JSON object names no pair", "gateway/model-a", []string{`{"gateway":"model-a"}`}, "gateway/model-a"},
+		{"an unmatched model is returned unchanged", "nope/x", []string{"vendor/model-a", pair}, "nope/x"},
+		{"no offered values returns the configured model", "gateway/model-a", nil, "gateway/model-a"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := resolveModelOptionValue(tt.configured, tt.offered); got != tt.want {
+				t.Errorf("resolveModelOptionValue(%q, %q) = %q, want %q", tt.configured, tt.offered, got, tt.want)
 			}
 		})
 	}
