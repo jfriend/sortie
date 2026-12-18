@@ -58,7 +58,12 @@ func SessionType(reactionKind, jobKind string) string {
 // including active session grants. A non-empty Type counts only that session
 // type against Cap and does not add grants. Cap of 0 with a non-empty Type
 // is unlimited, so the query reports nobody.
+//
+// RuleName, when non-nil, counts only rows whose rule_name equals the
+// pointed-to name, including the empty name. Nil counts every rule. Grants
+// still apply only when Type is empty.
 type SessionBudgetFilter struct {
-	Type string
-	Cap  int
+	Type     string
+	Cap      int
+	RuleName *string
 }

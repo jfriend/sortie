@@ -2333,16 +2333,41 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 	identifierByID := make(map[string]string, len(sorted))
 	displayIDByID := make(map[string]string, len(sorted))
 	identityByID := make(map[string]IssueIdentity, len(sorted))
+	issueByID := make(map[string]domain.Issue, len(sorted))
 	for i, issue := range sorted {
 		candidateIDs[i] = issue.ID
 		identifierByID[issue.ID] = issue.Identifier
 		displayIDByID[issue.ID] = issue.DisplayID
 		identityByID[issue.ID] = issueIdentityOf(issue)
+		issueByID[issue.ID] = issue
 	}
 
 	prior := o.state.BudgetExhausted
 	fresh := make(map[string]*BudgetExhaustedEntry)
 	now := time.Now().UTC()
+	budgets := o.loadRuleBudgets(ctx, cfg, candidateIDs)
+	if budgets.ok && cfg.Dispatch.HasEscalation() {
+		for _, issue := range sorted {
+			granted := 0
+			if grantErr == nil {
+				granted = grants[issue.ID].Sessions
+			}
+			if _, _, _, err := escalateOnBudget(ctx, escalationDeps{
+				state:    o.state,
+				store:    o.store,
+				tracker:  o.trackerAdapter,
+				router:   o.router,
+				dispatch: cfg.Dispatch,
+				now:      now,
+				log:      o.logger,
+			}, issue, func(ruleName string) (sessionSpend, bool, error) {
+				spend, exhausted := budgets.spend(cfg, ruleName, issue.ID, granted)
+				return spend, exhausted, nil
+			}); err != nil {
+				continue
+			}
+		}
+	}
 
 	// foldedForward tracks IDs carried forward from the prior set by an
 	// axis's query-error branch, so the notice pass can skip them: a hold
@@ -2373,12 +2398,25 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 			}
 		} else {
 			for id, count := range counts {
+				used := count
+				if budgets.ok {
+					if issue, known := issueByID[id]; known {
+						ruleName := currentDispatchRule(o.state, issue, cfg.Dispatch, cfg.Agent.Kind)
+						if cfg.Dispatch.InEscalationChain(ruleName) {
+							perRule, exhausted := budgets.sharedExhausted(ruleName, id)
+							if !exhausted {
+								continue
+							}
+							used = perRule
+						}
+					}
+				}
 				entry := &BudgetExhaustedEntry{
 					Identifier:     identifierByID[id],
 					DisplayID:      displayIDByID[id],
 					IssueIdentity:  identityByID[id],
 					Reason:         budgetReasonSession,
-					UsedSessions:   count,
+					UsedSessions:   used,
 					BudgetSessions: cfg.Agent.MaxSessions,
 					BudgetTokens:   int64(cfg.Agent.MaxTokens),
 					BudgetUSD:      cfg.Agent.MaxCostUSD,
@@ -2574,7 +2612,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 	}
 
 	o.state.BudgetExhausted = fresh
-	o.rebuildSessionTypeBlocked(ctx, cfg, candidateIDs, identifierByID)
+	o.rebuildSessionTypeBlocked(ctx, cfg, sorted, identifierByID, budgets)
 }
 
 // rebuildSessionTypeBlocked replaces SessionTypeBlocked from run_history.
@@ -2582,10 +2620,16 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 // previous set, so a transient read never drops a hold mid-tick. A type
 // entering the set logs once and does not increment the shared
 // budget-exhaustion counter: the hold blocks only that type.
-func (o *Orchestrator) rebuildSessionTypeBlocked(ctx context.Context, cfg config.ServiceConfig, candidateIDs []string, identifierByID map[string]string) {
+func (o *Orchestrator) rebuildSessionTypeBlocked(ctx context.Context, cfg config.ServiceConfig, sorted []domain.Issue, identifierByID map[string]string, budgets ruleBudgetSnapshot) {
 	if !cfg.Agent.TypedSessionCaps() {
 		o.state.SessionTypeBlocked = map[string]map[string]struct{}{}
 		return
+	}
+	candidateIDs := make([]string, len(sorted))
+	issueByID := make(map[string]domain.Issue, len(sorted))
+	for i, issue := range sorted {
+		candidateIDs[i] = issue.ID
+		issueByID[issue.ID] = issue
 	}
 	prior := o.state.SessionTypeBlocked
 	fresh := map[string]map[string]struct{}{}
@@ -2603,6 +2647,12 @@ func (o *Orchestrator) rebuildSessionTypeBlocked(ctx context.Context, cfg config
 			return
 		}
 		for id, count := range counts {
+			if budgets.ok {
+				ruleName := currentDispatchRule(o.state, issueByID[id], cfg.Dispatch, cfg.Agent.Kind)
+				if cfg.Dispatch.InEscalationChain(ruleName) && !budgets.typeExhausted(ruleName, sessionType, id) {
+					continue
+				}
+			}
 			if fresh[id] == nil {
 				fresh[id] = map[string]struct{}{}
 			}

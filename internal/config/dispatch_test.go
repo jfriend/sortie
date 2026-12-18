@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1503,6 +1504,108 @@ func TestBuildDispatchConfig_WIPLimits(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			_, err := BuildDispatchConfig(tt.raw, mkDispatchDir(t), alwaysRegistered, "kind-a")
+			ce := requireConfigError(t, err)
+			if ce.Field != tt.wantField || ce.Message != tt.wantMsg {
+				t.Errorf("BuildDispatchConfig() error = {Field:%q Message:%q}, want {Field:%q Message:%q}", ce.Field, ce.Message, tt.wantField, tt.wantMsg)
+			}
+		})
+	}
+}
+
+func TestBuildDispatchConfig_EscalateLinks(t *testing.T) {
+	t.Parallel()
+
+	named := func(name string, extra ...map[string]any) map[string]any {
+		rule := map[string]any{"name": name, "agent": "kind-a", "match": map[string]any{"labels": []any{name}}}
+		for _, more := range extra {
+			maps.Copy(rule, more)
+		}
+		return rule
+	}
+	escalate := func(name, target string) map[string]any {
+		return named(name, map[string]any{"on_exhausted": map[string]any{"escalate_to": target}})
+	}
+	tests := []struct {
+		name      string
+		raw       map[string]any
+		wantField string
+		wantMsg   string
+		wantTo    []string
+		wantOnly  []bool
+	}{
+		{
+			name:     "chain is accepted",
+			raw:      dispatchRaw("", escalate("implement", "stronger"), map[string]any{"name": "stronger"}),
+			wantTo:   []string{"stronger", ""},
+			wantOnly: []bool{false, true},
+		},
+		{
+			name:     "absent block leaves the rule unchanged",
+			raw:      dispatchRaw("", named("implement")),
+			wantTo:   []string{""},
+			wantOnly: []bool{false},
+		},
+		{
+			name:      "unknown target",
+			raw:       dispatchRaw("", escalate("implement", "ghost")),
+			wantField: "dispatch.rules[0].on_exhausted.escalate_to",
+			wantMsg:   `escalate_to "ghost" names no dispatch rule`,
+		},
+		{
+			name:      "self cycle",
+			raw:       dispatchRaw("", escalate("implement", "implement")),
+			wantField: "dispatch.rules[0].on_exhausted.escalate_to",
+			wantMsg:   "escalate_to names the rule that carries it",
+		},
+		{
+			name:      "two-rule cycle",
+			raw:       dispatchRaw("", escalate("implement", "stronger"), escalate("stronger", "implement")),
+			wantField: "dispatch.rules[0].on_exhausted.escalate_to",
+			wantMsg:   "escalate_to links form a cycle: implement -> stronger -> implement",
+		},
+		{
+			name: "cycle with a next link",
+			raw: dispatchRaw("",
+				map[string]any{"name": "plan", "stage": "plan", "next": "implement"},
+				map[string]any{"name": "implement", "stage": "implement", "on_exhausted": map[string]any{"escalate_to": "plan"}},
+			),
+			wantField: "dispatch.rules[1].on_exhausted.escalate_to",
+			wantMsg:   "escalate_to and next links form a cycle: implement -> plan -> implement",
+		},
+		{
+			name:      "source without a name",
+			raw:       dispatchRaw("", map[string]any{"agent": "kind-a", "on_exhausted": map[string]any{"escalate_to": "stronger"}}, named("stronger")),
+			wantField: "dispatch.rules[0]",
+			wantMsg:   "a rule that carries on_exhausted must have a name",
+		},
+		{
+			name:      "named rule with no selection is still rejected",
+			raw:       dispatchRaw("", map[string]any{"name": "stronger"}),
+			wantField: "dispatch.rules[0]",
+			wantMsg:   "rule must specify at least one of match, stage, agent, template, or a settings block",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := BuildDispatchConfig(tt.raw, mkDispatchDir(t), kindsRegistered("kind-a"), "kind-a")
+			if tt.wantField == "" {
+				if err != nil {
+					t.Fatalf("BuildDispatchConfig() error = %v", err)
+				}
+				var targets []string
+				var only []bool
+				for _, rule := range got.Rules {
+					targets = append(targets, rule.EscalateTo)
+					only = append(only, rule.EscalationOnly)
+				}
+				if !slices.Equal(targets, tt.wantTo) || !slices.Equal(only, tt.wantOnly) {
+					t.Errorf("EscalateTo = %q EscalationOnly = %v, want %q %v", targets, only, tt.wantTo, tt.wantOnly)
+				}
+				return
+			}
 			ce := requireConfigError(t, err)
 			if ce.Field != tt.wantField || ce.Message != tt.wantMsg {
 				t.Errorf("BuildDispatchConfig() error = {Field:%q Message:%q}, want {Field:%q Message:%q}", ce.Field, ce.Message, tt.wantField, tt.wantMsg)

@@ -818,6 +818,20 @@ func descendDispatchRules(warnings []FrontMatterWarning, rulesVal any, defaultKi
 				})
 			}
 		}
+		if exhaustedRaw, exists := ruleMap["on_exhausted"]; exists && exhaustedRaw != nil {
+			if exhausted, ok := exhaustedRaw.(map[string]any); ok {
+				for _, key := range maputil.SortedKeys(exhausted) {
+					if key == "escalate_to" {
+						continue
+					}
+					warnings = append(warnings, FrontMatterWarning{
+						Check:   "unknown_sub_key",
+						Field:   rulePath + ".on_exhausted." + key,
+						Message: fmt.Sprintf("unknown key %q in on_exhausted", key),
+					})
+				}
+			}
+		}
 		matchRaw, exists := ruleMap["match"]
 		if !exists || matchRaw == nil {
 			continue

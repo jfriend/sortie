@@ -401,6 +401,7 @@ The backend packages obey the adapter-family boundary rules: no cross-adapter im
 | `escalation.ci_failure`, `escalation.review_comments`, `escalation.bot_review`, `escalation.merge_conflicts`, `escalation.auto_merge`, `escalation.merge_completion` | the reaction hands its subject to a person, under any `escalation` value | `warning` |
 | `auto_merge.merged` | an auto-merge succeeds | `info` |
 | `budget.held` | an issue enters the held set under a per-issue ceiling | `warning` |
+| `budget.escalated` | an issue moved to another dispatch rule because the source rule's session budget was exhausted | `info` |
 | `stage.advanced` | a hop decision's result is `advanced` or `partial`: the issue moved to the next stage | `info` |
 | `stage.not_advanced` | a hop decision's result is `failed` or `ceiling`: a due move was not made, and `Reason` carries the result | `warning` |
 | `agent.message` | the agent calls `notify_operator` | set by the agent |
@@ -474,7 +475,7 @@ An event's own values never reuse a common name or `run`. `event` holds no close
 | `run.sent_at` | string | The send time |
 | `run.chain_id` | string | The stage chain identifier, empty except on a stage event |
 
-An event no dispatch produced is every escalation event, `auto_merge.merged`, and `budget.held`. The tracker-internal issue id and the notification id are offered to no template. Error text is in the data of no event.
+An event no dispatch produced is every escalation event, `auto_merge.merged`, `budget.held`, and `budget.escalated`. The tracker-internal issue id and the notification id are offered to no template. Error text is in the data of no event.
 
 **Per-event values.** Each row lists the values an event offers beyond the common ones. A case is named where the event has cases.
 
@@ -536,6 +537,9 @@ An event no dispatch produced is every escalation event, `auto_merge.merged`, an
 | | `used_usd_known` | bool | The cost is exact or a lower bound above zero |
 | | `stopped_in_flight` | int | Sessions stopped in flight |
 | | `has_stopped_in_flight` | bool | `stopped_in_flight` is above zero |
+| `budget.escalated` | `source_rule`, `target_rule` | string | The rule whose budget was exhausted and the rule the issue moved to |
+| | `session_type` | string | `implementation`, `review`, or `fix` when that cap fired, empty when the shared session ceiling fired |
+| | `session_count`, `session_cap` | int | Sessions recorded under the source rule, and the cap they reached |
 | `stage.advanced` | `from_stage`, `to_stage` | string | The source and target stage rules |
 | | `hop_count` | int | The hop count |
 | | `stage_reason` | string | Empty |

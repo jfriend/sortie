@@ -176,6 +176,16 @@ The event offers no values beyond the common ones.
 | `strategy` | string | `merge`, `squash`, `rebase` |  | The merge strategy |
 | `sha` | string |  | yes | The merge commit, empty when none was reported |
 
+### `budget.escalated`
+
+| Name | Kind | Values | May be empty | Meaning |
+| --- | --- | --- | --- | --- |
+| `source_rule` | string |  |  | The rule whose session budget was exhausted |
+| `target_rule` | string |  |  | The rule the issue moved to |
+| `session_type` | string | `implementation`, `review`, `fix` | yes | The session type whose cap was exhausted, empty when the shared session ceiling was exhausted |
+| `session_count` | int |  |  | Sessions recorded under the source rule |
+| `session_cap` | int |  |  | The cap those sessions reached |
+
 ### `budget.held`
 
 | Name | Kind | Values | May be empty | Meaning |
