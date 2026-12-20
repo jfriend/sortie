@@ -46,6 +46,7 @@ const (
 	EventEscalationMergeConflicts  EventType = "escalation.merge_conflicts"
 	EventEscalationAutoMerge       EventType = "escalation.auto_merge"
 	EventEscalationMergeCompletion EventType = "escalation.merge_completion"
+	EventEscalationRefinementPark  EventType = "escalation.refinement_park"
 	EventAutoMergeMerged           EventType = "auto_merge.merged"
 	EventBudgetHeld                EventType = "budget.held"
 	EventBudgetEscalated           EventType = "budget.escalated"
@@ -70,6 +71,7 @@ var eventTypes = []EventType{
 	EventEscalationMergeConflicts,
 	EventEscalationAutoMerge,
 	EventEscalationMergeCompletion,
+	EventEscalationRefinementPark,
 	EventAutoMergeMerged,
 	EventBudgetHeld,
 	EventBudgetEscalated,
@@ -111,6 +113,7 @@ func (t EventType) Severity() string {
 		EventEscalationMergeConflicts,
 		EventEscalationAutoMerge,
 		EventEscalationMergeCompletion,
+		EventEscalationRefinementPark,
 		EventBudgetHeld,
 		EventStageNotAdvanced,
 		EventAgentQuestion:

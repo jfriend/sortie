@@ -356,6 +356,16 @@ func TestRouter_Route_Targets(t *testing.T) {
 			event:   domain.EventAgentMessage,
 		},
 		{
+			name:    "refinement park is never posted as a tracker comment",
+			tracker: true,
+			in: route.Inputs{Entries: []config.NotificationBackend{
+				entry(domain.TrackerCommentKind, domain.EventEscalationRefinementPark),
+				entry("webhook", domain.EventEscalationRefinementPark),
+			}},
+			event: domain.EventEscalationRefinementPark,
+			want:  []string{"notifications[1]"},
+		},
+		{
 			name:  "entry receives the events it lists",
 			in:    route.Inputs{Entries: []config.NotificationBackend{entry("webhook", domain.EventSessionFailed)}},
 			event: domain.EventSessionFailed,

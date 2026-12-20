@@ -8,6 +8,58 @@ import (
 	"github.com/sortie-ai/sortie/internal/domain"
 )
 
+func TestRefinementParkBody(t *testing.T) {
+	t.Parallel()
+
+	n := domain.Notification{Envelope: domain.NotificationEnvelope{Identifier: "PROJ-1"}}
+	tests := []struct {
+		name  string
+		facts domain.RefinementParkFacts
+		want  string
+	}{
+		{
+			name: "open question with a URL",
+			facts: domain.RefinementParkFacts{
+				Reason: domain.RefinementParkReasonOpenQuestion, Label: "needs-input",
+				Detail: []string{"which account owns the data"}, IssueURL: "https://tracker.example/PROJ-1",
+			},
+			want: "Readiness refinement parked this issue.\nIssue: PROJ-1\nURL: https://tracker.example/PROJ-1\nLabel: needs-input\nReason: open_question\nDetail:\n- which account owns the data",
+		},
+		{
+			name: "failed pass without a URL",
+			facts: domain.RefinementParkFacts{
+				Reason: domain.RefinementParkReasonFailed, Label: "needs-input",
+				Detail: []string{"The refinement pass failed and will not be run again."},
+			},
+			want: "Readiness refinement parked this issue.\nIssue: PROJ-1\nLabel: needs-input\nReason: failed\nDetail:\n- The refinement pass failed and will not be run again.",
+		},
+		{
+			name: "not ready gaps",
+			facts: domain.RefinementParkFacts{
+				Reason: domain.RefinementParkReasonNotReady, Label: "needs-input",
+				Detail: []string{"acceptance criteria"},
+			},
+			want: "Readiness refinement parked this issue.\nIssue: PROJ-1\nLabel: needs-input\nReason: not_ready\nDetail:\n- acceptance criteria",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := refinementParkBody(n, tt.facts)
+			if got != tt.want {
+				t.Errorf("refinementParkBody() = %q, want %q", got, tt.want)
+			}
+			for _, word := range []string{"refinement", "parked", tt.facts.Label, tt.facts.Reason} {
+				if !strings.Contains(got, word) {
+					t.Errorf("refinementParkBody() = %q, want it to contain %q", got, word)
+				}
+			}
+		})
+	}
+}
+
 func TestStartedBody_IsTheFixedHeadline(t *testing.T) {
 	t.Parallel()
 

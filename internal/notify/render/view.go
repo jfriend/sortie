@@ -160,6 +160,8 @@ func factValues(n domain.Notification) (map[string]any, error) {
 		}, nil
 	case domain.QuestionFacts:
 		return questionValues(f), nil
+	case domain.RefinementParkFacts:
+		return refinementParkValues(f), nil
 	}
 	return nil, fmt.Errorf("the view builder has no values for facts %T", msg.Facts)
 }
@@ -217,6 +219,21 @@ func budgetValues(f domain.BudgetHeldFacts) map[string]any {
 		"used_usd_known":        f.UsedUSD != nil && (usdComplete || *f.UsedUSD > 0),
 		"stopped_in_flight":     stopped,
 		"has_stopped_in_flight": f.StoppedInFlight != nil && *f.StoppedInFlight > 0,
+	}
+}
+
+func refinementParkValues(f domain.RefinementParkFacts) map[string]any {
+	detail := f.Detail
+	if detail == nil {
+		detail = []string{}
+	}
+	return map[string]any{
+		"reason":        f.Reason,
+		"label":         f.Label,
+		"detail":        detail,
+		"has_detail":    len(detail) > 0,
+		"issue_url":     f.IssueURL,
+		"has_issue_url": f.IssueURL != "",
 	}
 }
 

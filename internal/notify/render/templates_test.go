@@ -410,6 +410,8 @@ func TestPublicViewRejectsOperatorOnlyNames(t *testing.T) {
 		{name: "agent title", event: domain.EventAgentMessage, text: `{{.title}}`, operatorOnly: "title"},
 		{name: "agent body", event: domain.EventAgentMessage, text: `{{.body}}`, operatorOnly: "body"},
 		{name: "agent category", event: domain.EventAgentMessage, text: `{{if .category}}{{.category}}{{else}}none{{end}}`, operatorOnly: "category"},
+		{name: "refinement park issue url", event: domain.EventEscalationRefinementPark, text: `{{if .issue_url}}{{.issue_url}}{{else}}none{{end}}`, operatorOnly: "issue_url"},
+		{name: "refinement park has issue url", event: domain.EventEscalationRefinementPark, text: `{{if .has_issue_url}}yes{{else}}no{{end}}`, operatorOnly: "has_issue_url"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -632,7 +634,11 @@ var tplFacts = map[string]domain.MessageFacts{
 	"escalation.auto_merge":                         domain.AutoMergeEscalationFacts{PRNumber: 7, Turns: 2},
 	"escalation.merge_completion/transition_failed": domain.MergeCompletionFacts{Owner: "o", Repo: "r", PRNumber: 7, TargetState: "Done", Attempts: 2},
 	"escalation.merge_completion/missing_sha":       domain.MergeCompletionMissingSHAFacts{Owner: "o", Repo: "r", PRNumber: 7, TargetState: "Done"},
-	"auto_merge.merged":                             domain.AutoMergedFacts{Owner: "o", Repo: "r", PRNumber: 7, Strategy: "squash", SHA: "abc"},
+	"escalation.refinement_park": domain.RefinementParkFacts{
+		Reason: domain.RefinementParkReasonOpenQuestion, Label: "needs-input",
+		Detail: []string{"which account owns the data"}, IssueURL: "https://tracker.example/PROJ-1",
+	},
+	"auto_merge.merged": domain.AutoMergedFacts{Owner: "o", Repo: "r", PRNumber: 7, Strategy: "squash", SHA: "abc"},
 	"budget.escalated": domain.BudgetEscalatedFacts{
 		SourceRule: "implement", TargetRule: "implement-stronger", SessionType: "implementation", Count: 3, Cap: 3,
 	},

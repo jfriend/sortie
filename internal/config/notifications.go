@@ -355,6 +355,12 @@ func parseNotificationEvents(field, kind string, entry map[string]any) ([]domain
 				Message: "agent.message cannot be posted as a tracker comment",
 			}
 		}
+		if event == domain.EventEscalationRefinementPark && kind == domain.TrackerCommentKind {
+			return nil, false, &ConfigError{
+				Field:   elemField,
+				Message: "escalation.refinement_park cannot be posted as a tracker comment",
+			}
+		}
 		if slices.Contains(events, event) {
 			return nil, false, &ConfigError{
 				Field:   elemField,

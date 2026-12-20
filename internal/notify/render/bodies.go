@@ -1,6 +1,7 @@
 package render
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -365,6 +366,39 @@ func stageBody(eventType domain.EventType, stage domain.StageTransition) string 
 	}
 	lines = append(lines, "Hop count: "+strconv.Itoa(stage.HopCount), "Chain: "+stage.ChainID)
 	return strings.Join(append([]string{headline}, lines...), "\n")
+}
+
+// refinementParkBody is the text of escalation.refinement_park. It names
+// the park, the label, the reason, the issue, and the detail lines.
+func refinementParkBody(n domain.Notification, f domain.RefinementParkFacts) string {
+	lines := []string{"Readiness refinement parked this issue."}
+	if issue := cmp.Or(n.Envelope.DisplayID, n.Envelope.Identifier); issue != "" {
+		lines = append(lines, "Issue: "+issue)
+	}
+	if f.IssueURL != "" {
+		lines = append(lines, "URL: "+f.IssueURL)
+	}
+	if f.Label != "" {
+		lines = append(lines, "Label: "+f.Label)
+	}
+	if f.Reason != "" {
+		lines = append(lines, "Reason: "+f.Reason)
+	}
+	var details []string
+	for _, line := range f.Detail {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		details = append(details, line)
+	}
+	if len(details) > 0 {
+		lines = append(lines, "Detail:")
+		for _, line := range details {
+			lines = append(lines, "- "+line)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // questionBody is the text of agent.question. It names the question and

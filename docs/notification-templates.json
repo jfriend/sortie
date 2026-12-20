@@ -458,6 +458,51 @@
       ]
     },
     {
+      "event": "escalation.refinement_park",
+      "values": [
+        {
+          "name": "reason",
+          "kind": "string",
+          "values": [
+            "open_question",
+            "failed",
+            "not_ready"
+          ],
+          "description": "Why the issue was parked"
+        },
+        {
+          "name": "label",
+          "kind": "string",
+          "description": "The park label applied to the issue"
+        },
+        {
+          "name": "detail",
+          "kind": "list",
+          "element": "string",
+          "may_be_empty": true,
+          "description": "The questions, the failure, or the remaining gaps"
+        },
+        {
+          "name": "has_detail",
+          "kind": "bool",
+          "description": "detail is non-empty"
+        },
+        {
+          "name": "issue_url",
+          "kind": "string",
+          "may_be_empty": true,
+          "operator_only": true,
+          "description": "The issue link, empty when the tracker reported none"
+        },
+        {
+          "name": "has_issue_url",
+          "kind": "bool",
+          "operator_only": true,
+          "description": "issue_url is non-empty"
+        }
+      ]
+    },
+    {
       "event": "auto_merge.merged",
       "values": [
         {
