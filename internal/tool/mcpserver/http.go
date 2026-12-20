@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,6 +26,14 @@ const (
 	// Loopback binding makes a slow header sender a local-only nuisance, but
 	// an unbounded header read would still pin a connection goroutine forever.
 	httpReadHeaderTimeout = 10 * time.Second
+
+	// defaultStreamKeepAlive is how long a streaming POST may stay silent
+	// before an SSE comment is written. It matches the MCP SDK default.
+	defaultStreamKeepAlive = 30 * time.Second
+
+	// sseKeepAliveComment is an SSE comment. Clients ignore comment lines,
+	// and the bytes commit response headers on HTTP/2 as well as HTTP/1.1.
+	sseKeepAliveComment = ": keepalive\n\n"
 )
 
 // HTTPEvent is one JSON object per output line in HTTP mode. Listening and
@@ -51,6 +60,12 @@ type HTTPOptions struct {
 	// Events receives one [HTTPEvent] JSON line per observation. A nil
 	// Events discards them.
 	Events io.Writer
+
+	// keepAlive is how long a streaming POST may stay silent before an SSE
+	// comment is written. Zero selects [defaultStreamKeepAlive]. A negative
+	// value disables periodic comments; headers still flush when the stream
+	// starts. Tests set a short interval.
+	keepAlive time.Duration
 }
 
 // ServeStreamableHTTP serves the MCP Streamable HTTP transport on ln until
@@ -67,7 +82,7 @@ func (s *Server) ServeStreamableHTTP(ctx context.Context, ln net.Listener, opts 
 
 	sdkHandler := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return s.sdk },
-		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
+		&mcp.StreamableHTTPOptions{Stateless: true, StreamKeepAlive: streamKeepAlive(opts.keepAlive)},
 	)
 	srv := &http.Server{
 		Handler: &pipeline{
@@ -129,7 +144,18 @@ func (p *pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		p.noteAccept(r.Header.Values("Accept"))
 	}
-	p.sdk.ServeHTTP(&connectedWriter{ResponseWriter: w, onSuccess: p.markConnected}, r)
+	stream := newSSEWriter(&connectedWriter{ResponseWriter: w, onSuccess: p.markConnected})
+	defer stream.close()
+	p.sdk.ServeHTTP(stream, r)
+}
+
+// streamKeepAlive resolves the POST SSE comment interval. Zero selects the
+// default; a negative value disables periodic comments.
+func streamKeepAlive(d time.Duration) time.Duration {
+	if d == 0 {
+		return defaultStreamKeepAlive
+	}
+	return d
 }
 
 func (p *pipeline) markConnected() {
@@ -202,6 +228,121 @@ func (w *connectedWriter) Flush() {
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+func (w *connectedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// sseWriter serializes writes to one Streamable HTTP response and, once the
+// SDK has chosen text/event-stream, flushes those headers before the tool
+// handler returns. Periodic keepalive comments come from the SDK; this
+// wrapper only commits the stream so a client that bounds header wait time
+// does not drop a long call. Writes after close are dropped.
+type sseWriter struct {
+	http.ResponseWriter
+	mu      sync.Mutex
+	closed  bool
+	flushed bool
+}
+
+func newSSEWriter(w http.ResponseWriter) *sseWriter {
+	return &sseWriter{ResponseWriter: w}
+}
+
+func (w *sseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *sseWriter) Header() http.Header {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.beginSSELocked()
+	return w.ResponseWriter.Header()
+}
+
+func (w *sseWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.beginSSELocked()
+	if w.flushed {
+		return
+	}
+	w.flushed = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *sseWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+	w.beginSSELocked()
+	if !w.flushed {
+		w.flushed = true
+		w.ResponseWriter.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *sseWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.beginSSELocked()
+	if !w.flushed {
+		w.flushed = true
+		w.ResponseWriter.WriteHeader(http.StatusOK)
+	}
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *sseWriter) close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+}
+
+// beginSSELocked flushes SSE headers once Content-Type is text/event-stream.
+// The SDK sets that type only after it has accepted the POST as a stream, so
+// error responses such as 401, 405 and 406 never take this path. A comment is
+// written with the headers so HTTP/2 intermediaries forward them immediately.
+//
+// Header is called before each Set, so the Content-Type from the previous Set
+// is visible here. The remaining SSE headers are filled in before WriteHeader
+// because a later Set would otherwise miss the wire.
+func (w *sseWriter) beginSSELocked() {
+	if w.closed || w.flushed {
+		return
+	}
+	header := w.ResponseWriter.Header()
+	if !isEventStream(header.Get("Content-Type")) {
+		return
+	}
+	if header.Get("Cache-Control") == "" {
+		header.Set("Cache-Control", "no-cache, no-transform")
+	}
+	if header.Get("Connection") == "" {
+		header.Set("Connection", "keep-alive")
+	}
+	if header.Get("X-Accel-Buffering") == "" {
+		header.Set("X-Accel-Buffering", "no")
+	}
+	w.flushed = true
+	w.ResponseWriter.WriteHeader(http.StatusOK)
+	_, _ = w.ResponseWriter.Write([]byte(sseKeepAliveComment))
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func isEventStream(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mediaType == "text/event-stream"
 }
 
 // acceptsJSONAndStream mirrors the media-type test the SDK applies to a POST:
