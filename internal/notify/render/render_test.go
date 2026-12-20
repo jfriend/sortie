@@ -342,6 +342,20 @@ func TestNotification(t *testing.T) {
 			},
 		},
 		{
+			name: "refinement park with questions and a URL",
+			env:  domain.NotificationEnvelope{Identifier: "PROJ-1", EventType: domain.EventEscalationRefinementPark},
+			msg: domain.NotificationMessage{Severity: "warning", Facts: domain.RefinementParkFacts{
+				Reason: domain.RefinementParkReasonOpenQuestion, Label: "needs-input",
+				Detail: []string{"which account owns the data"}, IssueURL: "https://tracker.example/PROJ-1",
+			}},
+			want: render.Text{
+				Title:    "PROJ-1: escalation.refinement_park",
+				Body:     "Readiness refinement parked this issue.\nIssue: PROJ-1\nURL: https://tracker.example/PROJ-1\nLabel: needs-input\nReason: open_question\nDetail:\n- which account owns the data",
+				Operator: "[WARNING] PROJ-1: escalation.refinement_park\nReadiness refinement parked this issue.\nIssue: PROJ-1\nURL: https://tracker.example/PROJ-1\nLabel: needs-input\nReason: open_question\nDetail:\n- which account owns the data",
+				Public:   "Readiness refinement parked this issue.\nIssue: PROJ-1\nURL: https://tracker.example/PROJ-1\nLabel: needs-input\nReason: open_question\nDetail:\n- which account owns the data",
+			},
+		},
+		{
 			name: "stage not advanced when the label could not be added",
 			env: domain.NotificationEnvelope{Identifier: "PROJ-1", EventType: domain.EventStageNotAdvanced, Stage: domain.StageTransition{
 				SourceRule: "todo", TargetRule: "review", ChainID: "chain-1", HopCount: 1, Reason: "failed",

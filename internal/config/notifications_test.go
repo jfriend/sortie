@@ -463,6 +463,12 @@ func TestNotificationsConfig_EventsErrors(t *testing.T) {
 			wantMessage: "agent.message cannot be posted as a tracker comment",
 		},
 		{
+			name:        "refinement park on tracker comment",
+			raw:         trackerCommentRaw(trackerComment(map[string]any{"events": []any{"session.failed", "escalation.refinement_park"}})),
+			wantField:   "notifications[0].events[1]",
+			wantMessage: "escalation.refinement_park cannot be posted as a tracker comment",
+		},
+		{
 			name:        "tracker comment without events",
 			raw:         trackerCommentRaw(trackerComment(nil)),
 			wantField:   "notifications[0].events",
@@ -525,7 +531,7 @@ func TestNotificationsConfig_EventsParsed(t *testing.T) {
 
 	catalog := domain.EventTypes()
 	withoutAgentMessage := slices.DeleteFunc(slices.Clone(catalog), func(eventType domain.EventType) bool {
-		return eventType == domain.EventAgentMessage
+		return eventType == domain.EventAgentMessage || eventType == domain.EventEscalationRefinementPark
 	})
 
 	tests := []struct {

@@ -407,6 +407,33 @@ func (o *Orchestrator) parkRefinement(ctx context.Context, issue domain.Issue, r
 		slog.String("reason", reason),
 		slog.String("label", label),
 	)
+	o.publishRefinementPark(ctx, issue, parkNotifyReason(reason), label, detail, log)
+}
+
+func parkNotifyReason(reason string) string {
+	switch reason {
+	case domain.RefinementParkReasonOpenQuestion, domain.RefinementParkReasonFailed:
+		return reason
+	default:
+		return domain.RefinementParkReasonNotReady
+	}
+}
+
+func (o *Orchestrator) publishRefinementPark(ctx context.Context, issue domain.Issue, reason, label string, detail []string, log *slog.Logger) {
+	if o.router == nil {
+		return
+	}
+	delivery := o.router.Route(orchestratorNotification(domain.EventEscalationRefinementPark, "", domain.NotificationEnvelope{
+		IssueID:    issue.ID,
+		Identifier: issue.Identifier,
+		DisplayID:  issue.DisplayID,
+	}, domain.RefinementParkFacts{
+		Reason:   reason,
+		Label:    label,
+		Detail:   slices.Clone(detail),
+		IssueURL: issue.URL,
+	}))
+	deliverDetached(ctx, &o.state.TrackerOpsWg, delivery, log, nil)
 }
 
 // releaseRefinement records that a person removed the park label. The

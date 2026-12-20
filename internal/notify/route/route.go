@@ -281,7 +281,7 @@ func (r *Router) Route(n domain.Notification) Delivery {
 	eventType := n.Envelope.EventType
 
 	var targets []target
-	if r.tracker != nil && snap.trackerEvents.has(eventType) {
+	if r.tracker != nil && snap.trackerEvents.has(eventType) && eventType != domain.EventEscalationRefinementPark {
 		targets = append(targets, target{
 			destination: domain.TrackerCommentKind,
 			kind:        domain.TrackerCommentKind,

@@ -216,6 +216,14 @@ var contractEvents = []contractEvent{
 			seconds("waited_seconds", 125, "Time waited for the merge commit"),
 		}},
 	}},
+	{event: domain.EventEscalationRefinementPark, values: []contractValue{
+		closedStr("reason", "Why the issue was parked", "open_question", "failed", "not_ready"),
+		str("label", "needs-input", "The park label applied to the issue"),
+		strList("detail", []string{"which account owns the data"}, "The questions, the failure, or the remaining gaps").empty(),
+		flag("has_detail", "detail is non-empty"),
+		str("issue_url", "https://tracker.example/PROJ-123", "The issue link, empty when the tracker reported none").empty().operatorView(),
+		flag("has_issue_url", "issue_url is non-empty").operatorView(),
+	}},
 	{event: domain.EventAutoMergeMerged, values: []contractValue{
 		vOwner, vRepo, vPR,
 		closedStr("strategy", "The merge strategy", "merge", "squash", "rebase"),

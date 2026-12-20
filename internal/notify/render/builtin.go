@@ -67,6 +67,8 @@ func bodyOf(n domain.Notification) string {
 		return stageBody(n.Envelope.EventType, n.Envelope.Stage)
 	case domain.QuestionFacts:
 		return questionBody(f)
+	case domain.RefinementParkFacts:
+		return refinementParkBody(n, f)
 	default:
 		return ""
 	}

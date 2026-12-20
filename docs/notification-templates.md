@@ -166,6 +166,17 @@ The event offers no values beyond the common ones.
 | `target_state` | string |  |  | The tracker state the transition targeted |
 | `waited_seconds` | float (seconds) |  |  | Time waited for the merge commit |
 
+### `escalation.refinement_park`
+
+| Name | Kind | Values | May be empty | Meaning |
+| --- | --- | --- | --- | --- |
+| `reason` | string | `open_question`, `failed`, `not_ready` |  | Why the issue was parked |
+| `label` | string |  |  | The park label applied to the issue |
+| `detail` | list of string |  | yes | The questions, the failure, or the remaining gaps |
+| `has_detail` | bool |  |  | detail is non-empty |
+| `issue_url` | string |  | yes | The issue link, empty when the tracker reported none, operator view only |
+| `has_issue_url` | bool |  |  | issue_url is non-empty, operator view only |
+
 ### `auto_merge.merged`
 
 | Name | Kind | Values | May be empty | Meaning |

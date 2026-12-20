@@ -427,6 +427,7 @@ The backend packages obey the adapter-family boundary rules: no cross-adapter im
 | `session.stopped` | a worker exits on a soft stop (`blocked`, `needs-human-review`, or `no-change-needed`) | `warning`; `info` for `no-change-needed` |
 | `session.failed` | a worker exits with an error, or a run whose handoff the evidence verdict withheld; when a provider usage limit refuses an issue's runs one after another, only the first refusal publishes it, and the next refusal after a run the limit did not refuse publishes it again | `warning` |
 | `escalation.ci_failure`, `escalation.review_comments`, `escalation.bot_review`, `escalation.merge_conflicts`, `escalation.auto_merge`, `escalation.merge_completion` | the reaction hands its subject to a person, under any `escalation` value | `warning` |
+| `escalation.refinement_park` | readiness refinement parks an issue on the park label, for `open_question`, `failed`, or `not_ready`; the park already posts its tracker comment, so `tracker_comment` never receives this event | `warning` |
 | `auto_merge.merged` | an auto-merge succeeds | `info` |
 | `budget.held` | an issue enters the held set under a per-issue ceiling | `warning` |
 | `budget.escalated` | an issue moved to another dispatch rule because the source rule's session budget was exhausted | `info` |
@@ -441,7 +442,7 @@ A cancelled run publishes no session event.
 
 - Each `notifications` entry carries an `events` list: the event types that destination receives. An entry of a registered kind that writes no `events` receives `agent.message` only. Routing is a pure function of the loaded configuration and the event type; the agent never influences it, and event names are listed explicitly with no wildcard or filter.
 - A destination for orchestrator events is an entry of a registered kind whose `events` hold at least one orchestrator event. The main process constructs it with the same constructor the sidecar uses. An entry that receives only `agent.message` is never constructed in the main process for delivery.
-- The `tracker_comment` destination receives the union of the `events` of its single entry and the subscriptions synthesized from the deprecated comment settings and `escalation: comment` (Section 5.3.10). One event is delivered at most once to each destination, however many subscriptions select it.
+- The `tracker_comment` destination receives the union of the `events` of its single entry and the subscriptions synthesized from the deprecated comment settings and `escalation: comment` (Section 5.3.10). One event is delivered at most once to each destination, however many subscriptions select it. `escalation.refinement_park` is never delivered to `tracker_comment`, because the park already posts its comment.
 - A producer routes the event at its decision point, so a detached write is routed by the configuration its decision saw, and then delivers through one call that returns the outcome of every destination. Delivery sends to all destinations concurrently, so a slow notification endpoint never consumes the tracker comment's deadline.
 - The producer keeps its own goroutine, wait group, timeout, deduplication, pacing, and metrics. Only `session.started` splits its delivery: the `tracker_comment` target stays on the worker, as the dispatch comment did, and every other destination is delivered detached in the tracker-operations wait group, so an operator endpoint never delays the agent's start.
 - A failed delivery to one destination is logged at WARN and does not prevent delivery to the others. Nothing is retried, and no notifier outcome stands in for the outcome of the action a producer uses to confirm its own delivery.
@@ -478,7 +479,7 @@ An operator replaces the text of a notification with a template over a flat, typ
 - Every name is present on every render. An absent string is empty. An absent number is `0` and has a companion boolean. A key is never nil.
 - Every condition the built-in text tests is a declared boolean, a predicate over facts and never over wording. A value the built-in text derives is offered as a value, because the profile has no arithmetic.
 - An enumerated string has a documented closed set. A new member of a set is a compatible addition.
-- The issue title is not in the notification, so it is not in the view. The issue URL is in the operator view of `agent.question` only, as `issue_url`, and is empty when the tracker reported none. The public view never holds it.
+- The issue title is not in the notification, so it is not in the view. The issue URL is in the operator view of `agent.question` and `escalation.refinement_park` only, as `issue_url`, and is empty when the tracker reported none. The public view never holds it.
 
 **Common values.** Every event offers these in both views.
 
@@ -553,6 +554,12 @@ An event no dispatch produced is every escalation event, `auto_merge.merged`, `b
 | | `attempts` | int | Transition calls made |
 | `escalation.merge_completion`, case `missing_sha` | `owner`, `repo`, `pr_number`, `target_state` | | As above |
 | | `waited_seconds` | float | Time waited for the merge commit |
+| `escalation.refinement_park` | `reason` | string | `open_question`, `failed`, or `not_ready` |
+| | `label` | string | The park label applied to the issue |
+| | `detail` | list of strings | The questions, the failure, or the remaining gaps |
+| | `has_detail` | bool | `detail` is non-empty |
+| | `issue_url` | string | The issue link, operator view only, empty when the tracker reported none |
+| | `has_issue_url` | bool | `issue_url` is non-empty, operator view only |
 | `auto_merge.merged` | `owner`, `repo` | string | The repository |
 | | `pr_number` | int | The pull request |
 | | `strategy` | string | `merge`, `squash`, or `rebase` |

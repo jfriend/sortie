@@ -203,6 +203,28 @@ type BudgetHeldFacts struct {
 	ExhaustedAt time.Time
 }
 
+// Refinement park reasons carried by [RefinementParkFacts.Reason].
+const (
+	RefinementParkReasonOpenQuestion = "open_question"
+	RefinementParkReasonFailed       = "failed"
+	RefinementParkReasonNotReady     = "not_ready"
+)
+
+// RefinementParkFacts is the content of escalation.refinement_park.
+type RefinementParkFacts struct {
+	// Reason is open_question, failed, or not_ready.
+	Reason string
+
+	// Label is the park label applied to the issue, such as needs-input.
+	Label string
+
+	// Detail holds the questions, the failure, or the remaining gaps.
+	Detail []string
+
+	// IssueURL is the tracker link when the issue reported one.
+	IssueURL string
+}
+
 // QuestionFacts is the content of agent.question. The orchestrator fills
 // it from the pending question row and the running issue, when that issue
 // is in memory.
@@ -240,3 +262,4 @@ func (StageFacts) messageFacts()                     {}
 func (BudgetEscalatedFacts) messageFacts()           {}
 func (BudgetHeldFacts) messageFacts()                {}
 func (QuestionFacts) messageFacts()                  {}
+func (RefinementParkFacts) messageFacts()            {}
