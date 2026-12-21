@@ -749,3 +749,60 @@ func TestBuildSessionToolRegistry_NotifyOperatorOnlyForAgentMessageSubscribers(t
 		})
 	}
 }
+
+type labelBudgetTracker struct {
+	stubTrackerAdapter
+	labels []string
+}
+
+func (s *labelBudgetTracker) FetchIssueStatesAndLabelsByIDs(_ context.Context, ids []string) (map[string]domain.IssueStateAndLabels, error) {
+	out := make(map[string]domain.IssueStateAndLabels, len(ids))
+	for _, id := range ids {
+		out[id] = domain.IssueStateAndLabels{Labels: s.labels}
+	}
+	return out, nil
+}
+
+func TestBuildSessionToolRegistry_LabelSessionBudget(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "label-budget.db")
+	seedDB(t, dbPath)
+
+	params := SessionToolParams{
+		TrackerAdapter:     &labelBudgetTracker{labels: []string{"RISK:R1", "security"}},
+		Project:            "TESTPROJ",
+		WorkspacePath:      tmpDir,
+		DBPath:             dbPath,
+		IssueID:            "issue-label",
+		MaxSessions:        10,
+		MaxSessionsByLabel: map[string]int{"risk:r1": 12, "security": 16},
+	}
+	result, err := BuildSessionToolRegistry(context.Background(), slog.New(slog.DiscardHandler), params)
+	if err != nil {
+		t.Fatalf("BuildSessionToolRegistry: %v", err)
+	}
+	t.Cleanup(func() { closeResult(t, result) })
+
+	tool, ok := result.Registry.Get("cost_budget")
+	if !ok {
+		t.Fatal("cost_budget tool not registered")
+	}
+	out, err := tool.Execute(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("cost_budget Execute: %v", err)
+	}
+	var top map[string]any
+	if err := json.Unmarshal(out, &top); err != nil {
+		t.Fatalf("unmarshal cost_budget response %q: %v", out, err)
+	}
+	data, ok := top["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("cost_budget data = %T, want map", top["data"])
+	}
+	got, ok := data["budget_sessions"].(float64)
+	if !ok || int(got) != 16 {
+		t.Fatalf("cost_budget data.budget_sessions = %v, want 16", data["budget_sessions"])
+	}
+}

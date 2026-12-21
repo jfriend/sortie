@@ -1418,6 +1418,10 @@ type State struct {
 	// on every poll tick. Nil means the key is absent.
 	MaxSessionsByType map[string]int
 
+	// MaxSessionsByLabel mirrors config.Agent.MaxSessionsByLabel, refreshed
+	// on every poll tick. Nil means the key is absent.
+	MaxSessionsByLabel map[string]int
+
 	// SessionTypeBlocked records session types whose own cap is spent.
 	// A type listed here is not dispatched. Other types, and a dispatch
 	// the shared ceilings still allow, are unaffected. It is distinct
@@ -1425,7 +1429,8 @@ type State struct {
 	SessionTypeBlocked map[string]map[string]struct{}
 
 	// MaxSessions mirrors config.Agent.MaxSessions, refreshed on every poll
-	// tick. 0 means unlimited. Written only on the event-loop goroutine.
+	// tick. 0 means unlimited unless a label budget applies. Written only
+	// on the event-loop goroutine.
 	MaxSessions int
 
 	// IssueGrants is the active budget grants keyed by issue ID. The event
@@ -2147,6 +2152,10 @@ type RuntimeSnapshotResult struct {
 	MaxCostUSD  float64 `json:"max_cost_usd"`
 	MaxSessions int     `json:"max_sessions"`
 
+	// MaxSessionsByLabel is the label-based session ceilings in force at
+	// capture. Nil means the key is absent.
+	MaxSessionsByLabel map[string]int `json:"-"`
+
 	// Rates is State.Rates at capture; a nil value prices nothing. Safe to
 	// read without a lock because the rates are replaced, never mutated.
 	Rates *pricing.Rates `json:"-"`
@@ -2533,6 +2542,7 @@ func captureSnapshot(state *State) *snapshotCapture {
 	snap.MaxTokens = state.MaxTokens
 	snap.MaxCostUSD = state.MaxCostUSD
 	snap.MaxSessions = state.MaxSessions
+	snap.MaxSessionsByLabel = maps.Clone(state.MaxSessionsByLabel)
 	snap.Rates = state.Rates
 	snap.AttentionAcknowledgements = maps.Clone(state.AttentionAcknowledgements)
 	snap.SpendCeilings = slices.Clone(state.SpendCeilings)

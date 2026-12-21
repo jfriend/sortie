@@ -526,14 +526,15 @@ func (rt *PRRepairRuntime) sessionBudgetSpent(ctx context.Context, state *State,
 	if _, held := state.BudgetExhausted[issueID]; held {
 		return "budget exhausted"
 	}
-	if state.MaxSessions > 0 {
+	sessionBase := sessionBudgetConfig(state.MaxSessions, state.MaxSessionsByType, state.MaxSessionsByLabel).SessionBudget(labelsOfIssue(state, issueID))
+	if sessionBase > 0 {
 		count, err := rt.Store.CountRunHistoryByIssue(ctx, issueID)
 		if err == nil {
 			granted := 0
 			if view, gErr := rt.Store.ActiveIssueGrants(ctx, issueID); gErr == nil {
 				granted = view.Sessions
 			}
-			if limit := storage.EffectiveSessions(state.MaxSessions, granted); count >= limit {
+			if limit := storage.EffectiveSessions(sessionBase, granted); count >= limit {
 				return fmt.Sprintf("session budget spent (%d of %d)", count, limit)
 			}
 		}
@@ -548,7 +549,7 @@ func (rt *PRRepairRuntime) fixTypeBudgetSpent(ctx context.Context, state *State,
 	if sessionTypeBlocked(state, issueID, storage.SessionTypeFix) {
 		return "fix session budget spent"
 	}
-	cap, ok := (config.AgentConfig{MaxSessions: state.MaxSessions, MaxSessionsByType: state.MaxSessionsByType}).SessionTypeCap(storage.SessionTypeFix)
+	cap, ok := sessionBudgetConfig(state.MaxSessions, state.MaxSessionsByType, state.MaxSessionsByLabel).SessionTypeCap(storage.SessionTypeFix)
 	if !ok {
 		return ""
 	}

@@ -31,10 +31,10 @@ type ruleBudgetSnapshot struct {
 	typed  map[string]map[string]map[string]int
 }
 
-func (b ruleBudgetSnapshot) spend(cfg config.ServiceConfig, rule, issue string, granted int) (sessionSpend, bool) {
-	if cfg.Agent.MaxSessions > 0 {
+func (b ruleBudgetSnapshot) spend(cfg config.ServiceConfig, rule, issue string, granted, base int) (sessionSpend, bool) {
+	if base > 0 {
 		if n, ok := b.shared[rule][issue]; ok {
-			return sessionSpend{count: n, cap: storage.EffectiveSessions(cfg.Agent.MaxSessions, granted)}, true
+			return sessionSpend{count: n, cap: storage.EffectiveSessions(base, granted)}, true
 		}
 	}
 	for _, sessionType := range storage.SessionTypes() {
@@ -62,9 +62,15 @@ func (b ruleBudgetSnapshot) typeExhausted(rule, sessionType, issue string) bool 
 // loadRuleBudgets reads per-rule session exhaustion for every rule in an
 // escalation chain. A workflow with no such chain does not query. A query
 // error returns ok false so the tick does not move an issue on a partial read.
-func (o *Orchestrator) loadRuleBudgets(ctx context.Context, cfg config.ServiceConfig, candidateIDs []string) ruleBudgetSnapshot {
+func (o *Orchestrator) loadRuleBudgets(ctx context.Context, cfg config.ServiceConfig, issues []domain.Issue) ruleBudgetSnapshot {
 	if !cfg.Dispatch.HasEscalation() {
 		return ruleBudgetSnapshot{ok: true}
+	}
+	candidateIDs := make([]string, len(issues))
+	labelsByID := make(map[string][]string, len(issues))
+	for i, issue := range issues {
+		candidateIDs[i] = issue.ID
+		labelsByID[issue.ID] = issue.Labels
 	}
 	snap := ruleBudgetSnapshot{
 		ok:     true,
@@ -76,8 +82,8 @@ func (o *Orchestrator) loadRuleBudgets(ctx context.Context, cfg config.ServiceCo
 			continue
 		}
 		name := rule.Name
-		if cfg.Agent.MaxSessions > 0 {
-			counts, err := o.store.QueryBudgetExhaustedIssues(ctx, candidateIDs, cfg.Agent.MaxSessions, storage.SessionBudgetFilter{RuleName: &name})
+		if cfg.Agent.SessionBudgetActive() {
+			counts, err := o.store.QueryBudgetExhaustedIssues(ctx, candidateIDs, sessionQueryCap(cfg.Agent), storage.SessionBudgetFilter{RuleName: &name})
 			if err != nil {
 				o.logger.Warn("per-rule session budget query failed, keeping issue-wide counts",
 					slog.String("rule_name", name),
@@ -85,7 +91,7 @@ func (o *Orchestrator) loadRuleBudgets(ctx context.Context, cfg config.ServiceCo
 				)
 				return ruleBudgetSnapshot{}
 			}
-			snap.shared[name] = counts
+			snap.shared[name] = filterSessionBudgetCounts(cfg.Agent, labelsByID, counts, o.state.IssueGrants)
 		}
 		for _, sessionType := range storage.SessionTypes() {
 			cap, limited := cfg.Agent.SessionTypeCap(sessionType)

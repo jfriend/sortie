@@ -479,6 +479,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	state.TokenWarningThreshold = br.cfg.Agent.TokenWarningThreshold()
 	state.MaxSessions = br.cfg.Agent.MaxSessions
 	state.MaxSessionsByType = maps.Clone(br.cfg.Agent.MaxSessionsByType)
+	state.MaxSessionsByLabel = maps.Clone(br.cfg.Agent.MaxSessionsByLabel)
 	state.MaxCostUSD = br.cfg.Agent.MaxCostUSD
 	orchestrator.PopulateRetries(state, pendingRetries, br.logger)
 
@@ -1016,6 +1017,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 			MaxCostUSD:            live.Agent.MaxCostUSD,
 			MaxSessions:           br.cfg.Agent.MaxSessions,
 			MaxSessionsByType:     live.Agent.MaxSessionsByType,
+			MaxSessionsByLabel:    live.Agent.MaxSessionsByLabel,
 			TokenWarningThreshold: live.Agent.TokenWarningThreshold(),
 			Notifications:         live.Notifications.Backends,
 			Questions:             live.Questions,
@@ -1152,7 +1154,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		startupDone()
 	}
 	go downloader.Run(ctx, br.mgr.RefreshRates)
-	if br.once && br.cfg.Agent.MaxSessions == 0 && br.cfg.Agent.MaxTokens == 0 && br.cfg.Agent.MaxCostUSD == 0 {
+	if br.once && !br.cfg.Agent.SessionBudgetActive() && br.cfg.Agent.MaxTokens == 0 && br.cfg.Agent.MaxCostUSD == 0 {
 		br.logger.Warn("--once keeps starting sessions for an issue until it leaves the active states because agent.max_sessions, agent.max_tokens, and agent.max_cost_usd are all 0; set one of them to cap the run")
 	}
 	o.Run(ctx)

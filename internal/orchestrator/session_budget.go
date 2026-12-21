@@ -3,8 +3,73 @@ package orchestrator
 import (
 	"log/slog"
 
+	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/storage"
 )
+
+// sessionBudgetConfig is the agent session settings a ceiling check reads.
+func sessionBudgetConfig(maxSessions int, byType, byLabel map[string]int) config.AgentConfig {
+	return config.AgentConfig{
+		MaxSessions:        maxSessions,
+		MaxSessionsByType:  byType,
+		MaxSessionsByLabel: byLabel,
+	}
+}
+
+// labelsOfIssue returns the labels state last read for issueID. A nil
+// result means the labels were never read.
+func labelsOfIssue(state *State, issueID string) []string {
+	if state == nil {
+		return nil
+	}
+	if entry, ok := state.Running[issueID]; ok && entry != nil {
+		return entry.Issue.Labels
+	}
+	if entry, ok := state.RetryAttempts[issueID]; ok && entry != nil {
+		return entry.IssueIdentity.Labels
+	}
+	if entry, ok := state.BudgetExhausted[issueID]; ok && entry != nil {
+		return entry.IssueIdentity.Labels
+	}
+	if entry, ok := state.Parked[issueID]; ok && entry != nil {
+		return entry.IssueIdentity.Labels
+	}
+	return nil
+}
+
+// filterSessionBudgetCounts keeps candidates whose count meets that
+// issue's resolved shared ceiling. When no label map is configured the
+// query already applied one ceiling, so the counts pass through.
+func filterSessionBudgetCounts(agent config.AgentConfig, labelsByID map[string][]string, counts map[string]int, grants map[string]storage.IssueGrantView) map[string]int {
+	if len(agent.MaxSessionsByLabel) == 0 {
+		return counts
+	}
+	out := make(map[string]int, len(counts))
+	for id, count := range counts {
+		base := agent.SessionBudget(labelsByID[id])
+		if base <= 0 {
+			continue
+		}
+		granted := 0
+		if view, ok := grants[id]; ok {
+			granted = view.Sessions
+		}
+		if count >= storage.EffectiveSessions(base, granted) {
+			out[id] = count
+		}
+	}
+	return out
+}
+
+// sessionQueryCap is the ceiling the shared-budget batch query uses.
+// With a label map the query uses the lowest finite ceiling, and the
+// caller keeps only issues that meet their own resolved ceiling.
+func sessionQueryCap(agent config.AgentConfig) int {
+	if len(agent.MaxSessionsByLabel) == 0 {
+		return agent.MaxSessions
+	}
+	return agent.SessionQueryFloor()
+}
 
 // sessionTypeBlocked reports whether the issue's cap for sessionType is
 // already spent. An empty sessionType, and a type the state is not holding,

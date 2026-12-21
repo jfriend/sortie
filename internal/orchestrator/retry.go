@@ -112,6 +112,10 @@ type HandleRetryTimerParams struct {
 	// marking the issue budget-exhausted.
 	SessionCaps map[string]int
 
+	// SessionBudgetsByLabel mirrors agent.max_sessions_by_label. Nil
+	// leaves label budgets off.
+	SessionBudgetsByLabel map[string]int
+
 	MaxConsecutiveAbsences int
 
 	// HandoffParkingLabel is the review-comments escalation label. Empty
@@ -406,6 +410,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	// grantView is filled by the gates below before blockBudget runs.
 	var grantView storage.IssueGrantView
 	blocked := false
+	sessionBase := params.MaxSessions
 	blockBudget := func(reason string, usedSessions int, usage *storage.IssueTokenUsage) {
 		at := time.Now().UTC()
 		if told, wasTold := state.BudgetAnnounced[issueID]; wasTold && told.Reason == reason {
@@ -417,7 +422,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 			IssueIdentity:   popped.IssueIdentity,
 			Reason:          reason,
 			UsedSessions:    usedSessions,
-			BudgetSessions:  params.MaxSessions,
+			BudgetSessions:  sessionBase,
 			BudgetTokens:    int64(params.MaxTokens),
 			BudgetUSD:       params.MaxCostUSD,
 			ExhaustedAt:     at,
@@ -462,7 +467,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	// candidate, and the next poll dispatches it again.
 	holdSessionType := func(reactionKind, jobKind, host string) bool {
 		sessionType := storage.SessionType(reactionKind, jobKind)
-		cap, ok := (config.AgentConfig{MaxSessions: params.MaxSessions, MaxSessionsByType: params.SessionCaps}).SessionTypeCap(sessionType)
+		cap, ok := sessionBudgetConfig(params.MaxSessions, params.SessionCaps, params.SessionBudgetsByLabel).SessionTypeCap(sessionType)
 		if !ok {
 			return false
 		}
@@ -581,7 +586,8 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	// reached the effective session ceiling. Runs before the tracker fetch.
 	// A failed grant read uses the configured ceiling alone, so a missing
 	// read never treats a grant as spent budget.
-	if params.MaxSessions > 0 || params.MaxTokens > 0 || params.MaxCostUSD > 0 {
+	sessionAgent := sessionBudgetConfig(params.MaxSessions, params.SessionCaps, params.SessionBudgetsByLabel)
+	if sessionAgent.SessionBudgetActive() || params.MaxTokens > 0 || params.MaxCostUSD > 0 {
 		view, viewErr := params.Store.ActiveIssueGrants(ctx, issueID)
 		if viewErr != nil {
 			log.Warn("budget grant check failed, using the configured ceiling",
@@ -591,7 +597,11 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 			grantView = view
 		}
 	}
-	if params.MaxSessions > 0 {
+	enforceSessionBudget := func(labels []string) {
+		sessionBase = sessionAgent.SessionBudget(labels)
+		if sessionBase <= 0 {
+			return
+		}
 		issue := issueFromRetry(issueID, popped)
 		ruleName := currentDispatchRule(state, issue, params.Dispatch, params.DefaultAgentKind)
 		if params.Dispatch.InEscalationChain(ruleName) {
@@ -604,13 +614,15 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 				now:      retryClock(params).UTC(),
 				log:      log,
 			}, issue, func(name string) (sessionSpend, bool, error) {
-				return queryRuleSessionSpend(ctx, params.Store, issueID, name, "", 0, params.MaxSessions, grantView.Sessions)
+				return queryRuleSessionSpend(ctx, params.Store, issueID, name, "", 0, sessionBase, grantView.Sessions)
 			})
 			if countErr != nil {
 				log.Warn("effort budget check failed, proceeding with dispatch",
 					slog.Any("error", countErr),
 				)
-			} else if exhausted {
+				return
+			}
+			if exhausted {
 				log.Warn("effort budget exhausted, blocking re-dispatch",
 					slog.String("reason", budgetReasonSession),
 					slog.Int("count", landed.count),
@@ -618,25 +630,37 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 					slog.Int("granted_sessions", grantView.Sessions),
 				)
 				blockBudget(budgetReasonSession, landed.count, nil)
-			} else if moved {
+				return
+			}
+			if moved {
 				noteEscalatedRule(popped, state, params.Dispatch)
 			}
-		} else {
-			count, countErr := params.Store.CountRunHistoryByIssue(ctx, issueID)
-			sessionLimit := storage.EffectiveSessions(params.MaxSessions, grantView.Sessions)
-			if countErr != nil {
-				log.Warn("effort budget check failed, proceeding with dispatch",
-					slog.Any("error", countErr),
-				)
-			} else if count >= sessionLimit {
-				log.Warn("effort budget exhausted, blocking re-dispatch",
-					slog.String("reason", budgetReasonSession),
-					slog.Int("count", count),
-					slog.Int("max_sessions", sessionLimit),
-					slog.Int("granted_sessions", grantView.Sessions),
-				)
-				blockBudget(budgetReasonSession, count, nil)
-			}
+			return
+		}
+		count, countErr := params.Store.CountRunHistoryByIssue(ctx, issueID)
+		sessionLimit := storage.EffectiveSessions(sessionBase, grantView.Sessions)
+		if countErr != nil {
+			log.Warn("effort budget check failed, proceeding with dispatch",
+				slog.Any("error", countErr),
+			)
+			return
+		}
+		if count >= sessionLimit {
+			log.Warn("effort budget exhausted, blocking re-dispatch",
+				slog.String("reason", budgetReasonSession),
+				slog.Int("count", count),
+				slog.Int("max_sessions", sessionLimit),
+				slog.Int("granted_sessions", grantView.Sessions),
+			)
+			blockBudget(budgetReasonSession, count, nil)
+		}
+	}
+	if sessionAgent.SessionBudgetActive() {
+		// A label map needs the labels. A nil slice means they were never
+		// read, so the check waits for the fetch below.
+		labelsKnown := len(params.SessionBudgetsByLabel) == 0 || popped.IssueIdentity.Labels != nil
+		if labelsKnown {
+			enforceSessionBudget(popped.IssueIdentity.Labels)
 		}
 	}
 
@@ -665,7 +689,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 						slog.Int64("used_tokens", usage.UncachedTokens),
 						slog.Int("budget_tokens", params.MaxTokens),
 						slog.Int("used_sessions", usage.Sessions),
-						slog.Int("budget_sessions", params.MaxSessions),
+						slog.Int("budget_sessions", sessionBase),
 					)
 					blockBudget(budgetReasonToken, usage.Sessions, &usage)
 				} else {
@@ -688,7 +712,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 						slog.Float64("used_usd", used),
 						slog.Float64("budget_usd", costLimit),
 						slog.Int("used_sessions", usage.Sessions),
-						slog.Int("budget_sessions", params.MaxSessions),
+						slog.Int("budget_sessions", sessionBase),
 					)
 					blockBudget(budgetReasonMoney, usage.Sessions, &usage)
 					state.BudgetExhausted[issueID].setMoneyUsage(usage)
@@ -770,6 +794,32 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		popped.DisplayID = issue.DisplayID
 	}
 	popped.IssueIdentity = popped.IssueIdentity.filledFrom(issueIdentityOf(issue))
+	if sessionAgent.SessionBudgetActive() && !blocked && len(params.SessionBudgetsByLabel) > 0 {
+		enforceSessionBudget(issue.Labels)
+		if blocked {
+			held := state.BudgetExhausted[issueID]
+			told, wasTold := state.BudgetAnnounced[issueID]
+			if !wasTold || told.Reason != held.Reason {
+				state.BudgetAnnounced[issueID] = BudgetAnnouncement{Reason: held.Reason, At: held.ExhaustedAt}
+				metrics.IncBudgetExhaustions(held.Reason)
+			}
+			if state.BudgetHoldNoticed[issueID] != held.Reason {
+				delivery := params.Router.Route(budgetHeldNotification(issueID, held))
+				if !delivery.Empty() && budgetHoldNoticeAllowed(state, time.Now().UTC()) {
+					postBudgetHoldNotice(state, budgetHoldNoticeParams{
+						IssueID:  issueID,
+						Entry:    held,
+						Store:    params.Store,
+						Delivery: delivery,
+						Metrics:  metrics,
+						Logger:   log,
+						Ctx:      ctx,
+					})
+				}
+			}
+			return
+		}
+	}
 
 	// A person's label edit can pass through zero state labels for a
 	// moment, and a released retry loses its session and continuation

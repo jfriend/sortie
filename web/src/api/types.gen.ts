@@ -882,6 +882,7 @@ export interface ShapeAgent {
   max_retry_backoff_ms: number;
   max_sessions: number | null;
   max_sessions_by_type?: Record<string, number>;
+  max_sessions_by_label?: Record<string, number>;
   max_tokens: number | null;
   max_cost_usd: number | null;
   max_concurrent_agents: number;

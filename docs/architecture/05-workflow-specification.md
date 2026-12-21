@@ -226,12 +226,16 @@ Fields:
   - Changes are re-applied at runtime and affect future retry timer evaluations.
   - The separate `max_consecutive_absences` governs the consecutive-absence ceiling.
   - Reaching the ceiling also posts one comment on the issue naming the session budget and `agent.max_sessions` as the setting that raises it.
+- `max_sessions_by_label` (map of label name to integer)
+  - Default: absent. An absent or empty map leaves `max_sessions` as the shared ceiling.
+  - Each key is a non-empty label after trimming, stored lowercase. Two keys that differ only by case fail config load. Each value is an integer of at least 1.
+  - An issue's labels match case-insensitively. When several configured labels match, the highest value is that issue's shared session ceiling. No match uses `max_sessions`. A session grant is added on top of that resolved base. Per-type caps stay independent: an omitted type still uses `max_sessions`.
 - `max_sessions_by_type` (map of `implementation`, `review`, and `fix` to integer)
   - Default: absent. An absent key enforces no per-type cap.
   - Each value is a non-negative integer with the same reading as `max_sessions`, including `0` for unlimited. A type omitted from a present map uses `max_sessions`. An unknown key, a non-integer, or a negative value fails config load on `agent.max_sessions_by_type.<key>`.
   - A row counts as `implementation` when `reaction_kind` and `job_kind` are both empty, as `review` for `review`, `bot-review`, and `label-review`, and as `fix` for `ci`, `merge-conflict`, `pr-repair`, and `label-fix`. `merge`, `merge-completion`, any other reaction kind, and every `job_kind` of `refinement` count only toward `max_sessions`. Review-fix and bot-review-fix continuations keep `reaction_kind` `review` and `bot-review`, so they count as review. Self-review does not write its own row.
   - A type at its cap is not dispatched. The other types still are. The hold is not the exhausted-issue set, posts no budget-hold comment, and does not consume `reactions.<kind>.max_retries` or `max_continuation_turns`. Those limits stay authoritative for their own reactions.
-  - A session grant raises `max_sessions` only. It does not raise a per-type cap, including a type that falls back to `max_sessions`.
+  - A session grant raises the shared session ceiling only. It does not raise a per-type cap, including a type that falls back to `max_sessions`.
   - When the implementation cap is positive and smaller than the longest stage chain, the load path emits the advisory `dispatch.next.max_sessions_by_type` in addition to the `max_sessions` advisory.
   - A rule that carries `on_exhausted.escalate_to`, and a rule some other rule escalates to, counts only the sessions recorded under its own `rule_name`. Every other rule keeps the issue-wide count, and a stage chain still shares that count. The per-rule count uses the same ceilings, including active session grants on the shared ceiling and not on a per-type cap.
 - `max_tokens` (integer)
@@ -816,7 +820,7 @@ Validation and resolution:
 - `tracker.comments.on_dispatch`, `on_completion`, or `on_failure` resolves to `true`, from the file or from its environment override.
 - A reaction with a non-empty `provider` among `ci_failure`, `review_comments`, `bot_review`, `merge_conflicts`, `auto_merge`, and `merge_completion` sets `escalation: comment`.
 - `tracker.kind` is configured, no `tracker_comment` entry exists, and `reactions.auto_merge.provider` is non-empty: the auto-merge success comment posts only through the implicit subscription.
-- `tracker.kind` is configured, no `tracker_comment` entry exists, and `agent.max_sessions`, `agent.max_tokens`, or `agent.max_cost_usd` is above `0`: the budget-hold comment posts only through the implicit subscription.
+- `tracker.kind` is configured, no `tracker_comment` entry exists, and `agent.max_sessions` is above `0`, `agent.max_sessions_by_label` is set, `agent.max_tokens` is above `0`, or `agent.max_cost_usd` is above `0`: the budget-hold comment posts only through the implicit subscription.
 - An entry that is not `tracker_comment` omits `events`.
 
 No removal date or removal version is set for any deprecated form.

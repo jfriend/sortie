@@ -310,6 +310,12 @@ type AgentConfig struct {
 	// raise a per-type cap.
 	MaxSessionsByType map[string]int
 
+	// MaxSessionsByLabel is agent.max_sessions_by_label. Nil when the
+	// key is absent. Keys are stored lowercase. A matching issue label
+	// replaces MaxSessions as that issue's shared session ceiling; when
+	// several labels match, the highest value wins. Values are at least 1.
+	MaxSessionsByLabel map[string]int
+
 	// StopGraceMS is the period an adapter waits, after sending a
 	// catchable termination signal, for the agent to exit on its own
 	// before it force-terminates the process group. Always positive:
@@ -381,6 +387,114 @@ func (a AgentConfig) SessionTypeCap(sessionType string) (int, bool) {
 		return 0, false
 	}
 	return cap, true
+}
+
+// SessionBudgetActive reports whether any issue can have a finite shared
+// session ceiling: MaxSessions is positive, or a label budget is configured.
+func (a AgentConfig) SessionBudgetActive() bool {
+	return a.MaxSessions > 0 || len(a.MaxSessionsByLabel) > 0
+}
+
+// SessionBudget is the shared session ceiling base for an issue with these
+// labels. Labels match case-insensitively. When several configured labels
+// match, the highest value wins. No match falls back to MaxSessions.
+func (a AgentConfig) SessionBudget(labels []string) int {
+	best := 0
+	matched := false
+	for _, label := range labels {
+		key := strings.ToLower(strings.TrimSpace(label))
+		if key == "" {
+			continue
+		}
+		n, ok := a.MaxSessionsByLabel[key]
+		if !ok {
+			continue
+		}
+		if !matched || n > best {
+			best = n
+			matched = true
+		}
+	}
+	if matched {
+		return best
+	}
+	return a.MaxSessions
+}
+
+// SessionQueryFloor is the smallest finite shared ceiling a candidate might
+// have. It is 0 when no finite ceiling is configured.
+func (a AgentConfig) SessionQueryFloor() int {
+	floor := max(a.MaxSessions, 0)
+	for _, n := range a.MaxSessionsByLabel {
+		if n <= 0 {
+			continue
+		}
+		if floor == 0 {
+			floor = n
+			continue
+		}
+		floor = min(floor, n)
+	}
+	return floor
+}
+
+// parseMaxSessionsByLabel reads agent.max_sessions_by_label. A missing or
+// null key is nil. Keys are trimmed and stored lowercase. An empty key, a
+// case-insensitive duplicate, a non-integer, or a value below 1 is a
+// configuration error on that field path.
+func parseMaxSessionsByLabel(m map[string]any) (map[string]int, error) {
+	raw, exists := m["max_sessions_by_label"]
+	if !exists || raw == nil {
+		return nil, nil
+	}
+	vm, ok := raw.(map[string]any)
+	if !ok {
+		return nil, &ConfigError{
+			Field:   "agent.max_sessions_by_label",
+			Message: "must be a mapping",
+		}
+	}
+	out := make(map[string]int, len(vm))
+	seen := make(map[string]string, len(vm))
+	for _, key := range slices.Sorted(maps.Keys(vm)) {
+		trimmed := strings.TrimSpace(key)
+		if trimmed == "" {
+			return nil, &ConfigError{
+				Field:   "agent.max_sessions_by_label",
+				Message: "label key must be non-empty",
+			}
+		}
+		norm := strings.ToLower(trimmed)
+		if prev, dup := seen[norm]; dup {
+			return nil, &ConfigError{
+				Field:   "agent.max_sessions_by_label." + key,
+				Message: fmt.Sprintf("duplicate label key (collides with %q)", prev),
+			}
+		}
+		seen[norm] = key
+		value := vm[key]
+		if value == nil {
+			return nil, &ConfigError{
+				Field:   "agent.max_sessions_by_label." + key,
+				Message: "must be a positive integer",
+			}
+		}
+		n, err := coerceInt(value)
+		if err != nil {
+			return nil, &ConfigError{
+				Field:   "agent.max_sessions_by_label." + key,
+				Message: integerFaultMessage(err, fmt.Sprintf("invalid integer value: %v", value)),
+			}
+		}
+		if n < 1 {
+			return nil, &ConfigError{
+				Field:   "agent.max_sessions_by_label." + key,
+				Message: "must be a positive integer",
+			}
+		}
+		out[norm] = n
+	}
+	return out, nil
 }
 
 // parseMaxSessionsByType reads agent.max_sessions_by_type. A missing or
@@ -1412,6 +1526,11 @@ func buildAgentConfig(m map[string]any) (AgentConfig, error) {
 		return AgentConfig{}, err
 	}
 
+	maxSessionsByLabel, err := parseMaxSessionsByLabel(m)
+	if err != nil {
+		return AgentConfig{}, err
+	}
+
 	maxTokens, err := coerceIntField(m, "max_tokens", "agent.max_tokens")
 	if err != nil {
 		return AgentConfig{}, err
@@ -1502,6 +1621,7 @@ func buildAgentConfig(m map[string]any) (AgentConfig, error) {
 		MaxConcurrentByState:   byState,
 		MaxSessions:            maxSessions,
 		MaxSessionsByType:      maxSessionsByType,
+		MaxSessionsByLabel:     maxSessionsByLabel,
 		MaxTokens:              maxTokens,
 		MaxCostUSD:             maxCostUSD,
 		MaxDailyCostUSD:        maxDailyCostUSD,

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/orchestrator"
 	"github.com/sortie-ai/sortie/internal/pricing"
 	"github.com/sortie-ai/sortie/internal/storage"
@@ -188,12 +189,13 @@ func holdOf(s Situation, c Context, extra int) (budgetHold, bool) {
 		}
 	}
 	agent := c.Shape.Agent
+	sessionBase := shapeSessionBudget(agent, situationLabels(s))
 	switch {
 	case agent.MaxCostUSD != nil && pricing.CeilingReached(s.Spend.CostUSD, *agent.MaxCostUSD):
 		return budgetHold{money: true, sessions: sessions}, true
 	case agent.MaxTokens != nil && tokens >= int64(*agent.MaxTokens):
 		return budgetHold{tokens: true, sessions: sessions}, true
-	case agent.MaxSessions != nil && sessions >= storage.EffectiveSessions(*agent.MaxSessions, s.Spend.GrantedSessions):
+	case sessionBase > 0 && sessions >= storage.EffectiveSessions(sessionBase, s.Spend.GrantedSessions):
 		return budgetHold{sessions: sessions}, true
 	}
 	return budgetHold{}, false
@@ -209,23 +211,42 @@ func textOrHold(s Situation, c Context, extra int, data map[string]any, free, he
 	data["MoneyHold"] = hold.money
 	data["TokenHold"] = hold.tokens
 	data["Sessions"] = hold.sessions
-	setBudgets(data, c.Shape, s.Spend)
+	setBudgets(data, c.Shape, s)
 	return held
 }
 
 // setBudgets records the budgets the shape sets for the templates that name
 // them. The session ceiling includes spend's active grants.
-func setBudgets(data map[string]any, shape *orchestrator.WorkflowShape, spend *Spend) {
+func setBudgets(data map[string]any, shape *orchestrator.WorkflowShape, s Situation) {
 	if shape.Agent.MaxTokens != nil {
 		data["Budget"] = new(int64(*shape.Agent.MaxTokens))
 	}
-	if shape.Agent.MaxSessions != nil {
+	sessionBase := shapeSessionBudget(shape.Agent, situationLabels(s))
+	if sessionBase > 0 {
 		granted := 0
-		if spend != nil {
-			granted = spend.GrantedSessions
+		if s.Spend != nil {
+			granted = s.Spend.GrantedSessions
 		}
-		data["MaxSessions"] = storage.EffectiveSessions(*shape.Agent.MaxSessions, granted)
+		data["MaxSessions"] = storage.EffectiveSessions(sessionBase, granted)
 	}
+}
+
+func shapeSessionBudget(agent orchestrator.ShapeAgent, labels []string) int {
+	base := 0
+	if agent.MaxSessions != nil {
+		base = *agent.MaxSessions
+	}
+	return config.AgentConfig{MaxSessions: base, MaxSessionsByLabel: agent.MaxSessionsByLabel}.SessionBudget(labels)
+}
+
+func situationLabels(s Situation) []string {
+	if s.Running != nil {
+		return s.Running.IssueLabels
+	}
+	if s.Retry != nil {
+		return s.Retry.IssueLabels
+	}
+	return nil
 }
 
 func ruleNamed(shape *orchestrator.WorkflowShape, name string) *orchestrator.ShapeRule {
@@ -303,7 +324,7 @@ func runPairs(s Situation, c Context) []outcomePair {
 	}
 	if shape.Agent.MaxTokens != nil && r.UsageArrival.ReportsAnyFigure() {
 		stops := outcomePair{condition: "next_if_tokens_reach", text: "next_token_stop", data: newData()}
-		setBudgets(stops.data, shape, s.Spend)
+		setBudgets(stops.data, shape, s)
 		pairs = append(pairs, stops)
 	}
 	return pairs

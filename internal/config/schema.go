@@ -103,6 +103,7 @@ var knownFieldsRegistry = map[string]SectionSchema{
 				{Name: "review", Type: FieldInt},
 				{Name: "fix", Type: FieldInt},
 			}},
+			{Name: "max_sessions_by_label", Type: FieldMap},
 			{Name: "max_tokens", Type: FieldInt},
 			{Name: "max_cost_usd", Type: FieldNumber},
 			{Name: "max_daily_cost_usd", Type: FieldNumber},

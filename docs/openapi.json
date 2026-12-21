@@ -5986,6 +5986,12 @@
               }
             ]
           },
+          "max_sessions_by_label": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "max_sessions_by_type": {
             "additionalProperties": {
               "type": "integer"

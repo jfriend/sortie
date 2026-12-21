@@ -359,7 +359,7 @@ func (o *Orchestrator) recheckIssueBudget(ctx context.Context, issueID string, v
 func holdStillApplies(cfg config.ServiceConfig, held *BudgetExhaustedEntry) bool {
 	switch held.Reason {
 	case budgetReasonSession:
-		limit := storage.EffectiveSessions(cfg.Agent.MaxSessions, held.GrantedSessions)
+		limit := storage.EffectiveSessions(cfg.Agent.SessionBudget(held.IssueIdentity.Labels), held.GrantedSessions)
 		return limit > 0 && held.UsedSessions >= limit
 	case budgetReasonMoney:
 		return held.UsedUSD != nil && cfg.Agent.MaxCostUSD > 0 && pricing.CeilingReached(*held.UsedUSD, cfg.Agent.MaxCostUSD)
@@ -383,7 +383,7 @@ func (o *Orchestrator) maybeHoldAfterRevoke(ctx context.Context, issueID string,
 			entry := &BudgetExhaustedEntry{
 				Reason:         budgetReasonMoney,
 				UsedSessions:   usage.Sessions,
-				BudgetSessions: cfg.Agent.MaxSessions,
+				BudgetSessions: cfg.Agent.SessionBudget(labelsOfIssue(o.state, issueID)),
 				BudgetTokens:   int64(cfg.Agent.MaxTokens),
 				BudgetUSD:      cfg.Agent.MaxCostUSD,
 				ExhaustedAt:    time.Now().UTC(),
@@ -394,18 +394,19 @@ func (o *Orchestrator) maybeHoldAfterRevoke(ctx context.Context, issueID string,
 			return
 		}
 	}
-	if cfg.Agent.MaxSessions > 0 {
+	sessionBase := cfg.Agent.SessionBudget(labelsOfIssue(o.state, issueID))
+	if sessionBase > 0 {
 		count, err := o.store.CountRunHistoryByIssue(ctx, issueID)
 		if err != nil {
 			o.logger.Warn("budget grant revoke could not count sessions", slog.String("issue_id", issueID), slog.Any("error", err))
 			return
 		}
-		limit := storage.EffectiveSessions(cfg.Agent.MaxSessions, view.Sessions)
+		limit := storage.EffectiveSessions(sessionBase, view.Sessions)
 		if count >= limit {
 			entry := &BudgetExhaustedEntry{
 				Reason:         budgetReasonSession,
 				UsedSessions:   count,
-				BudgetSessions: cfg.Agent.MaxSessions,
+				BudgetSessions: sessionBase,
 				BudgetTokens:   int64(cfg.Agent.MaxTokens),
 				BudgetUSD:      cfg.Agent.MaxCostUSD,
 				ExhaustedAt:    time.Now().UTC(),

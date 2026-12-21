@@ -69,6 +69,10 @@ type SessionToolParams struct {
 	// per-type fields out of cost_budget.
 	MaxSessionsByType map[string]int
 
+	// MaxSessionsByLabel is agent.max_sessions_by_label. Nil leaves
+	// label budgets off, and cost_budget reports MaxSessions.
+	MaxSessionsByLabel map[string]int
+
 	// TokenWarningThreshold is the agent.token_warning_percent threshold,
 	// in tokens, reported by cost_budget. 0 omits the warning fields.
 	TokenWarningThreshold int
@@ -130,7 +134,8 @@ func BuildSessionToolRegistry(ctx context.Context, logger *slog.Logger, params S
 		} else {
 			closers = append(closers, openedStore)
 			reg.Register(history.New(buildHistoryQuery(openedStore), params.IssueID))
-			costBudget := budget.New(buildBudgetQuery(openedStore), params.IssueID, params.DispatchID, params.MaxTokens, params.MaxSessions, params.TokenWarningThreshold, params.MaxCostUSD)
+			sessionBase := resolveSessionBudget(ctx, logger, params)
+			costBudget := budget.New(buildBudgetQuery(openedStore), params.IssueID, params.DispatchID, params.MaxTokens, sessionBase, params.TokenWarningThreshold, params.MaxCostUSD)
 			costBudget.SetSessionCaps(params.MaxSessionsByType)
 			reg.Register(costBudget)
 		}
@@ -170,6 +175,27 @@ func BuildSessionToolRegistry(ctx context.Context, logger *slog.Logger, params S
 	}
 
 	return SessionToolRegistry{Registry: reg, Store: combineClosers(closers)}, nil
+}
+
+// resolveSessionBudget is the shared session ceiling base cost_budget
+// reports. A configured label map is matched against the issue's current
+// labels. A failed label read falls back to MaxSessions.
+func resolveSessionBudget(ctx context.Context, logger *slog.Logger, params SessionToolParams) int {
+	agent := config.AgentConfig{
+		MaxSessions:        params.MaxSessions,
+		MaxSessionsByLabel: params.MaxSessionsByLabel,
+	}
+	if len(params.MaxSessionsByLabel) == 0 || params.TrackerAdapter == nil || params.IssueID == "" {
+		return agent.SessionBudget(nil)
+	}
+	got, err := params.TrackerAdapter.FetchIssueStatesAndLabelsByIDs(ctx, []string{params.IssueID})
+	if err != nil {
+		logger.Warn("session budget label read failed, using agent.max_sessions",
+			slog.String("issue_id", params.IssueID),
+			slog.Any("error", err))
+		return agent.SessionBudget(nil)
+	}
+	return agent.SessionBudget(got[params.IssueID].Labels)
 }
 
 // supportsAskOperator reports whether kind runs the ask_operator tool.
