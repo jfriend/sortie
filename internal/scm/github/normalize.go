@@ -1,6 +1,7 @@
 package github
 
 import (
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -17,6 +18,7 @@ type githubIssue struct {
 	State               string                     `json:"state"`
 	StateReason         *string                    `json:"state_reason"`
 	HTMLURL             string                     `json:"html_url"`
+	RepositoryURL       string                     `json:"repository_url"`
 	Labels              []githubLabel              `json:"labels"`
 	Assignees           []githubUser               `json:"assignees"`
 	Type                *githubIssueType           `json:"type"`
@@ -159,23 +161,73 @@ func (a *GitHubAdapter) qualifyDisplayID(issue *domain.Issue) {
 
 // normalizeBlockers converts blocker issue responses to
 // [domain.BlockerRef] values. Returns a non-nil empty slice when
-// input is empty. owner and repo qualify each ref's DisplayID the
-// same way an issue's own DisplayID is qualified.
+// input is empty. owner and repo qualify each same-repository ref's
+// DisplayID the same way an issue's own DisplayID is qualified.
+//
+// A blocker whose repository_url or html_url names a different
+// repository keeps that repository in DisplayID. Its labels belong
+// to the other repository's vocabulary, so its state is derived from
+// the native open/closed flag alone: a closed foreign blocker reads
+// as the first configured terminal state, and an open one reads no
+// state, which the dispatch gate treats as non-terminal.
 func normalizeBlockers(blockers []githubIssue, model *issuekit.LabelStateModel, states issuekit.LabelStates, owner, repo string) []domain.BlockerRef {
 	refs := make([]domain.BlockerRef, 0, len(blockers))
 	for _, b := range blockers {
 		num := strconv.Itoa(b.Number)
+		blockerOwner, blockerRepo := blockerRepository(b, owner, repo)
+		foreign := !strings.EqualFold(blockerOwner, owner) || !strings.EqualFold(blockerRepo, repo)
+
+		labels := githubLabelNames(b.Labels)
+		if foreign {
+			labels = nil
+		}
+
 		ref := domain.BlockerRef{
 			ID:         num,
 			Identifier: num,
-			State:      model.Derive(states, num, githubLabelNames(b.Labels), isClosed(b)),
-		}
-		if ref.DisplayID == "" {
-			ref.DisplayID = qualifyIdentifier(owner, repo, num)
+			State:      model.Derive(states, num, labels, isClosed(b)),
+			DisplayID:  qualifyIdentifier(blockerOwner, blockerRepo, num),
 		}
 		refs = append(refs, ref)
 	}
 	return refs
+}
+
+// blockerRepository returns the owner and repository a blocker issue
+// belongs to. repository_url is preferred; html_url is the fallback
+// when the payload omits it. An unparseable or absent URL keeps the
+// configured repository, which is the common same-repo case.
+func blockerRepository(b githubIssue, owner, repo string) (string, string) {
+	if gotOwner, gotRepo, ok := repoFromGitHubURL(b.RepositoryURL); ok {
+		return gotOwner, gotRepo
+	}
+	if gotOwner, gotRepo, ok := repoFromGitHubURL(b.HTMLURL); ok {
+		return gotOwner, gotRepo
+	}
+	return owner, repo
+}
+
+// repoFromGitHubURL extracts owner and repository from a GitHub API
+// repository_url (`.../repos/{owner}/{repo}`) or a web html_url
+// (`.../{owner}/{repo}/issues/{n}`).
+func repoFromGitHubURL(raw string) (owner, repo string, ok bool) {
+	if raw == "" {
+		return "", "", false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", "", false
+	}
+	parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+	for i := 0; i+2 < len(parts); i++ {
+		if parts[i] == "repos" && parts[i+1] != "" && parts[i+2] != "" {
+			return parts[i+1], parts[i+2], true
+		}
+	}
+	if len(parts) >= 4 && (parts[2] == "issues" || parts[2] == "pull") && parts[0] != "" && parts[1] != "" {
+		return parts[0], parts[1], true
+	}
+	return "", "", false
 }
 
 // normalizeComments converts GitHub comment responses to

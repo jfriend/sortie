@@ -50,6 +50,7 @@ var (
 
 	_ domain.CommentAuthorAccessReader = (*GitHubAdapter)(nil)
 	_ domain.ProjectLinker             = (*GitHubAdapter)(nil)
+	_ domain.BlockerReader             = (*GitHubAdapter)(nil)
 )
 
 // maxPages is the upper bound on paginated fetches. At 50 items per
@@ -379,7 +380,7 @@ func (a *GitHubAdapter) FetchIssueBlockers(ctx context.Context, issueID string) 
 
 func (a *GitHubAdapter) fetchBlockers(ctx context.Context, issueID string, states issuekit.LabelStates) ([]domain.BlockerRef, error) {
 	path := "/repos/" + a.owner + "/" + a.repo + "/issues/" + url.PathEscape(issueID) + "/dependencies/blocked_by"
-	params := url.Values{"per_page": {"50"}}
+	params := url.Values{"per_page": {"100"}}
 
 	paginator := httpkit.NewLinkPaginator(a.client, path, params, func(body []byte) ([]githubIssue, error) {
 		var blockers []githubIssue
