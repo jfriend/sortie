@@ -48,7 +48,7 @@ function start_service(once_mode):
   once = null
   if once_mode:
     once = {polled: false, poll_failed: false, interrupted: false, timed_out: false, follow_reactions: issue_scope is set, timeout: once_timeout, deadline: 0, candidates: {}, deferred: {}, outcomes: {}}  // deferred: issue_id -> slot or tick; outcomes: issue_id -> (identifier, run outcome); follow_reactions is false for plain --once; timeout 0 means 15 minutes and a negative timeout means no deadline
-    if cfg.agent.max_sessions == 0 and cfg.agent.max_tokens == 0 and cfg.agent.max_cost_usd == 0:
+    if cfg.agent.max_sessions == 0 and cfg.agent.max_sessions_by_label is empty and cfg.agent.max_tokens == 0 and cfg.agent.max_cost_usd == 0:
       log_warn("--once keeps starting sessions for an issue until it leaves the active states because agent.max_sessions, agent.max_tokens, and agent.max_cost_usd are all 0; set one of them to cap the run")
 
   schedule_tick(delay_ms=0)

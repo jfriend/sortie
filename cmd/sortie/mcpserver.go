@@ -217,6 +217,7 @@ func sessionToolParamsFromEnv(getenv func(string) string, cfg config.ServiceConf
 		MaxCostUSD:            cfg.Agent.MaxCostUSD,
 		MaxSessions:           cfg.Agent.MaxSessions,
 		MaxSessionsByType:     cfg.Agent.MaxSessionsByType,
+		MaxSessionsByLabel:    cfg.Agent.MaxSessionsByLabel,
 		TokenWarningThreshold: cfg.Agent.TokenWarningThreshold(),
 		Notifications:         cfg.Notifications.Backends,
 		Questions:             cfg.Questions,

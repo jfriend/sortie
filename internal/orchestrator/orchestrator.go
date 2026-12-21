@@ -906,6 +906,7 @@ func (o *Orchestrator) Run(ctx context.Context) {
 				Logger:                 o.logger,
 				MaxSessions:            cfg.Agent.MaxSessions,
 				SessionCaps:            cfg.Agent.MaxSessionsByType,
+				SessionBudgetsByLabel:  cfg.Agent.MaxSessionsByLabel,
 				MaxConsecutiveAbsences: cfg.Agent.MaxConsecutiveAbsences,
 				HandoffParkingLabel:    o.handoffParkingLabel,
 				HandoffEvidencePolicy:  cfg.Tracker.HandoffEvidence,
@@ -1235,6 +1236,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	o.state.StallTimeoutMS = cfg.Agent.StallTimeoutMS
 	o.state.MaxSessions = cfg.Agent.MaxSessions
 	o.state.MaxSessionsByType = maps.Clone(cfg.Agent.MaxSessionsByType)
+	o.state.MaxSessionsByLabel = maps.Clone(cfg.Agent.MaxSessionsByLabel)
 	o.state.StageChains = cfg.Dispatch.Chains()
 	o.state.RuleAgents = o.ruleAgents(cfg)
 	o.prepareConfiguredModels(cfg)
@@ -2432,7 +2434,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 	if grantErr != nil {
 		o.logger.Warn("budget grant query failed, retaining previous grants", slog.Any("error", grantErr))
 	}
-	if cfg.Agent.MaxSessions == 0 && cfg.Agent.MaxTokens == 0 && cfg.Agent.MaxCostUSD == 0 && !cfg.Agent.TypedSessionCaps() {
+	if !cfg.Agent.SessionBudgetActive() && cfg.Agent.MaxTokens == 0 && cfg.Agent.MaxCostUSD == 0 && !cfg.Agent.TypedSessionCaps() {
 		prior := o.state.BudgetExhausted
 		o.state.BudgetExhausted = make(map[string]*BudgetExhaustedEntry)
 		syncBudgetPasses(ctx, o.store, prior, o.state.BudgetExhausted, o.logger)
@@ -2448,18 +2450,20 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 	displayIDByID := make(map[string]string, len(sorted))
 	identityByID := make(map[string]IssueIdentity, len(sorted))
 	issueByID := make(map[string]domain.Issue, len(sorted))
+	labelsByID := make(map[string][]string, len(sorted))
 	for i, issue := range sorted {
 		candidateIDs[i] = issue.ID
 		identifierByID[issue.ID] = issue.Identifier
 		displayIDByID[issue.ID] = issue.DisplayID
 		identityByID[issue.ID] = issueIdentityOf(issue)
 		issueByID[issue.ID] = issue
+		labelsByID[issue.ID] = issue.Labels
 	}
 
 	prior := o.state.BudgetExhausted
 	fresh := make(map[string]*BudgetExhaustedEntry)
 	now := time.Now().UTC()
-	budgets := o.loadRuleBudgets(ctx, cfg, candidateIDs)
+	budgets := o.loadRuleBudgets(ctx, cfg, sorted)
 	if budgets.ok && cfg.Dispatch.HasEscalation() {
 		for _, issue := range sorted {
 			granted := 0
@@ -2475,7 +2479,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 				now:      now,
 				log:      o.logger,
 			}, issue, func(ruleName string) (sessionSpend, bool, error) {
-				spend, exhausted := budgets.spend(cfg, ruleName, issue.ID, granted)
+				spend, exhausted := budgets.spend(cfg, ruleName, issue.ID, granted, cfg.Agent.SessionBudget(issue.Labels))
 				return spend, exhausted, nil
 			}); err != nil {
 				continue
@@ -2496,8 +2500,8 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 	// post a second comment for a hold that never ended.
 	budgetEvidenceComplete := true
 
-	if cfg.Agent.MaxSessions > 0 {
-		counts, qErr := o.store.QueryBudgetExhaustedIssues(ctx, candidateIDs, cfg.Agent.MaxSessions, storage.SessionBudgetFilter{})
+	if cfg.Agent.SessionBudgetActive() {
+		counts, qErr := o.store.QueryBudgetExhaustedIssues(ctx, candidateIDs, sessionQueryCap(cfg.Agent), storage.SessionBudgetFilter{})
 		if qErr != nil {
 			o.logger.Warn("budget exhaustion query failed, retaining previous set",
 				slog.Any("error", qErr),
@@ -2511,6 +2515,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 				foldedForward[id] = struct{}{}
 			}
 		} else {
+			counts = filterSessionBudgetCounts(cfg.Agent, labelsByID, counts, grants)
 			for id, count := range counts {
 				used := count
 				if budgets.ok {
@@ -2531,7 +2536,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 					IssueIdentity:  identityByID[id],
 					Reason:         budgetReasonSession,
 					UsedSessions:   used,
-					BudgetSessions: cfg.Agent.MaxSessions,
+					BudgetSessions: cfg.Agent.SessionBudget(labelsByID[id]),
 					BudgetTokens:   int64(cfg.Agent.MaxTokens),
 					BudgetUSD:      cfg.Agent.MaxCostUSD,
 				}
@@ -2579,7 +2584,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 							IssueIdentity:  identityByID[id],
 							Reason:         budgetReasonToken,
 							UsedSessions:   usage.Sessions,
-							BudgetSessions: cfg.Agent.MaxSessions,
+							BudgetSessions: cfg.Agent.SessionBudget(labelsByID[id]),
 							BudgetTokens:   int64(cfg.Agent.MaxTokens),
 							BudgetUSD:      cfg.Agent.MaxCostUSD,
 						}
@@ -2616,7 +2621,7 @@ func (o *Orchestrator) rebuildBudgetExhausted(ctx context.Context, cfg config.Se
 							IssueIdentity:  identityByID[id],
 							Reason:         budgetReasonMoney,
 							UsedSessions:   usage.Sessions,
-							BudgetSessions: cfg.Agent.MaxSessions,
+							BudgetSessions: cfg.Agent.SessionBudget(labelsByID[id]),
 							BudgetTokens:   int64(cfg.Agent.MaxTokens),
 							BudgetUSD:      cfg.Agent.MaxCostUSD,
 						}

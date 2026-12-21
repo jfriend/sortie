@@ -790,10 +790,11 @@ func toServedRunningEntry(e orchestrator.SnapshotRunningEntry, snap orchestrator
 	if snap.MaxCostUSD > 0 {
 		resp.BudgetUSD = new(snap.MaxCostUSD)
 	}
-	if snap.MaxSessions > 0 {
-		resp.BudgetSessions = new(snap.MaxSessions)
+	sessionBase := snapshotSessionBudget(snap, e.IssueLabels)
+	if sessionBase > 0 {
+		resp.BudgetSessions = new(sessionBase)
 	}
-	resp.applyBudgetGrants(snap.MaxSessions, issueGrantView(snap, e.IssueID))
+	resp.applyBudgetGrants(sessionBase, issueGrantView(snap, e.IssueID))
 
 	resp.EstimatedCostUSD, resp.CostStatus = liveCostOf(e)
 	resp.IssueEstimatedCostUSD, resp.IssueCostStatus = issueCost(e.IssueUsage, resp.UsedTokens, resp.UsedTokensComplete, sessionPartOf(e))
@@ -1510,7 +1511,7 @@ func (s *Server) withIssueHistory(w http.ResponseWriter, r *http.Request, identi
 	if len(page) == 0 {
 		if detail != nil {
 			detail.situation.Spend = spendOf(0, 0, issueCostUSD(nil, detail.situation.Running), issueGrantView(snap, issueID))
-			detail.applyBudgetGrants(snap.MaxSessions, issueGrantView(snap, issueID))
+			detail.applyBudgetGrants(detailSessionBudget(snap, detail), issueGrantView(snap, issueID))
 			if err := s.attachIssuePRLoop(ctx, detail, snap, words.Shape, nil); err != nil {
 				s.historyReadFailed(w, r, err)
 				return nil, false
@@ -1536,7 +1537,7 @@ func (s *Server) withIssueHistory(w http.ResponseWriter, r *http.Request, identi
 		detail.StatusText, detail.StatusTextFull = sentencesOf(sentence.Entry{Finished: finishedOf(newest, outcome, hasOutcome)}, words)
 	}
 	detail.situation.Spend = spendOf(totals.Usage.Sessions, totals.Usage.UncachedTokens, issueCostUSD(&totals.Usage, detail.situation.Running), issueGrantView(snap, issueID))
-	detail.applyBudgetGrants(snap.MaxSessions, issueGrantView(snap, issueID))
+	detail.applyBudgetGrants(detailSessionBudget(snap, detail), issueGrantView(snap, issueID))
 	var chains [][]string
 	if words.Shape != nil {
 		chains = words.Shape.Dispatch.Chains
@@ -2087,7 +2088,7 @@ func buildIssueDetail(identifier, issueID string, snap orchestrator.RuntimeSnaps
 		NextOutcomes:     []nextOutcomeResponse{},
 		situation:        situation,
 	}
-	detail.applyBudgetGrants(snap.MaxSessions, issueGrantView(snap, entryIssueID))
+	detail.applyBudgetGrants(detailSessionBudget(snap, detail), issueGrantView(snap, entryIssueID))
 	return detail
 }
 

@@ -49,6 +49,7 @@ type ShapeAgent struct {
 	MaxRetryBackoffMS          int            `json:"max_retry_backoff_ms"`
 	MaxSessions                *int           `json:"max_sessions"`
 	MaxSessionsByType          map[string]int `json:"max_sessions_by_type,omitempty"`
+	MaxSessionsByLabel         map[string]int `json:"max_sessions_by_label,omitempty"`
 	MaxTokens                  *int           `json:"max_tokens"`
 	MaxCostUSD                 *float64       `json:"max_cost_usd"`
 	MaxConcurrentAgents        int            `json:"max_concurrent_agents"`
@@ -224,6 +225,7 @@ func (o *Orchestrator) WorkflowShape() WorkflowShape {
 			MaxRetryBackoffMS:          cfg.Agent.MaxRetryBackoffMS,
 			MaxSessions:                positiveOrNil(cfg.Agent.MaxSessions),
 			MaxSessionsByType:          maps.Clone(cfg.Agent.MaxSessionsByType),
+			MaxSessionsByLabel:         maps.Clone(cfg.Agent.MaxSessionsByLabel),
 			MaxTokens:                  positiveOrNil(cfg.Agent.MaxTokens),
 			MaxCostUSD:                 positiveOrNil(cfg.Agent.MaxCostUSD),
 			MaxConcurrentAgents:        cfg.Agent.MaxConcurrentAgents,

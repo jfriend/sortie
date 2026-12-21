@@ -83,3 +83,38 @@ func TestGrantOnLoop_BoundsRevokeAndHold(t *testing.T) {
 		t.Errorf("IssueGrants = %+v, want the revoked grant gone from the active map", state.IssueGrants)
 	}
 }
+
+func TestGrantOnLoop_RaisesLabelSessionBudget(t *testing.T) {
+	t.Parallel()
+
+	store := openInMemoryStore(t)
+	state := NewState(1000, 1, 0, nil, AgentTotals{})
+	state.BudgetExhausted["ISS-1"] = &BudgetExhaustedEntry{
+		Identifier:     "MT-1",
+		Reason:         budgetReasonSession,
+		UsedSessions:   8,
+		BudgetSessions: 8,
+		IssueIdentity:  IssueIdentity{Labels: []string{"risk:R0"}},
+	}
+	wm := &stubWorkflowManager{config: config.ServiceConfig{Agent: config.AgentConfig{
+		MaxSessions:        10,
+		MaxSessionsByLabel: map[string]int{"risk:r0": 8},
+	}}}
+	o := NewOrchestrator(OrchestratorParams{
+		State:           state,
+		Logger:          slog.New(slog.DiscardHandler),
+		WorkflowManager: wm,
+		Store:           store,
+		GrantBounds:     storage.DefaultGrantBounds(),
+	})
+
+	recorded := o.grantOnLoop(context.Background(), GrantRequest{
+		Issue: "MT-1", Kind: storage.BudgetGrantSessions, Amount: 1, Reason: "one more pass", ApprovedBy: "alice", Actor: "supervisor", Source: storage.BudgetGrantSourceCLI,
+	})
+	if recorded.Status != GrantRecorded {
+		t.Fatalf("grant = %v %s, want recorded", recorded.Status, recorded.Message)
+	}
+	if _, held := state.BudgetExhausted["ISS-1"]; held {
+		t.Error("BudgetExhausted still holds ISS-1, want the grant to clear an 8-of-8 label hold")
+	}
+}

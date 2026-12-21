@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/grantauth"
 	"github.com/sortie-ai/sortie/internal/orchestrator"
 	"github.com/sortie-ai/sortie/internal/sentence"
@@ -112,6 +113,30 @@ func spendOf(sessions int, tokens int64, cost float64, view storage.IssueGrantVi
 		CostUSD:         cost,
 		GrantedSessions: view.Sessions,
 	}
+}
+
+func snapshotSessionBudget(snap orchestrator.RuntimeSnapshotResult, labels []string) int {
+	return config.AgentConfig{
+		MaxSessions:        snap.MaxSessions,
+		MaxSessionsByLabel: snap.MaxSessionsByLabel,
+	}.SessionBudget(labels)
+}
+
+func detailSessionBudget(snap orchestrator.RuntimeSnapshotResult, detail *issueDetailResponse) int {
+	if detail == nil {
+		return snap.MaxSessions
+	}
+	labels := detail.Issue.Labels
+	if labels == nil && detail.Running != nil {
+		labels = detail.Running.IssueLabels
+	}
+	if labels == nil && detail.BudgetExhausted != nil {
+		labels = detail.BudgetExhausted.IssueLabels
+	}
+	if labels == nil && detail.Retry != nil {
+		labels = detail.Retry.IssueLabels
+	}
+	return snapshotSessionBudget(snap, labels)
 }
 
 func issueGrantView(snap orchestrator.RuntimeSnapshotResult, issueID string) storage.IssueGrantView {
