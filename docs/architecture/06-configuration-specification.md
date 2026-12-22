@@ -290,6 +290,18 @@ This section is intentionally redundant so a coding agent can implement the conf
 - `readiness.gate.refine_agent.prompt`: string, optional; inline template text, or a path relative to the workflow file when the value has no spaces and no `{{`; parsed at load; empty uses the built-in prompt
 - `readiness.gate.refine_agent.max_turns`: integer greater than 0, required when `enabled` is true
 - `readiness.gate.refine_agent.max_cost_usd`: number greater than 0, required when `enabled` is true
+- `readiness.gate.stages`: ordered sequence of readiness stages, optional; setting it together with `readiness.gate.refine_agent` is an error; a lone `refine_agent` normalizes into one `spec_refine` stage named `refine` gated on the `trigger` verdicts
+- `readiness.gate.stages[].name`: string, required, unique, matching `[a-zA-Z0-9_-]+`
+- `readiness.gate.stages[].kind`: `spec_eval` or `spec_refine`, required
+- `readiness.gate.stages[].enabled`: boolean, default `true`; a disabled stage is validated and skipped
+- `readiness.gate.stages[].agent.kind` / `.model` / `.effort` / `.args`: the stage's agent; kind is required when the stage is enabled and must be registered when the load has a probe; effort forwards through the kind's effort key; args, when set, replaces launch arguments
+- `readiness.gate.stages[].prompt`: string, optional; inline template text or a workflow-relative path like `refine_agent.prompt`, compiled against the readiness template context; empty uses the built-in prompt for the kind
+- `readiness.gate.stages[].turn_timeout_ms`: integer greater than 0, optional; overrides `agent.turn_timeout_ms` for the stage
+- `readiness.gate.stages[].max_turns` / `.max_cost_usd`: required greater than 0 when the stage is enabled; the agent CLI step limit and per-stage cost cap
+- `readiness.gate.stages[].max_tokens`: integer greater than 0, optional per-stage token ceiling
+- `readiness.gate.stages[].checkout`: boolean, optional; overrides `readiness.gate.refine_checkout` for the stage
+- `readiness.gate.stages[].on_error`: `park` (default) or `refine`; `refine` is valid only on `spec_eval` and treats a failed evaluation as a refine verdict with a synthetic gap
+- `readiness.gate.stages[].when`: map, optional; every populated condition must match: `labels_any`, `labels_none`, `risk_tiers` (label `R2` or `risk:R2`), `score_below` (0 to 5), `deterministic_verdicts`, `failed_criteria_any`, `prior_verdicts`, and `prior_stage` (an earlier stage name)
 - `server.port` (extension): integer, optional; overrides the default server port (7678); `0` disables the HTTP server; CLI `--port` takes precedence
 - `server.host` (extension): string (IP address), optional; overrides the default bind address (`127.0.0.1`); must be a parseable IP; CLI `--host` takes precedence; restart required
 - `token_rates` (extension): map, optional; keys are agent kinds or model names, each entry a map of `input_per_mtok`, `output_per_mtok`, `cache_read_per_mtok`, and `cache_write_per_mtok` in USD per million tokens; a kind entry prices every model of its kind alike and keeps the input-rate fallback for an unset cache rate; a model entry for a model no table lists should set every rate, and one that does not draws a `sortie validate` warning and prices the classes it sets; applies on reload; see Section 13.5

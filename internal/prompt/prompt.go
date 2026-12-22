@@ -270,6 +270,128 @@ func WithCommentFeed(cf CommentFeedContext) RenderOption {
 	}
 }
 
+// ReadinessCriterion is one deterministic readiness criterion in the
+// template form passed to readiness stage prompts.
+type ReadinessCriterion struct {
+	ID     string
+	Name   string
+	Grade  string
+	Reason string
+	Gap    string
+}
+
+// ReadinessGap is one structured gap from a prior readiness stage.
+type ReadinessGap struct {
+	Stage       string
+	Category    string
+	Severity    string
+	Description string
+	Files       []string
+	Symbols     []string
+}
+
+// ReadinessPriorStage summarizes one completed readiness stage.
+type ReadinessPriorStage struct {
+	Name    string
+	Kind    string
+	Verdict string
+	Summary string
+	Gaps    []ReadinessGap
+}
+
+// ReadinessContext carries the deterministic score and prior stage
+// results into the "readiness" template variable of a readiness stage
+// prompt. The zero value renders empty lists and a zero score, so
+// templates may reference the keys on every render.
+type ReadinessContext struct {
+	Score           float64
+	Verdict         string
+	DesignUnsettled bool
+	Criteria        []ReadinessCriterion
+	PriorStages     []ReadinessPriorStage
+	CurrentSpec     string
+	StageName       string
+	StageKind       string
+}
+
+func readinessContextToMap(rc ReadinessContext) map[string]any {
+	criteria := make([]map[string]any, 0, len(rc.Criteria))
+	failed := make([]map[string]any, 0, len(rc.Criteria))
+	for _, c := range rc.Criteria {
+		m := map[string]any{
+			"id":     c.ID,
+			"name":   c.Name,
+			"grade":  c.Grade,
+			"reason": c.Reason,
+			"gap":    c.Gap,
+		}
+		criteria = append(criteria, m)
+		if c.Grade != "pass" && c.Grade != "" {
+			failed = append(failed, m)
+		}
+	}
+	priorStages := make([]map[string]any, 0, len(rc.PriorStages))
+	priorGaps := make([]map[string]any, 0)
+	for _, ps := range rc.PriorStages {
+		gaps := make([]map[string]any, 0, len(ps.Gaps))
+		for _, g := range ps.Gaps {
+			gm := readinessGapToMap(ps.Name, g)
+			gaps = append(gaps, gm)
+			priorGaps = append(priorGaps, gm)
+		}
+		priorStages = append(priorStages, map[string]any{
+			"name":    ps.Name,
+			"kind":    ps.Kind,
+			"verdict": ps.Verdict,
+			"summary": ps.Summary,
+			"gaps":    gaps,
+		})
+	}
+	return map[string]any{
+		"score":            rc.Score,
+		"verdict":          rc.Verdict,
+		"design_unsettled": rc.DesignUnsettled,
+		"criteria":         criteria,
+		"failed_criteria":  failed,
+		"prior_stages":     priorStages,
+		"prior_gaps":       priorGaps,
+		"current_spec":     rc.CurrentSpec,
+		"stage_name":       rc.StageName,
+		"stage_kind":       rc.StageKind,
+	}
+}
+
+func readinessGapToMap(stage string, g ReadinessGap) map[string]any {
+	name := g.Stage
+	if name == "" {
+		name = stage
+	}
+	return map[string]any{
+		"stage":       name,
+		"category":    g.Category,
+		"severity":    g.Severity,
+		"description": g.Description,
+		"files":       nonNilStrings(g.Files),
+		"symbols":     nonNilStrings(g.Symbols),
+	}
+}
+
+func nonNilStrings(list []string) []string {
+	if list == nil {
+		return []string{}
+	}
+	return list
+}
+
+// WithReadiness returns a [RenderOption] that sets the "readiness"
+// template variable from rc. Readiness stage prompts receive it; other
+// templates see the empty default.
+func WithReadiness(rc ReadinessContext) RenderOption {
+	return func(m map[string]any) {
+		m["readiness"] = readinessContextToMap(rc)
+	}
+}
+
 // WithBaseBranch returns a [RenderOption] that sets the "base_branch"
 // template variable. The refinement prompt uses it; other templates do
 // not receive the key unless a caller passes this option.
@@ -300,6 +422,7 @@ func (t *Template) Render(issue map[string]any, attempt any, run RunContext, opt
 		"stage":        stageContextToMap(StageContext{}),
 		"park":         nil,
 		"comment_feed": commentFeedContextToMap(CommentFeedContext{}),
+		"readiness":    readinessContextToMap(ReadinessContext{}),
 	}
 	for _, k := range continuationKeys {
 		templateVars[k.name] = nil

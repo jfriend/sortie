@@ -34,6 +34,25 @@ func AgentKindEffortAdvisories(cfg config.ServiceConfig, metaOf func(kind string
 		})
 	}
 
+	for i, stage := range cfg.Readiness.Gate.EffectiveStages() {
+		if stage.Agent.Effort == "" {
+			continue
+		}
+		meta, registered := metaOf(stage.Agent.Kind)
+		if !registered || meta.EffortForwarding != registry.EffortNotForwarded {
+			continue
+		}
+		advisories = append(advisories, config.Advisory{
+			Check:   "agent.effort.not_forwarded",
+			Text:    fmt.Sprintf("readiness.gate.stages[%d].agent.effort has no effect: agent kind %s passes no reasoning level to its agent", i, strconv.Quote(stage.Agent.Kind)),
+			Message: "effort setting has no effect for this agent kind",
+			Attrs: []slog.Attr{
+				slog.String("agent_kind", stage.Agent.Kind),
+				slog.String("stage_name", stage.Name),
+			},
+		})
+	}
+
 	for i, rule := range cfg.Dispatch.Rules {
 		if rule.SettingsKind == "" {
 			continue

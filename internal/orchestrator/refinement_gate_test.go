@@ -262,7 +262,7 @@ func TestRefinementGateRefinesThenDispatches(t *testing.T) {
 	env := newGateEnv(t, armedGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady, readiness.VerdictReady, readiness.VerdictReady}})
 	env.tick(t)
 	entry := env.running()
-	if entry == nil || entry.JobKind != jobKindRefinement || entry.AgentKind != "refine" {
+	if entry == nil || entry.JobKind != storage.SpecRefineJobKind || entry.AgentKind != "refine" {
 		t.Fatalf("running = %+v, want one refinement session", entry)
 	}
 	if env.issue.Description != originalBody {
@@ -294,7 +294,7 @@ func TestRefinementGateRefinesThenDispatches(t *testing.T) {
 	if len(env.prompts) == 0 || !strings.Contains(env.prompts[0], originalBody) {
 		t.Fatalf("refinement prompt = %q, want the original body", env.prompts)
 	}
-	if len(env.store.runHistories) != 1 || env.store.runHistories[0].JobKind != jobKindRefinement {
+	if len(env.store.runHistories) != 1 || env.store.runHistories[0].JobKind != storage.SpecRefineJobKind {
 		t.Fatalf("run history = %+v, want one refinement run", env.store.runHistories)
 	}
 
@@ -354,7 +354,7 @@ func TestRefinementGateScratchThenCodingDispatch(t *testing.T) {
 	if strings.Contains(logs.String(), "handoff withheld by evidence policy") || strings.Contains(logs.String(), "handoff evidence") {
 		t.Errorf("refinement logged an evidence-policy decision\nlogs: %s", logs.String())
 	}
-	if len(env.store.runHistories) != 1 || env.store.runHistories[0].JobKind != jobKindRefinement {
+	if len(env.store.runHistories) != 1 || env.store.runHistories[0].JobKind != storage.SpecRefineJobKind {
 		t.Fatalf("run history = %+v, want one refinement run", env.store.runHistories)
 	}
 	if env.store.runHistories[0].Status != "succeeded" || env.store.runHistories[0].Error != nil {
@@ -824,7 +824,7 @@ func TestRefinementRunsASingleOuterTurn(t *testing.T) {
 		return domain.TurnResult{SessionID: "sess-refine", ExitReason: domain.EventTurnCompleted, Output: openQuestion}, nil
 	}
 	env.tick(t)
-	if entry := env.running(); entry == nil || entry.JobKind != jobKindRefinement {
+	if entry := env.running(); entry == nil || entry.JobKind != storage.SpecRefineJobKind {
 		t.Fatalf("running = %+v, want a refinement session", entry)
 	}
 	result := env.finish(t)

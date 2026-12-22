@@ -682,7 +682,7 @@ const sessionBudgetRow = `status NOT IN ('ci_failed', 'usage_limited', 'provider
 // sessionTypeExpr classifies a row the same way [storage.SessionType] does.
 // The kind lists come from that function's tables so the two cannot drift.
 var sessionTypeExpr = `CASE
-  WHEN COALESCE(job_kind, '') = '` + storage.RefinementJobKind + `' THEN ''
+  WHEN COALESCE(job_kind, '') IN (` + sqlStringList(storage.RefinementJobKinds()) + `) THEN ''
   WHEN COALESCE(reaction_kind, '') = '' AND COALESCE(job_kind, '') = '' THEN '` + storage.SessionTypeImplementation + `'
   WHEN COALESCE(reaction_kind, '') IN (` + sqlStringList(storage.ReviewReactionKinds()) + `) THEN '` + storage.SessionTypeReview + `'
   WHEN COALESCE(reaction_kind, '') IN (` + sqlStringList(storage.FixReactionKinds()) + `) THEN '` + storage.SessionTypeFix + `'

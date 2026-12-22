@@ -13,6 +13,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/logging"
 	"github.com/sortie-ai/sortie/internal/prompt"
 	"github.com/sortie-ai/sortie/internal/readiness"
+	"github.com/sortie-ai/sortie/internal/registry"
 	"github.com/sortie-ai/sortie/internal/storage"
 	"github.com/sortie-ai/sortie/internal/workspace"
 )
@@ -24,6 +25,51 @@ const jobKindRefinement = "refinement"
 // refinementTemplateID is the template key of the built-in refinement
 // prompt. It is not a workflow template.
 const refinementTemplateID = "sortie-refinement"
+
+// specEvalTemplateID is the template key of the built-in spec_eval
+// prompt. It is not a workflow template.
+const specEvalTemplateID = "sortie-spec-eval"
+
+// isRefinementJobKind reports whether a run job kind marks any
+// readiness pipeline session, legacy refinement included.
+func isRefinementJobKind(kind string) bool {
+	return storage.IsRefinementJobKind(kind)
+}
+
+// stageJobKind returns the run_history job_kind of one stage run.
+func stageJobKind(stage config.ReadinessStageConfig) string {
+	if stage.Kind == config.StageKindSpecEval {
+		return storage.SpecEvalJobKind
+	}
+	return storage.SpecRefineJobKind
+}
+
+// ReadinessStageResult is one completed readiness stage, handed to
+// [Orchestrator.OnStageResult] and the "readiness stage finished"
+// structured log. StageKind is "spec_eval" or "spec_refine" and
+// StageName is the stage's configured name, so stage telemetry can
+// attribute tokens and cost per stage without touching pipeline
+// control flow.
+type ReadinessStageResult struct {
+	IssueID          string
+	Identifier       string
+	StageName        string
+	StageKind        string
+	AgentKind        string
+	Model            string
+	Provider         string
+	Effort           string
+	Verdict          string
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	CostUSD          *float64
+	CostStatus       string
+	Duration         time.Duration
+	ExitKind         WorkerExitKind
+	Err              error
+}
 
 const (
 	refineNone refineAction = iota
@@ -45,11 +91,12 @@ type refinePlan struct {
 	Adapter    domain.AgentAdapter
 	Settings   AttemptSettings
 	Override   *dispatchOverride
-
-	// Provider and BillingMode are the refinement stage's configured
-	// telemetry labels, frozen onto the entry at dispatch.
+	// Provider and BillingMode are the stage's configured telemetry
+	// labels, frozen onto the entry at dispatch.
 	Provider    string
 	BillingMode string
+	// Stage is the pipeline stage this plan dispatches.
+	Stage config.ReadinessStageConfig
 }
 
 // dispatchOverride is read by the worker from the dispatch context. The
@@ -65,6 +112,15 @@ type dispatchOverride struct {
 	Template           *prompt.Template
 	TemplateID         string
 	Spec               string
+	// TurnTimeoutMS, when positive, bounds this dispatch's turns
+	// instead of agent.turn_timeout_ms.
+	TurnTimeoutMS int
+	// Readiness supplies the readiness template variable of a stage
+	// prompt; nil leaves the empty default.
+	Readiness *prompt.ReadinessContext
+	// Checkout, when set, overrides the gate's refine_checkout for
+	// this stage's scratch checkout.
+	Checkout *bool
 }
 
 type dispatchOverrideKey struct{}
@@ -85,6 +141,26 @@ type refinementExit struct {
 	Output   string
 	ExitKind WorkerExitKind
 	Err      error
+	// StageName and StageKind identify the pipeline stage that ran;
+	// StageKind is the stage kind ("spec_eval" or "spec_refine"),
+	// empty only for a legacy refinement dispatch.
+	StageName string
+	StageKind string
+	// AgentKind, Model, and Effort are the stage's configured agent.
+	AgentKind string
+	Model     string
+	Effort    string
+	// Provider is the resolved stage telemetry provider label.
+	Provider string
+	// CostUSD and CostStatus are the run's recorded cost, when priced.
+	CostUSD    *float64
+	CostStatus string
+	// Token totals and wall-clock duration of the stage session.
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	Duration         time.Duration
 }
 
 func (p refinePlan) wrap(ctx context.Context) context.Context {
@@ -169,22 +245,50 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 		return refinePlan{Action: refineHold}
 	}
 	triggers := gate.Triggers(string(report.Verdict))
-	if found {
+	// A finished single legacy pass keeps its old meaning: a triggering
+	// re-score parks, anything else dispatches the lane with the spec.
+	if found && rec.Status == storage.RefinementRefined && len(rec.CompletedStages) == 0 {
 		if triggers {
 			o.parkRefinement(ctx, issue, rec, parkReason(rec), parkDetail(rec, report), log)
 			return refinePlan{Action: refineStop}
 		}
 		return refinePlan{Action: refineLane, Override: specOverride(rec.Spec)}
 	}
-	if !triggers {
+	stage, hasNext := nextEligibleStage(gate.EffectiveStages(), rec.CompletedStages, report, issue.Labels)
+	if !hasNext {
+		if found && (rec.Status == storage.RefinementInProgress || rec.Status == storage.RefinementRefined) {
+			// The pipeline ran to completion between dispatches.
+			if triggers {
+				o.parkRefinement(ctx, issue, rec, "not_ready", parkDetail(rec, report), log)
+				return refinePlan{Action: refineStop}
+			}
+			return refinePlan{Action: refineLane, Override: specOverride(rec.Spec)}
+		}
+		if found {
+			if triggers {
+				o.parkRefinement(ctx, issue, rec, parkReason(rec), parkDetail(rec, report), log)
+				return refinePlan{Action: refineStop}
+			}
+			return refinePlan{Action: refineLane, Override: specOverride(rec.Spec)}
+		}
+		if triggers {
+			o.parkRefinement(ctx, issue, rec, "not_ready", parkDetail(rec, report), log)
+			return refinePlan{Action: refineStop}
+		}
 		return refinePlan{Action: refineLane}
 	}
+	return o.planStageDispatch(ctx, issue, rec, stage, report, cfg, log)
+}
 
-	kind := strings.TrimSpace(gate.RefineAgent.Kind)
+// planStageDispatch prepares one readiness stage session.
+func (o *Orchestrator) planStageDispatch(ctx context.Context, issue domain.Issue, rec storage.RefinementRecord, stage config.ReadinessStageConfig, report readiness.Report, cfg config.ServiceConfig, log *slog.Logger) refinePlan {
+	kind := strings.TrimSpace(stage.Agent.Kind)
 	adapter, adapterErr := o.agentAdapterByKind(kind)
 	if adapterErr != nil {
 		log.Error("refinement agent unavailable",
-			slog.String("kind", jobKindRefinement),
+			slog.String("kind", stageJobKind(stage)),
+			slog.String("stage_name", stage.Name),
+			slog.String("stage_kind", stage.Kind),
 			slog.String("agent_kind", kind),
 			slog.Any("error", adapterErr),
 		)
@@ -194,60 +298,273 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 	settings := o.resolveAttemptSettings(cfg, DispatchResolution{AgentKind: kind})
 	if len(settings.Refusals) > 0 {
 		log.Error("refinement agent settings refused",
-			slog.String("kind", jobKindRefinement),
+			slog.String("kind", stageJobKind(stage)),
+			slog.String("stage_name", stage.Name),
+			slog.String("stage_kind", stage.Kind),
 			slog.String("agent_kind", kind),
 			slog.String("diagnostic", settings.Refusals[0].Message),
 		)
 		o.parkRefinement(ctx, issue, rec, "failed", []string{"The refinement agent settings were refused."}, log)
 		return refinePlan{Action: refineStop}
 	}
-	settings = overlayRefineSettings(settings, gate.RefineAgent)
-	tmpl := refinementTemplate(gate.RefineAgent.Prompt)
-	now := time.Now().UTC().Format(time.RFC3339)
-	if err := o.store.PutRefinement(ctx, storage.RefinementRecord{
-		IssueID:   issue.ID,
-		Status:    storage.RefinementStarted,
-		UpdatedAt: now,
-	}); err != nil {
+	settings = overlayStageSettings(settings, stage)
+	tmpl := stageTemplate(stage)
+	templateID := refinementTemplateID
+	if stage.Kind == config.StageKindSpecEval {
+		templateID = specEvalTemplateID
+	}
+	readinessCtx := buildReadinessContext(report, rec, stage)
+	rec.IssueID = issue.ID
+	rec.Status = storage.RefinementStarted
+	rec.CurrentStage = stage.Name
+	rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := o.store.PutRefinement(ctx, rec); err != nil {
 		log.Warn("refinement record write failed, holding issue", slog.Any("error", err))
 		return refinePlan{Action: refineHold}
 	}
 	if o.metrics != nil {
 		o.metrics.IncRefinement("started")
 	}
-	posture := PostureReview
-	provider, billingMode := gate.RefineAgent.Provider, gate.RefineAgent.BillingMode
-	if kind == "" || kind == cfg.Agent.Kind {
+	provider, billingMode := stage.Agent.Provider, stage.Agent.BillingMode
+	if provider == "" || billingMode == "" {
+		inheritedProvider, inheritedBillingMode := inheritConfiguredTelemetry(kind, cfg.Agent.Kind, cfg.Agent.Provider, cfg.Agent.BillingMode)
+		if kind == "" {
+			inheritedProvider, inheritedBillingMode = cfg.Agent.Provider, cfg.Agent.BillingMode
+		}
 		if provider == "" {
-			provider = cfg.Agent.Provider
+			provider = inheritedProvider
 		}
 		if billingMode == "" {
-			billingMode = cfg.Agent.BillingMode
+			billingMode = inheritedBillingMode
 		}
 	}
+	log.Info("readiness stage started",
+		slog.String("kind", stageJobKind(stage)),
+		slog.String("stage_name", stage.Name),
+		slog.String("stage_kind", stage.Kind),
+		slog.String("agent_kind", kind),
+		slog.String("model", settings.Settings.Model),
+		slog.String("effort", settings.Settings.Effort),
+		slog.String("provider", provider),
+		slog.String("billing_mode", billingMode),
+	)
 	return refinePlan{
 		Action:      refineSession,
 		AgentKind:   kind,
 		Provider:    provider,
 		BillingMode: billingMode,
-		TemplateID:  refinementTemplateID,
+		TemplateID:  templateID,
 		Adapter:     adapter,
 		Settings:    settings,
+		Stage:       stage,
 		Override: &dispatchOverride{
 			HasPosture:         true,
-			Posture:            posture,
+			Posture:            PostureReview,
 			EphemeralWorkspace: true,
-			// gate.RefineAgent.MaxTurns is the agent CLI's internal tool-step
-			// limit, passed through overlayRefineSettings (pt["max_turns"]).
+			// The stage's MaxTurns is the agent CLI's internal tool-step
+			// limit, passed through overlayStageSettings (pt["max_turns"]).
 			// Sortie's outer worker loop must run exactly one turn: a read-only
-			// refinement session cannot write .sortie/status, so a higher limit
+			// stage session cannot write .sortie/status, so a higher limit
 			// would send continuation turns after the answer was already given.
-			MaxTurns:   1,
-			Template:   tmpl,
-			TemplateID: refinementTemplateID,
-			Spec:       "",
+			MaxTurns:      1,
+			Template:      tmpl,
+			TemplateID:    templateID,
+			Spec:          "",
+			TurnTimeoutMS: stage.TurnTimeoutMS,
+			Readiness:     &readinessCtx,
+			Checkout:      stage.Checkout,
 		},
 	}
+}
+
+// nextEligibleStage finds the first enabled stage after the last
+// completed one whose when conditions match. Completed stages are
+// never revisited, so the pipeline stays ordered.
+func nextEligibleStage(stages []config.ReadinessStageConfig, completed []storage.CompletedStage, report readiness.Report, labels []string) (config.ReadinessStageConfig, bool) {
+	done := make(map[string]storage.CompletedStage, len(completed))
+	start := 0
+	for _, c := range completed {
+		done[c.Name] = c
+	}
+	if len(completed) > 0 {
+		lastName := completed[len(completed)-1].Name
+		for i, stage := range stages {
+			if stage.Name == lastName {
+				start = i + 1
+				break
+			}
+		}
+	}
+	for i := start; i < len(stages); i++ {
+		stage := stages[i]
+		if !stage.Enabled {
+			continue
+		}
+		if _, ok := done[stage.Name]; ok {
+			continue
+		}
+		if stageWhenMatches(stage.When, report, labels, completed, done) {
+			return stage, true
+		}
+	}
+	return config.ReadinessStageConfig{}, false
+}
+
+func stageWhenMatches(when config.StageConditions, report readiness.Report, labels []string, completed []storage.CompletedStage, done map[string]storage.CompletedStage) bool {
+	if len(when.LabelsAny) > 0 && !anyLabelMatches(labels, when.LabelsAny) {
+		return false
+	}
+	if len(when.LabelsNone) > 0 && anyLabelMatches(labels, when.LabelsNone) {
+		return false
+	}
+	if len(when.RiskTiers) > 0 && !riskTierMatches(labels, when.RiskTiers) {
+		return false
+	}
+	if when.ScoreBelow != nil && !(report.Score < *when.ScoreBelow) {
+		return false
+	}
+	if len(when.DeterministicVerdicts) > 0 && !containsFold(when.DeterministicVerdicts, string(report.Verdict)) {
+		return false
+	}
+	if len(when.FailedCriteriaAny) > 0 && !failedCriteriaMatches(when.FailedCriteriaAny, report) {
+		return false
+	}
+	if when.PriorStage != "" {
+		prior, ok := done[when.PriorStage]
+		if !ok {
+			return false
+		}
+		if len(when.PriorVerdicts) > 0 && !containsFold(when.PriorVerdicts, prior.Verdict) {
+			return false
+		}
+		return true
+	}
+	if len(when.PriorVerdicts) > 0 {
+		if len(completed) == 0 {
+			return false
+		}
+		if !containsFold(when.PriorVerdicts, completed[len(completed)-1].Verdict) {
+			return false
+		}
+	}
+	return true
+}
+
+func anyLabelMatches(labels, wanted []string) bool {
+	for _, label := range labels {
+		for _, want := range wanted {
+			if strings.EqualFold(strings.TrimSpace(label), strings.TrimSpace(want)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func riskTierMatches(labels, tiers []string) bool {
+	for _, label := range labels {
+		normalized := strings.ToLower(strings.TrimSpace(label))
+		for _, tier := range tiers {
+			t := strings.ToLower(strings.TrimSpace(tier))
+			if normalized == t || normalized == "risk:"+t {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func failedCriteriaMatches(ids []string, report readiness.Report) bool {
+	for _, id := range ids {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id == "design_unsettled" {
+			if report.DesignUnsettled {
+				return true
+			}
+			continue
+		}
+		for _, c := range report.Criteria {
+			if strings.EqualFold(c.ID, id) && c.Grade != readiness.GradePass {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func containsFold(list []string, value string) bool {
+	for _, item := range list {
+		if strings.EqualFold(item, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildReadinessContext assembles the template context one stage runs
+// with: the deterministic report, prior stage verdicts and gaps, and
+// the latest refined spec body.
+func buildReadinessContext(report readiness.Report, rec storage.RefinementRecord, stage config.ReadinessStageConfig) prompt.ReadinessContext {
+	criteria := make([]prompt.ReadinessCriterion, 0, len(report.Criteria))
+	for _, c := range report.Criteria {
+		criteria = append(criteria, prompt.ReadinessCriterion{
+			ID: c.ID, Name: c.Name, Grade: string(c.Grade), Reason: c.Reason, Gap: c.Gap,
+		})
+	}
+	prior := make([]prompt.ReadinessPriorStage, 0, len(rec.CompletedStages))
+	for _, c := range rec.CompletedStages {
+		gaps := make([]prompt.ReadinessGap, 0, len(c.Gaps))
+		for _, g := range c.Gaps {
+			gaps = append(gaps, prompt.ReadinessGap{
+				Stage: c.Name, Category: g.Category, Severity: g.Severity,
+				Description: g.Description, Files: g.Files, Symbols: g.Symbols,
+			})
+		}
+		prior = append(prior, prompt.ReadinessPriorStage{
+			Name: c.Name, Kind: c.Kind, Verdict: c.Verdict, Summary: c.Summary, Gaps: gaps,
+		})
+	}
+	return prompt.ReadinessContext{
+		Score:           report.Score,
+		Verdict:         string(report.Verdict),
+		DesignUnsettled: report.DesignUnsettled,
+		Criteria:        criteria,
+		PriorStages:     prior,
+		CurrentSpec:     refinedSpecBody(rec.Spec),
+		StageName:       stage.Name,
+		StageKind:       stage.Kind,
+	}
+}
+
+// refinedSpecBody extracts the sanitized spec body from a stored
+// refined-spec comment, or returns the sanitized text itself.
+func refinedSpecBody(stored string) string {
+	cleaned, _ := readiness.SanitizeSpec(stored)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return ""
+	}
+	if idx := strings.Index(cleaned, readiness.RefinedHeading); idx >= 0 {
+		rest := cleaned[idx+len(readiness.RefinedHeading):]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[nl+1:]
+		}
+		return strings.TrimSpace(rest)
+	}
+	if idx := strings.Index(cleaned, readiness.RefinedMarker); idx >= 0 {
+		rest := cleaned[idx+len(readiness.RefinedMarker):]
+		return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rest), "**"))
+	}
+	return cleaned
+}
+
+func findStage(stages []config.ReadinessStageConfig, name string) (config.ReadinessStageConfig, bool) {
+	for _, stage := range stages {
+		if stage.Name == name {
+			return stage, true
+		}
+	}
+	return config.ReadinessStageConfig{}, false
 }
 
 // hasCodingRun reports whether the issue has at least one recorded agent
@@ -264,7 +581,7 @@ func (o *Orchestrator) hasCodingRun(ctx context.Context, issueID string) (bool, 
 			return false, err
 		}
 		for _, row := range rows {
-			if row.JobKind == jobKindRefinement || row.Status == "ci_failed" || row.Status == "usage_limited" || row.Status == "provider_transient" {
+			if isRefinementJobKind(row.JobKind) || row.Status == "ci_failed" || row.Status == "usage_limited" || row.Status == "provider_transient" {
 				continue
 			}
 			return true, nil
@@ -494,64 +811,343 @@ func (o *Orchestrator) finishRefinement(ctx context.Context, done refinementExit
 			log.Error("refinement completion panicked", slog.Any("panic", rec))
 		}
 	}()
+	verdict := o.finishRefinementStage(ctx, done, log)
+	o.emitStageResult(log, done, verdict)
+}
+
+// finishRefinementStage records one stage's structured result, advances
+// the pipeline to its next matching stage, or parks/finalizes. It
+// returns the stage verdict for telemetry.
+func (o *Orchestrator) finishRefinementStage(ctx context.Context, done refinementExit, log *slog.Logger) string {
 	rec, _, err := o.store.GetRefinement(ctx, done.Issue.ID)
 	if err != nil {
 		log.Warn("refinement record read failed after the session", slog.Any("error", err))
 		rec = storage.RefinementRecord{IssueID: done.Issue.ID}
 	}
-	if done.ExitKind != WorkerExitNormal || strings.TrimSpace(done.Output) == "" {
+	stageName := done.StageName
+	if stageName == "" {
+		stageName = "refine"
+	}
+	stageKind := done.StageKind
+	if stageKind == "" {
+		stageKind = config.StageKindSpecRefine
+	}
+	cfg := o.workflowManager.Config()
+	stageCfg, hasStageCfg := findStage(cfg.Readiness.Gate.EffectiveStages(), stageName)
+	failedExit := done.ExitKind != WorkerExitNormal || strings.TrimSpace(done.Output) == ""
+
+	if stageKind == config.StageKindSpecEval {
+		return o.finishSpecEvalStage(ctx, done, rec, stageCfg, hasStageCfg, failedExit, cfg, log)
+	}
+
+	if failedExit {
 		detail := "The refinement pass failed and will not be run again."
 		if done.Err != nil {
 			detail = done.Err.Error()
 		}
+		rec.CompletedStages = append(rec.CompletedStages, storage.CompletedStage{
+			Name: stageName, Kind: stageKind, Verdict: "failed", Summary: detail,
+		})
 		o.parkRefinement(ctx, done.Issue, rec, "failed", []string{detail}, log)
-		return
+		return "failed"
 	}
 	parsed := readiness.ParseRefinement(done.Output)
 	switch parsed.Outcome {
 	case readiness.OutcomeQuestion:
+		rec.CompletedStages = append(rec.CompletedStages, storage.CompletedStage{
+			Name: stageName, Kind: stageKind, Verdict: "open_question",
+			Summary: strings.Join(parsed.Questions, " "),
+		})
 		o.parkRefinement(ctx, done.Issue, rec, "open_question", parsed.Questions, log)
+		return "open_question"
 	case readiness.OutcomeSpec:
 		spec := readiness.RenderSpecComment(o.sanitizeRefinementOutput(parsed.Spec, log))
 		rec.IssueID = done.Issue.ID
-		rec.Status = storage.RefinementRefined
 		rec.Spec = spec
 		rec.Detail = ""
+		rec.CompletedStages = append(rec.CompletedStages, storage.CompletedStage{
+			Name: stageName, Kind: stageKind, Verdict: "refined",
+		})
+		o.advanceRefinement(ctx, done.Issue, rec, log)
+		return "refined"
+	default:
+		rec.CompletedStages = append(rec.CompletedStages, storage.CompletedStage{
+			Name: stageName, Kind: stageKind, Verdict: "failed",
+			Summary: "The refinement pass did not return a spec or an open question.",
+		})
+		o.parkRefinement(ctx, done.Issue, rec, "failed", []string{"The refinement pass did not return a spec or an open question."}, log)
+		return "failed"
+	}
+}
+
+// finishSpecEvalStage records a spec_eval verdict. A parse or session
+// failure follows the stage's on_error policy and never reads as a pass.
+func (o *Orchestrator) finishSpecEvalStage(ctx context.Context, done refinementExit, rec storage.RefinementRecord, stageCfg config.ReadinessStageConfig, hasStageCfg bool, failedExit bool, cfg config.ServiceConfig, log *slog.Logger) string {
+	stageName := done.StageName
+	if stageName == "" {
+		stageName = "refine"
+	}
+	var result readiness.EvalResult
+	var parseErr error
+	if failedExit {
+		parseErr = done.Err
+		if parseErr == nil {
+			parseErr = readiness.ErrEvalParse
+		}
+	} else {
+		result, parseErr = readiness.ParseEval(done.Output)
+	}
+	if parseErr != nil {
+		detail := "The spec evaluation failed and will not be run again."
+		if done.Err != nil {
+			detail = done.Err.Error()
+		} else if !failedExit {
+			detail = parseErr.Error()
+		}
+		if hasStageCfg && stageCfg.OnError == config.StageOnErrorRefine && o.hasEligibleDownstreamRefine(ctx, done.Issue, rec, stageName, cfg, log) {
+			rec.CompletedStages = append(rec.CompletedStages, storage.CompletedStage{
+				Name:    stageName,
+				Kind:    config.StageKindSpecEval,
+				Verdict: readiness.EvalVerdictRefine,
+				Summary: "spec evaluation failed: " + detail,
+				Gaps: []storage.StageGap{{
+					Category: "other", Severity: "major",
+					Description: "The spec evaluation could not be read: " + detail,
+				}},
+			})
+			o.advanceRefinement(ctx, done.Issue, rec, log)
+			return readiness.EvalVerdictRefine
+		}
+		rec.CompletedStages = append(rec.CompletedStages, storage.CompletedStage{
+			Name: stageName, Kind: config.StageKindSpecEval, Verdict: "failed", Summary: detail,
+		})
+		o.parkRefinement(ctx, done.Issue, rec, "failed", []string{detail}, log)
+		return "failed"
+	}
+	completed := storage.CompletedStage{
+		Name: stageName, Kind: config.StageKindSpecEval,
+		Verdict: result.Verdict, Summary: result.Summary,
+	}
+	for _, gap := range result.Gaps {
+		completed.Gaps = append(completed.Gaps, storage.StageGap{
+			Category: gap.Category, Severity: gap.Severity,
+			Description: gap.Description, Files: gap.Files, Symbols: gap.Symbols,
+		})
+	}
+	rec.CompletedStages = append(rec.CompletedStages, completed)
+	if result.Verdict == readiness.EvalVerdictPark {
+		detail := evalParkDetail(result)
+		o.parkRefinement(ctx, done.Issue, rec, "not_ready", detail, log)
+		return "park"
+	}
+	o.advanceRefinement(ctx, done.Issue, rec, log)
+	return result.Verdict
+}
+
+func evalParkDetail(result readiness.EvalResult) []string {
+	var detail []string
+	for _, gap := range result.Gaps {
+		if gap.Description != "" {
+			detail = append(detail, gap.Description)
+		}
+	}
+	if len(detail) == 0 && result.Summary != "" {
+		detail = append(detail, result.Summary)
+	}
+	if len(detail) == 0 {
+		detail = append(detail, "The spec evaluation parked this issue.")
+	}
+	return detail
+}
+
+// hasEligibleDownstreamRefine reports whether a spec_refine stage after
+// stageName matches once the failed evaluation counts as a refine
+// verdict. It scores the issue with the synthetic failure recorded.
+func (o *Orchestrator) hasEligibleDownstreamRefine(ctx context.Context, issue domain.Issue, rec storage.RefinementRecord, stageName string, cfg config.ServiceConfig, log *slog.Logger) bool {
+	stages := cfg.Readiness.Gate.EffectiveStages()
+	index := -1
+	for i, stage := range stages {
+		if stage.Name == stageName {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return false
+	}
+	report, ok := noteIssueReadiness(ctx, readinessNote{
+		Issue:   issueWithSpec(issue, rec.Spec),
+		Config:  cfg.Readiness,
+		Tracker: o.trackerAdapter,
+		Logger:  log,
+		Metrics: o.metrics,
+		WG:      &o.state.TrackerOpsWg,
+		Posted:  o.readinessPosted,
+		Scorer:  o.readinessScorer,
+		Force:   true,
+		Gated:   true,
+	})
+	if !ok {
+		return false
+	}
+	probe := append(slices.Clone(rec.CompletedStages), storage.CompletedStage{
+		Name: stageName, Kind: config.StageKindSpecEval, Verdict: readiness.EvalVerdictRefine,
+	})
+	done := make(map[string]storage.CompletedStage, len(probe))
+	for _, completed := range probe {
+		done[completed.Name] = completed
+	}
+	for _, stage := range stages[index+1:] {
+		if !stage.Enabled || stage.Kind != config.StageKindSpecRefine {
+			continue
+		}
+		if stageWhenMatches(stage.When, report, issue.Labels, probe, done) {
+			return true
+		}
+	}
+	return false
+}
+
+// advanceRefinement re-scores the issue with any refined spec, then
+// either pauses between stages or finalizes the pipeline: post the
+// final spec once, park when the gate still triggers, else mark the
+// issue refined for the next lane dispatch.
+func (o *Orchestrator) advanceRefinement(ctx context.Context, issue domain.Issue, rec storage.RefinementRecord, log *slog.Logger) {
+	cfg := o.workflowManager.Config()
+	report, ok := noteIssueReadiness(ctx, readinessNote{
+		Issue:   issueWithSpec(issue, rec.Spec),
+		Config:  cfg.Readiness,
+		Tracker: o.trackerAdapter,
+		Logger:  log,
+		Metrics: o.metrics,
+		WG:      &o.state.TrackerOpsWg,
+		Posted:  o.readinessPosted,
+		Scorer:  o.readinessScorer,
+		Force:   true,
+		Gated:   true,
+	})
+	if !ok {
+		log.Warn("refined issue was not re-scored, leaving it for the next poll", slog.String("kind", jobKindRefinement))
+		if strings.TrimSpace(rec.Spec) != "" && !specAlreadyPosted(rec) {
+			o.postSpec(ctx, issue.ID, rec.Spec, log)
+			markSpecPosted(&rec)
+		}
+		rec.IssueID = issue.ID
+		rec.Status = storage.RefinementInProgress
 		rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		if err := o.store.PutRefinement(ctx, rec); err != nil {
-			log.Warn("refined spec record failed", slog.String("kind", jobKindRefinement), slog.Any("error", err))
+			log.Warn("refinement progress record failed", slog.String("kind", jobKindRefinement), slog.Any("error", err))
 		}
-		o.postSpec(ctx, done.Issue.ID, spec, log)
-		cfg := o.workflowManager.Config()
-		report, ok := noteIssueReadiness(ctx, readinessNote{
-			Issue:   issueWithSpec(done.Issue, spec),
-			Config:  cfg.Readiness,
-			Tracker: o.trackerAdapter,
-			Logger:  log,
-			Metrics: o.metrics,
-			WG:      &o.state.TrackerOpsWg,
-			Posted:  o.readinessPosted,
-			Scorer:  o.readinessScorer,
-			Force:   true,
-			Gated:   true,
-		})
-		if !ok {
-			log.Warn("refined issue was not re-scored, leaving it for the next poll", slog.String("kind", jobKindRefinement))
-			if o.metrics != nil {
-				o.metrics.IncRefinement("refined")
-			}
+		return
+	}
+	if next, hasNext := nextEligibleStage(cfg.Readiness.Gate.EffectiveStages(), rec.CompletedStages, report, issue.Labels); hasNext {
+		rec.IssueID = issue.ID
+		rec.Status = storage.RefinementInProgress
+		rec.CurrentStage = next.Name
+		rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if err := o.store.PutRefinement(ctx, rec); err != nil {
+			log.Warn("refinement progress record failed", slog.String("kind", jobKindRefinement), slog.Any("error", err))
 			return
 		}
-		if cfg.Readiness.Gate.Triggers(string(report.Verdict)) {
-			o.parkRefinement(ctx, done.Issue, rec, "not_ready", parkDetail(rec, report), log)
-			return
+		log.Info("readiness stage completed, next stage pending",
+			slog.String("kind", jobKindRefinement),
+			slog.String("stage_name", rec.CompletedStages[len(rec.CompletedStages)-1].Name),
+			slog.String("next_stage", next.Name),
+		)
+		return
+	}
+	o.finalizeRefinement(ctx, issue, rec, report, log)
+}
+
+func (o *Orchestrator) finalizeRefinement(ctx context.Context, issue domain.Issue, rec storage.RefinementRecord, report readiness.Report, log *slog.Logger) {
+	cfg := o.workflowManager.Config()
+	rec.IssueID = issue.ID
+	rec.CurrentStage = ""
+	if strings.TrimSpace(rec.Spec) != "" && !specAlreadyPosted(rec) {
+		o.postSpec(ctx, issue.ID, rec.Spec, log)
+		markSpecPosted(&rec)
+	}
+	if cfg.Readiness.Gate.Triggers(string(report.Verdict)) {
+		o.parkRefinement(ctx, issue, rec, "not_ready", parkDetail(rec, report), log)
+		return
+	}
+	rec.Status = storage.RefinementRefined
+	rec.Detail = ""
+	rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := o.store.PutRefinement(ctx, rec); err != nil {
+		log.Warn("refined spec record failed", slog.String("kind", jobKindRefinement), slog.Any("error", err))
+	}
+	if o.metrics != nil {
+		o.metrics.IncRefinement("refined")
+	}
+	log.Info("refined spec posted", slog.String("kind", jobKindRefinement), slog.String("verdict", string(report.Verdict)))
+}
+
+func specAlreadyPosted(rec storage.RefinementRecord) bool {
+	for _, stage := range rec.CompletedStages {
+		if stage.SpecPosted {
+			return true
 		}
-		if o.metrics != nil {
-			o.metrics.IncRefinement("refined")
+	}
+	return false
+}
+
+func markSpecPosted(rec *storage.RefinementRecord) {
+	for i := range rec.CompletedStages {
+		if rec.CompletedStages[i].Verdict == "refined" {
+			rec.CompletedStages[i].SpecPosted = true
 		}
-		log.Info("refined spec posted", slog.String("kind", jobKindRefinement), slog.String("verdict", string(report.Verdict)))
-	default:
-		o.parkRefinement(ctx, done.Issue, rec, "failed", []string{"The refinement pass did not return a spec or an open question."}, log)
+	}
+}
+
+// emitStageResult logs one structured stage completion and hands the
+// typed result to the telemetry seam.
+func (o *Orchestrator) emitStageResult(log *slog.Logger, done refinementExit, verdict string) {
+	stageName := done.StageName
+	if stageName == "" {
+		stageName = "refine"
+	}
+	stageKind := done.StageKind
+	if stageKind == "" {
+		stageKind = config.StageKindSpecRefine
+	}
+	model := done.Model
+	result := ReadinessStageResult{
+		IssueID:          done.Issue.ID,
+		Identifier:       done.Issue.Identifier,
+		StageName:        stageName,
+		StageKind:        stageKind,
+		AgentKind:        done.AgentKind,
+		Model:            model,
+		Provider:         done.Provider,
+		Effort:           done.Effort,
+		CostUSD:          done.CostUSD,
+		CostStatus:       done.CostStatus,
+		Verdict:          verdict,
+		InputTokens:      done.InputTokens,
+		OutputTokens:     done.OutputTokens,
+		CacheReadTokens:  done.CacheReadTokens,
+		CacheWriteTokens: done.CacheWriteTokens,
+		Duration:         done.Duration,
+		ExitKind:         done.ExitKind,
+		Err:              done.Err,
+	}
+	log.Info("readiness stage finished",
+		slog.String("stage_name", stageName),
+		slog.String("stage_kind", stageKind),
+		slog.String("agent_kind", done.AgentKind),
+		slog.String("model", model),
+		slog.String("effort", done.Effort),
+		slog.String("verdict", verdict),
+		slog.Int64("duration_ms", done.Duration.Milliseconds()),
+		slog.Int64("input_tokens", done.InputTokens),
+		slog.Int64("output_tokens", done.OutputTokens),
+		slog.Int64("cache_read_tokens", done.CacheReadTokens),
+		slog.Int64("cache_write_tokens", done.CacheWriteTokens),
+		slog.String("exit_kind", string(done.ExitKind)),
+	)
+	if o.OnStageResult != nil {
+		o.OnStageResult(result)
 	}
 }
 
@@ -596,9 +1192,13 @@ var refineClaudeToolPolicy = map[string]any{
 // remote_host_unsupported. Every outcome but ready leaves the session with
 // an empty directory, and the prompt tells it what to do then, so a
 // failed checkout never fails the one refinement pass.
-func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue, attempt int, sshHost, ruleName, path string, logger *slog.Logger) string {
+func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue, attempt int, sshHost, ruleName, path string, logger *slog.Logger, checkoutOverride *bool) string {
+	checkout := cfg.Readiness.Gate.RefineCheckout
+	if checkoutOverride != nil {
+		checkout = *checkoutOverride
+	}
 	switch {
-	case !cfg.Readiness.Gate.RefineCheckout:
+	case !checkout:
 		return "disabled"
 	case strings.TrimSpace(cfg.Hooks.AfterCreate) == "":
 		return "no_after_create_hook"
@@ -704,7 +1304,14 @@ const refinementPromptBody = `You turn a tracker issue into a spec a builder can
 Issue: {{ .issue.title }}
 
 {{ .issue.description }}
-
+{{ if .readiness.failed_criteria }}
+Deterministic readiness found these gaps (score {{ .readiness.score }}, {{ .readiness.verdict }}). Fix each one in the spec:
+{{ range .readiness.failed_criteria }}- {{ .name }} ({{ .grade }}): {{ .gap }}
+{{ end }}{{ end }}{{ if .readiness.prior_gaps }}Earlier readiness stages reported these gaps. Address each one:
+{{ range .readiness.prior_gaps }}- {{ .stage }} / {{ .category }} ({{ .severity }}): {{ .description }}
+{{ end }}{{ end }}{{ if .readiness.current_spec }}An earlier stage drafted this spec. Keep what is sound and fix what is not:
+{{ .readiness.current_spec }}
+{{ end }}
 Your working directory holds a read-only checkout of the repository, cut from the default branch. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so, and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
 
 Use the checkout to ground the spec. Verify that every path, function, and type you name exists. Find the existing behaviour in the touched code that must stay intact. Find the production entry point that new tests must exercise.
@@ -742,10 +1349,72 @@ OPEN_QUESTION
 
 Write the spec as settled instructions. It is scored again after you answer, and the words TBD, TODO, FIXME, unclear, and decide, or question marks, count as open questions. If the issue text and the code are enough to fill every section, write REFINED_SPEC. Otherwise write OPEN_QUESTION and do not guess.`
 
+// overlayStageSettings applies one stage's agent configuration over
+// the resolved attempt settings: the same restrictions as the legacy
+// refinement overlay, plus the stage's effort and token cap.
+func overlayStageSettings(base AttemptSettings, stage config.ReadinessStageConfig) AttemptSettings {
+	settings := overlayRefineSettings(base, config.RefineAgentConfig{
+		Kind:       stage.Agent.Kind,
+		Model:      stage.Agent.Model,
+		Args:       stage.Agent.Args,
+		MaxTurns:   stage.MaxTurns,
+		MaxCostUSD: stage.MaxCostUSD,
+	})
+	pt := maps.Clone(settings.Settings.Passthrough)
+	if pt == nil {
+		pt = map[string]any{}
+	}
+	if stage.Agent.Effort != "" {
+		pt[registry.EffortKey] = stage.Agent.Effort
+		settings.Settings.Effort = stage.Agent.Effort
+	}
+	if stage.MaxTokens > 0 {
+		pt["max_tokens"] = stage.MaxTokens
+	}
+	settings.Settings.Passthrough = pt
+	return settings
+}
+
+// specEvalPromptBody is the built-in prompt of a spec_eval stage. It
+// asks for one strict JSON block and nothing else.
+const specEvalPromptBody = `You evaluate whether a tracker issue is ready for a builder to implement without guessing. You do not write code, open pull requests, or push. You check the issue against the read-only repository checkout in your working directory.
+
+Issue: {{ .issue.title }}
+
+{{ .issue.description }}
+
+Deterministic readiness score: {{ .readiness.score }} ({{ .readiness.verdict }})
+{{ range .readiness.failed_criteria }}- failed criterion {{ .id }}: {{ .gap }}
+{{ end }}
+{{ if .readiness.prior_gaps }}Prior stage gaps:
+{{ range .readiness.prior_gaps }}- {{ .category }} ({{ .severity }}): {{ .description }}
+{{ end }}{{ end }}
+Your working directory holds a read-only checkout of the repository, cut from the default branch. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so in the summary and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
+
+Verify that every path, function, and type the issue names exists. Check that the acceptance criteria are verifiable, the named files match the work, the test plan names a runnable check, and the scope is one change. Decide whether the design is settled: an open-ended investigation or an undecided fix approach is a gap, not a pass.
+
+Answer with exactly one JSON object and nothing else, in this shape:
+
+{
+  "verdict": "pass | refine | park",
+  "summary": "Concise rationale grounded in the repository",
+  "gaps": [
+    {
+      "category": "acceptance | files | test_plan | scope | design | security | invariants | other",
+      "severity": "blocking | major | minor",
+      "description": "Concrete gap found against the codebase",
+      "files": ["internal/example/file.go"],
+      "symbols": ["ExampleFunc"]
+    }
+  ]
+}
+
+Use "pass" only when a builder could implement from the issue and the checkout without guessing. Use "refine" when a spec pass could fix the gaps. Use "park" when a human must decide something first. A "refine" or "park" verdict must list its gaps or explain itself in the summary.`
+
 // refinementRenderOptions supplies base_branch to the refinement prompt.
 // Other templates do not receive the key.
 func refinementRenderOptions(cfg config.ServiceConfig, templateID string) []prompt.RenderOption {
-	if templateID != refinementTemplateID {
+	if templateID != refinementTemplateID && templateID != specEvalTemplateID {
 		return nil
 	}
 	branch := strings.TrimSpace(cfg.Readiness.Gate.BaseBranch)
@@ -755,16 +1424,23 @@ func refinementRenderOptions(cfg config.ServiceConfig, templateID string) []prom
 	return []prompt.RenderOption{prompt.WithBaseBranch(branch)}
 }
 
-func refinementTemplate(body string) *prompt.Template {
-	source := "refinement"
+// stageTemplate returns the compiled prompt for one stage: its
+// configured prompt, or the built-in body for its kind.
+func stageTemplate(stage config.ReadinessStageConfig) *prompt.Template {
+	body := stage.Prompt
+	source := "readiness stage"
 	if strings.TrimSpace(body) == "" {
-		body = refinementPromptBody
-	} else {
-		source = "readiness.gate.refine_agent.prompt"
+		if stage.Kind == config.StageKindSpecEval {
+			body = specEvalPromptBody
+			source = "sortie-spec-eval"
+		} else {
+			body = refinementPromptBody
+			source = "refinement"
+		}
 	}
 	tmpl, err := prompt.Parse(body, source, 0)
 	if err != nil {
-		panic("refinement prompt: " + err.Error())
+		panic("readiness stage prompt: " + err.Error())
 	}
 	return tmpl
 }

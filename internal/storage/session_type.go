@@ -12,7 +12,30 @@ const (
 	// RefinementJobKind is the run_history job_kind of a refinement session.
 	// Those rows keep the shared ceiling and take no per-type cap.
 	RefinementJobKind = "refinement"
+
+	// SpecEvalJobKind and SpecRefineJobKind are the run_history job_kind
+	// values of multi-stage readiness pipeline runs. Like the legacy
+	// refinement kind they keep the shared ceiling and take no per-type cap.
+	SpecEvalJobKind   = "spec_eval"
+	SpecRefineJobKind = "spec_refine"
 )
+
+// IsRefinementJobKind reports whether a run_history job_kind marks a
+// readiness pipeline session: a spec_eval or spec_refine stage, or the
+// legacy single refinement pass.
+func IsRefinementJobKind(jobKind string) bool {
+	switch jobKind {
+	case RefinementJobKind, SpecEvalJobKind, SpecRefineJobKind:
+		return true
+	default:
+		return false
+	}
+}
+
+// RefinementJobKinds lists every job_kind [IsRefinementJobKind] accepts.
+func RefinementJobKinds() []string {
+	return []string{RefinementJobKind, SpecEvalJobKind, SpecRefineJobKind}
+}
 
 // SessionTypes returns the capped session types in a stable order.
 func SessionTypes() []string {
@@ -38,7 +61,7 @@ func FixReactionKinds() []string {
 // A self-review phase does not write its own row. It stays inside the
 // session that started it, so that session keeps its own type.
 func SessionType(reactionKind, jobKind string) string {
-	if jobKind == RefinementJobKind {
+	if IsRefinementJobKind(jobKind) {
 		return ""
 	}
 	if reactionKind == "" && jobKind == "" {

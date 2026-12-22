@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/sortie-ai/sortie/internal/storage"
@@ -40,8 +41,60 @@ func TestRefinementRecordSurvivesReopen(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("GetRefinement ok=%v err=%v", ok, err)
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("record = %+v, want %+v", got, want)
+	}
+}
+
+func TestRefinementStagesSurviveReopen(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "sortie.db")
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	migrateOrFatal(t, s)
+	want := storage.RefinementRecord{
+		IssueID:      "iss-2",
+		Status:       storage.RefinementInProgress,
+		Spec:         "draft",
+		UpdatedAt:    "2026-12-22T00:00:00Z",
+		CurrentStage: "refine-primary",
+		CompletedStages: []storage.CompletedStage{
+			{Name: "eval", Kind: "spec_eval", Verdict: "refine", Summary: "gaps", Gaps: []storage.StageGap{
+				{Category: "files", Severity: "major", Description: "missing", Files: []string{"a.go"}},
+			}},
+		},
+	}
+	if err := s.PutRefinement(ctx, want); err != nil {
+		t.Fatalf("PutRefinement: %v", err)
+	}
+	// A legacy-shaped row written over it keeps the stage columns it sets.
+	legacy := storage.RefinementRecord{IssueID: "iss-3", Status: storage.RefinementRefined, UpdatedAt: "2026-12-22T00:00:00Z"}
+	if err := s.PutRefinement(ctx, legacy); err != nil {
+		t.Fatalf("PutRefinement legacy: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { closeStore(t, reopened) })
+	got, ok, err := reopened.GetRefinement(ctx, want.IssueID)
+	if err != nil || !ok {
+		t.Fatalf("GetRefinement ok=%v err=%v", ok, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("record = %+v, want %+v", got, want)
+	}
+	legacyGot, ok, err := reopened.GetRefinement(ctx, legacy.IssueID)
+	if err != nil || !ok || legacyGot.CurrentStage != "" || len(legacyGot.CompletedStages) != 0 {
+		t.Fatalf("legacy record = %+v ok=%v err=%v, want empty stage progress", legacyGot, ok, err)
 	}
 }
 

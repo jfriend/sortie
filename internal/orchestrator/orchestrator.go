@@ -314,6 +314,10 @@ type Orchestrator struct {
 	// or an error. The event loop owns both.
 	readinessPosted *readinessCache
 	readinessScorer readiness.Scorer
+	// OnStageResult, when set, receives one typed result per completed
+	// readiness stage. It is the seam stage telemetry exports through;
+	// nil reports nothing.
+	OnStageResult   func(ReadinessStageResult)
 	blockerResolver BlockerResolver
 	abandonCh       <-chan struct{}
 
@@ -1651,9 +1655,9 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		o.once.drop(issue.ID)
 		if entry := o.state.Running[issue.ID]; entry != nil {
 			if plan.Action == refineSession {
-				entry.JobKind = jobKindRefinement
-				entry.StageKind = domain.StageKindSpecRefine
-				entry.StageName = domain.StageKindSpecRefine
+				entry.JobKind = stageJobKind(plan.Stage)
+				entry.StageKind = plan.Stage.Kind
+				entry.StageName = plan.Stage.Name
 				entry.Provider = plan.Provider
 				entry.BillingMode = plan.BillingMode
 			} else {
@@ -1695,7 +1699,11 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 			slog.String("effort", attemptSettings.Settings.Effort),
 		}
 		if plan.Action == refineSession {
-			dispatchLog = append(dispatchLog, slog.String("kind", jobKindRefinement))
+			dispatchLog = append(dispatchLog,
+				slog.String("kind", stageJobKind(plan.Stage)),
+				slog.String("stage_kind", plan.Stage.Kind),
+				slog.String("stage_name", plan.Stage.Name),
+			)
 		}
 		if resolution.WorkerPool != "" {
 			dispatchLog = append(dispatchLog, slog.String("worker_pool", resolution.WorkerPool))
@@ -1829,6 +1837,9 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKin
 		promptByID := o.workflowManager.PromptTemplateByID
 		var maxTurns int
 		var spec string
+		var turnTimeoutMS int
+		var readinessCtx *prompt.ReadinessContext
+		var refineCheckout *bool
 		ephemeral := false
 		if ov, ok := dispatchOverrideFrom(ctx); ok {
 			if ov.HasPosture {
@@ -1848,6 +1859,9 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKin
 			}
 			maxTurns = ov.MaxTurns
 			spec = ov.Spec
+			turnTimeoutMS = ov.TurnTimeoutMS
+			readinessCtx = ov.Readiness
+			refineCheckout = ov.Checkout
 		}
 
 		deps := WorkerDeps{
@@ -1858,6 +1872,9 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKin
 			ConfigFunc:             o.workflowManager.Config,
 			PromptTemplateByIDFunc: promptByID,
 			MaxTurnsOverride:       maxTurns,
+			TurnTimeoutMS:          turnTimeoutMS,
+			Readiness:              readinessCtx,
+			RefineCheckout:         refineCheckout,
 			SpecAppend:             spec,
 			TemplateID:             templateID,
 			AgentKind:              agentKind,
