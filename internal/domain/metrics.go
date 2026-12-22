@@ -250,6 +250,32 @@ type Metrics interface {
 	// (sortie_budget_exhausted_issues{reason} gauge).
 	SetBudgetExhaustedIssues(reason string, count int)
 
+	// AddStageTokens increments the stage-attributed token counter by
+	// count (sortie_stage_tokens_total{type,stage_kind,stage_name,
+	// provider,billing_mode,model}). tokenType is "input", "output",
+	// "cache_read", or "cache_write". Every label is normalized to its
+	// bounded set before use, an empty model reports as "<none>", and a
+	// negative count is clamped away.
+	AddStageTokens(tokenType, stageKind, stageName, provider, billingMode, model string, count int64)
+
+	// AddStageCost increments the stage cost counter by usd
+	// (sortie_stage_cost_usd_total{stage_kind,stage_name,provider,
+	// billing_mode,cost_source,model}). A zero, negative, NaN, or
+	// infinite amount records nothing.
+	AddStageCost(stageKind, stageName, provider, billingMode, costSource, model string, usd float64)
+
+	// IncStageRuns increments the completed stage run counter
+	// (sortie_stage_runs_total{stage_kind,stage_name,provider,
+	// billing_mode,cost_status,exit_type}), once per completed run, so
+	// unpriced and unmeasured runs stay visible as rates.
+	IncStageRuns(stageKind, stageName, provider, billingMode, costStatus, exitType string)
+
+	// AddStageRuntime increments the stage runtime counter by seconds
+	// (sortie_stage_runtime_seconds_total{stage_kind,stage_name,
+	// provider,model}). A negative, NaN, or infinite duration records
+	// nothing.
+	AddStageRuntime(stageKind, stageName, provider, model string, seconds float64)
+
 	// PrepareModel exports a zero-valued series under model for every
 	// type of sortie_tokens_total, every exit_type of
 	// sortie_worker_exits_total, and sortie_agent_runtime_seconds_total,
@@ -269,51 +295,55 @@ type NoopMetrics struct{}
 
 var _ Metrics = (*NoopMetrics)(nil)
 
-func (*NoopMetrics) SetRunningSessions(int)                                {}
-func (*NoopMetrics) SetRetryingSessions(int)                               {}
-func (*NoopMetrics) SetAvailableSlots(int)                                 {}
-func (*NoopMetrics) SetInFlightIssues(int)                                 {}
-func (*NoopMetrics) SetOpenPullRequests(int)                               {}
-func (*NoopMetrics) IncWIPDeferrals(string, string)                        {}
-func (*NoopMetrics) SetActiveSessionsElapsed(float64)                      {}
-func (*NoopMetrics) AddTokens(string, string, int64)                       {}
-func (*NoopMetrics) AddAgentRuntime(string, float64)                       {}
-func (*NoopMetrics) IncDispatches(string)                                  {}
-func (*NoopMetrics) IncWorkerExits(string, string)                         {}
-func (*NoopMetrics) IncRetries(string)                                     {}
-func (*NoopMetrics) IncReconciliationActions(string)                       {}
-func (*NoopMetrics) IncPollCycles(string)                                  {}
-func (*NoopMetrics) IncTrackerRequests(string, string)                     {}
-func (*NoopMetrics) IncHandoffTransitions(string)                          {}
-func (*NoopMetrics) IncIssueParks(string)                                  {}
-func (*NoopMetrics) IncDispatchTransitions(string)                         {}
-func (*NoopMetrics) IncTrackerComments(string, string)                     {}
-func (*NoopMetrics) IncToolCalls(string, string)                           {}
-func (*NoopMetrics) ObservePollDuration(float64)                           {}
-func (*NoopMetrics) ObserveWorkerDuration(string, float64)                 {}
-func (*NoopMetrics) SetSSHHostUsage(string, int)                           {}
-func (*NoopMetrics) IncCIStatusChecks(string)                              {}
-func (*NoopMetrics) IncCIEscalations(string)                               {}
-func (*NoopMetrics) IncSelfReviewIterations(string)                        {}
-func (*NoopMetrics) IncSelfReviewSessions(string)                          {}
-func (*NoopMetrics) ObserveSelfReviewVerificationDuration(string, float64) {}
-func (*NoopMetrics) IncSelfReviewCapReached()                              {}
-func (*NoopMetrics) IncReviewChecks(string)                                {}
-func (*NoopMetrics) IncReviewEscalations(string)                           {}
-func (*NoopMetrics) IncBotReviewChecks(string)                             {}
-func (*NoopMetrics) IncBotReviewEscalations(string)                        {}
-func (*NoopMetrics) IncAutoMergeReactions(string)                          {}
-func (*NoopMetrics) IncMergeConflictChecks(string)                         {}
-func (*NoopMetrics) IncMergeConflictEscalations(string)                    {}
-func (*NoopMetrics) IncDispatchRuleMatch(string, string)                   {}
-func (*NoopMetrics) IncIssueReadiness(string)                              {}
-func (*NoopMetrics) IncRefinement(string)                                  {}
-func (*NoopMetrics) IncRefinementSanitized(int)                            {}
-func (*NoopMetrics) IncCandidateHolds(string)                              {}
-func (*NoopMetrics) IncBudgetExhaustions(string)                           {}
-func (*NoopMetrics) IncRunsStoppedByBudget(string)                         {}
-func (*NoopMetrics) SetBudgetExhaustedIssues(string, int)                  {}
-func (*NoopMetrics) PrepareModel(string)                                   {}
+func (*NoopMetrics) SetRunningSessions(int)                                               {}
+func (*NoopMetrics) SetRetryingSessions(int)                                              {}
+func (*NoopMetrics) SetAvailableSlots(int)                                                {}
+func (*NoopMetrics) SetInFlightIssues(int)                                                {}
+func (*NoopMetrics) SetOpenPullRequests(int)                                              {}
+func (*NoopMetrics) IncWIPDeferrals(string, string)                                       {}
+func (*NoopMetrics) SetActiveSessionsElapsed(float64)                                     {}
+func (*NoopMetrics) AddTokens(string, string, int64)                                      {}
+func (*NoopMetrics) AddAgentRuntime(string, float64)                                      {}
+func (*NoopMetrics) IncDispatches(string)                                                 {}
+func (*NoopMetrics) IncWorkerExits(string, string)                                        {}
+func (*NoopMetrics) IncRetries(string)                                                    {}
+func (*NoopMetrics) IncReconciliationActions(string)                                      {}
+func (*NoopMetrics) IncPollCycles(string)                                                 {}
+func (*NoopMetrics) IncTrackerRequests(string, string)                                    {}
+func (*NoopMetrics) IncHandoffTransitions(string)                                         {}
+func (*NoopMetrics) IncIssueParks(string)                                                 {}
+func (*NoopMetrics) IncDispatchTransitions(string)                                        {}
+func (*NoopMetrics) IncTrackerComments(string, string)                                    {}
+func (*NoopMetrics) IncToolCalls(string, string)                                          {}
+func (*NoopMetrics) ObservePollDuration(float64)                                          {}
+func (*NoopMetrics) ObserveWorkerDuration(string, float64)                                {}
+func (*NoopMetrics) SetSSHHostUsage(string, int)                                          {}
+func (*NoopMetrics) IncCIStatusChecks(string)                                             {}
+func (*NoopMetrics) IncCIEscalations(string)                                              {}
+func (*NoopMetrics) IncSelfReviewIterations(string)                                       {}
+func (*NoopMetrics) IncSelfReviewSessions(string)                                         {}
+func (*NoopMetrics) ObserveSelfReviewVerificationDuration(string, float64)                {}
+func (*NoopMetrics) IncSelfReviewCapReached()                                             {}
+func (*NoopMetrics) IncReviewChecks(string)                                               {}
+func (*NoopMetrics) IncReviewEscalations(string)                                          {}
+func (*NoopMetrics) IncBotReviewChecks(string)                                            {}
+func (*NoopMetrics) IncBotReviewEscalations(string)                                       {}
+func (*NoopMetrics) IncAutoMergeReactions(string)                                         {}
+func (*NoopMetrics) IncMergeConflictChecks(string)                                        {}
+func (*NoopMetrics) IncMergeConflictEscalations(string)                                   {}
+func (*NoopMetrics) IncDispatchRuleMatch(string, string)                                  {}
+func (*NoopMetrics) IncIssueReadiness(string)                                             {}
+func (*NoopMetrics) IncRefinement(string)                                                 {}
+func (*NoopMetrics) IncRefinementSanitized(int)                                           {}
+func (*NoopMetrics) IncCandidateHolds(string)                                             {}
+func (*NoopMetrics) IncBudgetExhaustions(string)                                          {}
+func (*NoopMetrics) IncRunsStoppedByBudget(string)                                        {}
+func (*NoopMetrics) SetBudgetExhaustedIssues(string, int)                                 {}
+func (*NoopMetrics) AddStageTokens(string, string, string, string, string, string, int64) {}
+func (*NoopMetrics) AddStageCost(string, string, string, string, string, string, float64) {}
+func (*NoopMetrics) IncStageRuns(string, string, string, string, string, string)          {}
+func (*NoopMetrics) AddStageRuntime(string, string, string, string, float64)              {}
+func (*NoopMetrics) PrepareModel(string)                                                  {}
 
 // MetricsSetter is implemented by adapters that accept a [Metrics]
 // recorder for self-instrumentation.

@@ -45,6 +45,11 @@ type refinePlan struct {
 	Adapter    domain.AgentAdapter
 	Settings   AttemptSettings
 	Override   *dispatchOverride
+
+	// Provider and BillingMode are the refinement stage's configured
+	// telemetry labels, frozen onto the entry at dispatch.
+	Provider    string
+	BillingMode string
 }
 
 // dispatchOverride is read by the worker from the dispatch context. The
@@ -212,11 +217,13 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 	}
 	posture := PostureReview
 	return refinePlan{
-		Action:     refineSession,
-		AgentKind:  kind,
-		TemplateID: refinementTemplateID,
-		Adapter:    adapter,
-		Settings:   settings,
+		Action:      refineSession,
+		AgentKind:   kind,
+		Provider:    gate.RefineAgent.Provider,
+		BillingMode: gate.RefineAgent.BillingMode,
+		TemplateID:  refinementTemplateID,
+		Adapter:     adapter,
+		Settings:    settings,
 		Override: &dispatchOverride{
 			HasPosture:         true,
 			Posture:            posture,

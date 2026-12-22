@@ -514,6 +514,7 @@ func applyUsageDelta(state *State, entry *RunningEntry, usage domain.TokenUsage,
 	state.AgentTotals.CacheReadTokens += delta.CacheReadTokens
 	state.AgentTotals.CacheWriteTokens += delta.CacheWriteTokens
 
+	tele := entry.stageTelemetry()
 	for _, model := range slices.Sorted(maps.Keys(credits)) {
 		credit := credits[model]
 		if _, seen := entry.UsageByModel[model]; !seen {
@@ -525,15 +526,19 @@ func applyUsageDelta(state *State, entry *RunningEntry, usage domain.TokenUsage,
 		entry.UsageByModel[model] = agentcore.AddUsage(entry.UsageByModel[model], credit)
 		if credit.InputTokens > 0 {
 			metrics.AddTokens("input", model, credit.InputTokens)
+			metrics.AddStageTokens("input", tele.Kind, tele.Name, tele.Provider, tele.BillingMode, model, credit.InputTokens)
 		}
 		if credit.OutputTokens > 0 {
 			metrics.AddTokens("output", model, credit.OutputTokens)
+			metrics.AddStageTokens("output", tele.Kind, tele.Name, tele.Provider, tele.BillingMode, model, credit.OutputTokens)
 		}
 		if credit.CacheReadTokens > 0 {
 			metrics.AddTokens("cache_read", model, credit.CacheReadTokens)
+			metrics.AddStageTokens("cache_read", tele.Kind, tele.Name, tele.Provider, tele.BillingMode, model, credit.CacheReadTokens)
 		}
 		if credit.CacheWriteTokens > 0 {
 			metrics.AddTokens("cache_write", model, credit.CacheWriteTokens)
+			metrics.AddStageTokens("cache_write", tele.Kind, tele.Name, tele.Provider, tele.BillingMode, model, credit.CacheWriteTokens)
 		}
 	}
 

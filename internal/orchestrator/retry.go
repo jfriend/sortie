@@ -1249,6 +1249,10 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	if entry := state.Running[issue.ID]; entry != nil {
 		if plan.Action == refineSession {
 			entry.JobKind = jobKindRefinement
+			entry.StageKind = domain.StageKindSpecRefine
+			entry.StageName = domain.StageKindSpecRefine
+			entry.Provider = plan.Provider
+			entry.BillingMode = plan.BillingMode
 		}
 		entry.WorkflowFile = params.WorkflowFile
 		entry.AgentKind = agentKind

@@ -284,6 +284,16 @@ type HooksConfig struct {
 type AgentConfig struct {
 	Kind string
 
+	// Provider is agent.provider, the bounded lowercase provider label
+	// stage telemetry carries for runs under this agent. Empty derives
+	// the provider from the agent kind at record time.
+	Provider string
+
+	// BillingMode is agent.billing_mode: cash, subscription_equivalent,
+	// or estimated. Empty derives the mode from the run's price source
+	// and agent kind at record time.
+	BillingMode string
+
 	// Command is agent.command in its string form. Empty when the key
 	// is absent or holds a list.
 	Command string
@@ -1403,6 +1413,42 @@ func parseAgentCommandList(list []any) (domain.AgentCommand, error) {
 	return domain.AgentCommand{Argv: argv}, nil
 }
 
+// parseStageTelemetryFields reads the provider and billing_mode keys an
+// agent block may carry. Provider is stored as a normalized lowercase
+// slug; an invalid value is a parse error on its field. BillingMode must
+// name a configurable mode; empty stays empty so the mode is derived at
+// record time. fieldPrefix is "agent" or "readiness.gate.refine_agent".
+func parseStageTelemetryFields(m map[string]any, fieldPrefix string) (provider, billingMode string, err error) {
+	provider, err = optionalString(m, "provider", fieldPrefix+".provider")
+	if err != nil {
+		return "", "", err
+	}
+	if provider != "" {
+		normalized := domain.NormalizeProvider(provider)
+		if normalized == "unknown" && provider != "unknown" {
+			return "", "", &ConfigError{
+				Field:   fieldPrefix + ".provider",
+				Message: "must be a lowercase slug of at most 48 characters ([a-z0-9_-]+)",
+			}
+		}
+		provider = normalized
+	}
+	billingMode, err = optionalString(m, "billing_mode", fieldPrefix+".billing_mode")
+	if err != nil {
+		return "", "", err
+	}
+	if billingMode != "" {
+		billingMode = strings.ToLower(billingMode)
+		if !domain.ValidBillingMode(billingMode) {
+			return "", "", &ConfigError{
+				Field:   fieldPrefix + ".billing_mode",
+				Message: "must be one of cash, subscription_equivalent, estimated",
+			}
+		}
+	}
+	return provider, billingMode, nil
+}
+
 func buildAgentConfig(m map[string]any) (AgentConfig, error) {
 	kind, fault := typeutil.StringField(m, "kind")
 	if fault != nil {
@@ -1410,6 +1456,11 @@ func buildAgentConfig(m map[string]any) (AgentConfig, error) {
 	}
 	if kind == "" {
 		kind = builtinAgentKind
+	}
+
+	provider, billingMode, err := parseStageTelemetryFields(m, "agent")
+	if err != nil {
+		return AgentConfig{}, err
 	}
 
 	command, err := parseAgentCommand(m["command"])
@@ -1609,6 +1660,8 @@ func buildAgentConfig(m map[string]any) (AgentConfig, error) {
 
 	return AgentConfig{
 		Kind:                   kind,
+		Provider:               provider,
+		BillingMode:            billingMode,
 		Command:                command.Line,
 		CommandArgv:            command.Argv,
 		TurnTimeoutMS:          turnTimeoutMS,

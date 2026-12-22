@@ -175,6 +175,15 @@ type RunHistory struct {
 	// other run. It does not change which rows count as agent sessions.
 	JobKind string
 
+	// StageKind, StageName, Provider, and BillingMode are the stage
+	// telemetry labels of the run, normalized to their bounded sets at
+	// record time. A row stored before they existed carries empty
+	// values; EffectiveStageKind reads those rows from JobKind.
+	StageKind   string
+	StageName   string
+	Provider    string
+	BillingMode string
+
 	// SessionID is the agent session the run used; empty when the run
 	// started none.
 	SessionID string
@@ -238,6 +247,28 @@ type RunHistory struct {
 	// also records run events writes it; the run-history reads do not select
 	// it.
 	Turns []RunTurn
+}
+
+// EffectiveStageKind returns the stage kind a row reads as: its stored
+// StageKind when set, the spec-refine stage for a legacy refinement row,
+// and the implement stage for every other row with no stored stage kind.
+func (h RunHistory) EffectiveStageKind() string {
+	if h.StageKind != "" {
+		return h.StageKind
+	}
+	if h.JobKind == RefinementJobKind {
+		return "spec_refine"
+	}
+	return "implement"
+}
+
+// EffectiveStageName returns the stage name a row reads as: its stored
+// StageName when set, else its effective stage kind.
+func (h RunHistory) EffectiveStageName() string {
+	if h.StageName != "" {
+		return h.StageName
+	}
+	return h.EffectiveStageKind()
 }
 
 // Completeness returns the run's stored completeness, or derives it from

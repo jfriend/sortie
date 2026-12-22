@@ -255,6 +255,10 @@ func TestMigrate_ColumnCorrectness(t *testing.T) {
 				{"usage_completeness", "TEXT", false, 0},
 				{"last_prompt_at", "TEXT", true, 0},
 				{"job_kind", "TEXT", true, 0},
+				{"stage_kind", "TEXT", true, 0},
+				{"stage_name", "TEXT", true, 0},
+				{"provider", "TEXT", true, 0},
+				{"billing_mode", "TEXT", true, 0},
 			},
 		},
 		{

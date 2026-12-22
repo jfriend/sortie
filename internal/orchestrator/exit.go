@@ -94,6 +94,14 @@ type HandleWorkerExitParams struct {
 	// [State.Rates] as it is.
 	Rates *pricing.Rates
 
+	// AgentProvider and AgentBillingMode are the configured stage
+	// telemetry labels in force for this exit (agent.provider and
+	// agent.billing_mode). An explicit label frozen on the running entry
+	// at dispatch wins over these; empty derives from the agent kind and
+	// the run's price source.
+	AgentProvider    string
+	AgentBillingMode string
+
 	// BeforeRemoveHook is the before_remove hook script. Empty means none.
 	BeforeRemoveHook string
 
@@ -487,6 +495,11 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		sessionID = entry.SessionID
 	}
 
+	tele := resolveStageTelemetry(entry, params.AgentProvider, params.AgentBillingMode)
+	if tele.Provider == "unknown" && workerResult.AgentAdapter != "" {
+		tele.Provider = domain.ProviderForAgentKind(workerResult.AgentAdapter)
+	}
+
 	// A retry restored from a row that never stored what started it holds
 	// neither a trigger nor a reaction kind; its origin is unknown, not none.
 	var trigger *string
@@ -541,6 +554,10 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		Trigger:      trigger,
 		ReactionKind: entry.ReactionKind,
 		JobKind:      entry.JobKind,
+		StageKind:    tele.Kind,
+		StageName:    tele.Name,
+		Provider:     tele.Provider,
+		DispatchID:   new(entry.DispatchID),
 		SessionID:    sessionID,
 		SSHHost:      entry.SSHHost,
 
@@ -570,6 +587,7 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 	turnsSeen := max(entry.TurnCount, workerResult.TurnsStarted)
 	runHistory.Turns = exitTurns(entry, measured, turnsSeen, now)
 	recordRunCost(&runHistory, state.Rates)
+	runHistory.BillingMode = stageRunTelemetry(log, metrics, tele, &runHistory, exitType, model, sessionID, elapsed)
 	if workerResult.ReviewMetadata != nil {
 		masked := maskedReviewMetadata(*workerResult.ReviewMetadata)
 		data, marshalErr := json.Marshal(masked)
@@ -771,6 +789,8 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		deleteLivePass(ctx, params.Store, workerResult.IssueID, storage.LivePassRunning, log)
 		log.Info("refinement session finished",
 			slog.String("kind", jobKindRefinement),
+			slog.String("stage_kind", tele.Kind),
+			slog.String("stage_name", tele.Name),
 			slog.String("exit_kind", string(workerResult.ExitKind)),
 		)
 		if params.OnRefinement != nil {

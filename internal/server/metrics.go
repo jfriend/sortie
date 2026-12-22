@@ -1,6 +1,8 @@
 package server
 
 import (
+	"math"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 
@@ -24,6 +26,10 @@ type PromMetrics struct {
 	activeSessionsElapsed prometheus.Gauge
 
 	tokensTotal                   *prometheus.CounterVec
+	stageTokensTotal              *prometheus.CounterVec
+	stageCostUSDTotal             *prometheus.CounterVec
+	stageRunsTotal                *prometheus.CounterVec
+	stageRuntimeTotal             *prometheus.CounterVec
 	agentRuntimeTotal             *prometheus.CounterVec
 	dispatchesTotal               *prometheus.CounterVec
 	workerExitsTotal              *prometheus.CounterVec
@@ -126,6 +132,30 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		Name:      "tokens_total",
 		Help:      "Cumulative LLM tokens consumed.",
 	}, []string{"type", "model"})
+
+	stageTokensTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "sortie",
+		Name:      "stage_tokens_total",
+		Help:      "Cumulative LLM tokens consumed by stage, provider, billing mode, and model.",
+	}, []string{"type", "stage_kind", "stage_name", "provider", "billing_mode", "model"})
+
+	stageCostUSDTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "sortie",
+		Name:      "stage_cost_usd_total",
+		Help:      "Cumulative LLM cost in US dollars by stage, provider, billing mode, cost source, and model.",
+	}, []string{"stage_kind", "stage_name", "provider", "billing_mode", "cost_source", "model"})
+
+	stageRunsTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "sortie",
+		Name:      "stage_runs_total",
+		Help:      "Completed agent stage runs by stage, provider, billing mode, cost status, and exit type.",
+	}, []string{"stage_kind", "stage_name", "provider", "billing_mode", "cost_status", "exit_type"})
+
+	stageRuntimeTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "sortie",
+		Name:      "stage_runtime_seconds_total",
+		Help:      "Cumulative wall-clock runtime in seconds by stage, provider, and model.",
+	}, []string{"stage_kind", "stage_name", "provider", "model"})
 
 	agentRuntimeTotal := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "sortie",
@@ -362,6 +392,10 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		wipDeferralsTotal,
 		activeSessionsElapsed,
 		tokensTotal,
+		stageTokensTotal,
+		stageCostUSDTotal,
+		stageRunsTotal,
+		stageRuntimeTotal,
 		agentRuntimeTotal,
 		dispatchesTotal,
 		workerExitsTotal,
@@ -411,6 +445,10 @@ func NewPromMetrics(version, goVersion string) *PromMetrics {
 		wipDeferralsTotal:              wipDeferralsTotal,
 		activeSessionsElapsed:          activeSessionsElapsed,
 		tokensTotal:                    tokensTotal,
+		stageTokensTotal:               stageTokensTotal,
+		stageCostUSDTotal:              stageCostUSDTotal,
+		stageRunsTotal:                 stageRunsTotal,
+		stageRuntimeTotal:              stageRuntimeTotal,
 		agentRuntimeTotal:              agentRuntimeTotal,
 		dispatchesTotal:                dispatchesTotal,
 		workerExitsTotal:               workerExitsTotal,
@@ -509,6 +547,80 @@ func (p *PromMetrics) AddAgentRuntime(model string, seconds float64) {
 		return
 	}
 	p.agentRuntimeTotal.WithLabelValues(modelLabel(model)).Add(seconds)
+}
+
+// AddStageTokens increments the stage-attributed token counter. Every
+// label is normalized to its bounded set first, so no caller can emit a
+// high-cardinality series. Negative counts record nothing.
+func (p *PromMetrics) AddStageTokens(tokenType, stageKind, stageName, provider, billingMode, model string, count int64) {
+	if count <= 0 {
+		return
+	}
+	switch tokenType {
+	case "input", "output", "cache_read", "cache_write":
+	default:
+		return
+	}
+	kind := domain.NormalizeStageKind(stageKind)
+	p.stageTokensTotal.WithLabelValues(
+		tokenType,
+		kind,
+		domain.NormalizeStageName(stageName, kind),
+		domain.NormalizeProvider(provider),
+		domain.NormalizeBillingMode(billingMode),
+		modelLabel(model),
+	).Add(float64(count))
+}
+
+// AddStageCost increments the stage cost counter. Zero, negative, NaN, and
+// infinite amounts record nothing, so a bad price cannot panic the counter
+// or poison a rate.
+func (p *PromMetrics) AddStageCost(stageKind, stageName, provider, billingMode, costSource, model string, usd float64) {
+	if usd <= 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
+		return
+	}
+	kind := domain.NormalizeStageKind(stageKind)
+	source := domain.NormalizeCostSource(costSource)
+	if source == "" {
+		source = domain.CostSourceUnpriced
+	}
+	p.stageCostUSDTotal.WithLabelValues(
+		kind,
+		domain.NormalizeStageName(stageName, kind),
+		domain.NormalizeProvider(provider),
+		domain.NormalizeBillingMode(billingMode),
+		source,
+		modelLabel(model),
+	).Add(usd)
+}
+
+// IncStageRuns increments the completed stage run counter, once per run.
+func (p *PromMetrics) IncStageRuns(stageKind, stageName, provider, billingMode, costStatus, exitType string) {
+	kind := domain.NormalizeStageKind(stageKind)
+	p.stageRunsTotal.WithLabelValues(
+		kind,
+		domain.NormalizeStageName(stageName, kind),
+		domain.NormalizeProvider(provider),
+		domain.NormalizeBillingMode(billingMode),
+		domain.NormalizeCostStatus(costStatus),
+		domain.NormalizeExitType(exitType),
+	).Inc()
+}
+
+// AddStageRuntime increments the stage runtime counter. Negative, NaN, and
+// infinite durations record nothing; zero records a series at zero so a
+// stage that ran no measurable time is still visible.
+func (p *PromMetrics) AddStageRuntime(stageKind, stageName, provider, model string, seconds float64) {
+	if seconds < 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return
+	}
+	kind := domain.NormalizeStageKind(stageKind)
+	p.stageRuntimeTotal.WithLabelValues(
+		kind,
+		domain.NormalizeStageName(stageName, kind),
+		domain.NormalizeProvider(provider),
+		modelLabel(model),
+	).Add(seconds)
 }
 
 // modelLabel returns model verbatim, or "<none>" when it is empty, because
