@@ -544,15 +544,13 @@ func refinedSpecBody(stored string) string {
 	if cleaned == "" {
 		return ""
 	}
-	if idx := strings.Index(cleaned, readiness.RefinedHeading); idx >= 0 {
-		rest := cleaned[idx+len(readiness.RefinedHeading):]
-		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-			rest = rest[nl+1:]
+	if _, rest, ok := strings.Cut(cleaned, readiness.RefinedHeading); ok {
+		if _, after, ok := strings.Cut(rest, "\n"); ok {
+			rest = after
 		}
 		return strings.TrimSpace(rest)
 	}
-	if idx := strings.Index(cleaned, readiness.RefinedMarker); idx >= 0 {
-		rest := cleaned[idx+len(readiness.RefinedMarker):]
+	if _, rest, ok := strings.Cut(cleaned, readiness.RefinedMarker); ok {
 		return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rest), "**"))
 	}
 	return cleaned
