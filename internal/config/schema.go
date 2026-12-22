@@ -89,6 +89,8 @@ var knownFieldsRegistry = map[string]SectionSchema{
 	"agent": {
 		Fields: []FieldDef{
 			{Name: "kind", Type: FieldString},
+			{Name: "provider", Type: FieldString},
+			{Name: "billing_mode", Type: FieldString},
 			{Name: "command", Type: FieldStringOrList},
 			{Name: "turn_timeout_ms", Type: FieldInt},
 			{Name: "read_timeout_ms", Type: FieldInt},

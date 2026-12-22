@@ -407,7 +407,7 @@ One row per comment the `tracker_comment` destination posted, written after the 
 
 One row per issue, ever. The row is written with status `started` before the refinement session starts, so a restart cannot start a second one. A later write replaces the status, detail, and spec. Nothing deletes a row.
 
-`run_history.job_kind` is `refinement` for a refinement session and empty for every other run. The row counts as an agent session the same way any other run does.
+`run_history.job_kind` is `refinement` for a refinement session and empty for every other run. The row counts as an agent session the same way any other run does. Each row also records its stage telemetry -- `stage_kind`, `stage_name`, `provider`, and `billing_mode`, each a bounded normalized value with an empty default -- so a multi-stage pass stores one row per stage (spec evaluation, each refinement round, implementation) under its own dispatch ID. `run_history` and its child tables are append-only and non-destructive by default: no retention, pruning, or TTL removes their rows, and `run_events` pruning never cascades to them. A row stored before the stage columns existed reads its stage kind from `job_kind`.
 
 **`given_comments`**: the comments each agent conversation on an issue was given, per issue
 

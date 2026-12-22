@@ -162,8 +162,8 @@ func insertRunHistory(ctx context.Context, ex statementExecer, run storage.RunHi
 
 	res, err := ex.ExecContext(ctx,
 		`INSERT INTO run_history
-			(issue_id, identifier, display_identifier, attempt, agent_adapter, workspace, started_at, completed_at, status, error, workflow_file, turns_completed, review_metadata, rule_name, template_id, input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens, tokens_measured, unaccounted_turns, configured_model, configured_effort, reported_model, stage_previous, stage_previous_outcome, chain_id, stage_target, stage_result, issue_title, issue_url, dispatched_at, last_prompt_at, trigger, reaction_kind, session_id, ssh_host, first_after_hop, dispatch_id, agent_blocked, estimated_cost_usd, cost_status, declared_outcome, agent_text, skills, usage_provenance, usage_completeness, job_kind)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(issue_id, identifier, display_identifier, attempt, agent_adapter, workspace, started_at, completed_at, status, error, workflow_file, turns_completed, review_metadata, rule_name, template_id, input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens, tokens_measured, unaccounted_turns, configured_model, configured_effort, reported_model, stage_previous, stage_previous_outcome, chain_id, stage_target, stage_result, issue_title, issue_url, dispatched_at, last_prompt_at, trigger, reaction_kind, session_id, ssh_host, first_after_hop, dispatch_id, agent_blocked, estimated_cost_usd, cost_status, declared_outcome, agent_text, skills, usage_provenance, usage_completeness, job_kind, stage_kind, stage_name, provider, billing_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.IssueID, run.Identifier, dispIDVal, run.Attempt, run.AgentAdapter,
 		run.Workspace, run.StartedAt, run.CompletedAt, run.Status, errVal, wfVal,
 		run.TurnsCompleted, reviewMetaVal, run.RuleName, run.TemplateID,
@@ -175,7 +175,7 @@ func insertRunHistory(ctx context.Context, ex statementExecer, run storage.RunHi
 		dispatchIDVal, run.AgentBlocked,
 		nullFloat(run.EstimatedCostUSD), nullIfEmpty(run.CostStatus),
 		run.DeclaredOutcome, run.AgentText, skillsVal,
-		usageProvenanceVal, usageCompletenessVal, run.JobKind,
+		usageProvenanceVal, usageCompletenessVal, run.JobKind, run.StageKind, run.StageName, run.Provider, run.BillingMode,
 	)
 	if err != nil {
 		return storage.RunHistory{}, fmt.Errorf("append run history for %q: %w", run.IssueID, err)
@@ -189,6 +189,14 @@ func insertRunHistory(ctx context.Context, ex statementExecer, run storage.RunHi
 	return run, nil
 }
 
+// applyLegacyStageTelemetry fills the stage kind and name of a row stored
+// before the stage telemetry columns existed from its job_kind, so such a
+// row reads as spec_refine for a refinement run and implement otherwise.
+func applyLegacyStageTelemetry(r *storage.RunHistory) {
+	r.StageKind = r.EffectiveStageKind()
+	r.StageName = r.EffectiveStageName()
+}
+
 // QueryRunHistoryByIssue returns all entries for the issue, ordered by id
 // descending. Returns an empty non-nil slice when none exist.
 func (s *Store) QueryRunHistoryByIssue(ctx context.Context, issueID string) ([]storage.RunHistory, error) {
@@ -196,7 +204,8 @@ func (s *Store) QueryRunHistoryByIssue(ctx context.Context, issueID string) ([]s
 		`SELECT id, issue_id, identifier, display_identifier, attempt, agent_adapter, workspace,
 			started_at, completed_at, status, error, workflow_file, turns_completed, review_metadata, rule_name, template_id,
 			input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens, tokens_measured, unaccounted_turns,
-			configured_model, configured_effort, reported_model, skills
+			configured_model, configured_effort, reported_model, skills,
+			job_kind, stage_kind, stage_name, provider, billing_mode
 		FROM run_history
 		WHERE issue_id = ?
 		ORDER BY id DESC`, issueID)
@@ -215,6 +224,7 @@ func (s *Store) QueryRunHistoryByIssue(ctx context.Context, issueID string) ([]s
 			&r.TurnsCompleted, &reviewMetaVal, &r.RuleName, &r.TemplateID,
 			&r.InputTokens, &r.OutputTokens, &r.TotalTokens, &r.CacheReadTokens, &r.CacheWriteTokens, &r.TokensMeasured,
 			&r.UnaccountedTurns, &r.ConfiguredModel, &r.ConfiguredEffort, &r.ReportedModel, &skillsVal,
+			&r.JobKind, &r.StageKind, &r.StageName, &r.Provider, &r.BillingMode,
 		); err != nil {
 			return nil, fmt.Errorf("scan run history: %w", err)
 		}
@@ -233,6 +243,7 @@ func (s *Store) QueryRunHistoryByIssue(ctx context.Context, issueID string) ([]s
 		if skillsVal.Valid {
 			r.Skills = new(skillsVal.String)
 		}
+		applyLegacyStageTelemetry(&r)
 		entries = append(entries, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -438,7 +449,8 @@ func (s *Store) QueryRunHistory(ctx context.Context, f storage.RunHistoryFilter)
 			issue_title, issue_url, dispatched_at,
 			trigger, reaction_kind, session_id, ssh_host, dispatch_id,
 			estimated_cost_usd, cost_status, declared_outcome, agent_text, skills,
-			usage_completeness, usage_provenance, job_kind
+			usage_completeness, usage_provenance, job_kind,
+			stage_kind, stage_name, provider, billing_mode
 		FROM run_history`
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ") //nolint:gosec // conds holds only fixed predicates with ? placeholders; values are bound via args
@@ -469,6 +481,7 @@ func (s *Store) QueryRunHistory(ctx context.Context, f storage.RunHistoryFilter)
 			&triggerVal, &reactionVal, &sessionVal, &hostVal, &dispatchIDVal,
 			&costVal, &costStatusVal, &r.DeclaredOutcome, &r.AgentText, &skillsVal,
 			&completenessVal, &provenanceVal, &r.JobKind,
+			&r.StageKind, &r.StageName, &r.Provider, &r.BillingMode,
 		); err != nil {
 			return nil, fmt.Errorf("scan run history: %w", err)
 		}
@@ -503,6 +516,7 @@ func (s *Store) QueryRunHistory(ctx context.Context, f storage.RunHistoryFilter)
 		r.CostStatus = costStatusVal.String
 		r.UsageCompleteness = completenessVal.String
 		r.UsageProvenance = provenanceVal.String
+		applyLegacyStageTelemetry(&r)
 		entries = append(entries, r)
 	}
 	if err := rows.Err(); err != nil {

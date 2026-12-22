@@ -52,6 +52,29 @@ type spyMetrics struct {
 	agentRuntimeModels    []string
 	workerExitModels      []string
 	preparedModels        []string
+	stageTokens           []stageTokenCall
+	stageCosts            []stageCostCall
+	stageRuns             []stageRunCall
+	stageRuntimes         []stageRuntimeCall
+}
+
+type stageTokenCall struct {
+	tokenType, stageKind, stageName, provider, billingMode, model string
+	count                                                         int64
+}
+
+type stageCostCall struct {
+	stageKind, stageName, provider, billingMode, costSource, model string
+	usd                                                            float64
+}
+
+type stageRunCall struct {
+	stageKind, stageName, provider, billingMode, costStatus, exitType string
+}
+
+type stageRuntimeCall struct {
+	stageKind, stageName, provider, model string
+	seconds                               float64
 }
 
 type budgetExhaustedIssuesCall struct {
@@ -144,6 +167,30 @@ func (s *spyMetrics) AddAgentRuntime(model string, seconds float64) {
 	defer s.mu.Unlock()
 	s.agentRuntime = append(s.agentRuntime, seconds)
 	s.agentRuntimeModels = append(s.agentRuntimeModels, model)
+}
+
+func (s *spyMetrics) AddStageTokens(tokenType, stageKind, stageName, provider, billingMode, model string, count int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stageTokens = append(s.stageTokens, stageTokenCall{tokenType, stageKind, stageName, provider, billingMode, model, count})
+}
+
+func (s *spyMetrics) AddStageCost(stageKind, stageName, provider, billingMode, costSource, model string, usd float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stageCosts = append(s.stageCosts, stageCostCall{stageKind, stageName, provider, billingMode, costSource, model, usd})
+}
+
+func (s *spyMetrics) IncStageRuns(stageKind, stageName, provider, billingMode, costStatus, exitType string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stageRuns = append(s.stageRuns, stageRunCall{stageKind, stageName, provider, billingMode, costStatus, exitType})
+}
+
+func (s *spyMetrics) AddStageRuntime(stageKind, stageName, provider, model string, seconds float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stageRuntimes = append(s.stageRuntimes, stageRuntimeCall{stageKind, stageName, provider, model, seconds})
 }
 
 func (s *spyMetrics) PrepareModel(model string) {

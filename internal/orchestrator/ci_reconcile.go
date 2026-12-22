@@ -492,6 +492,8 @@ func handleCIFailure(
 		Skills:         new("[]"),
 
 		UsageCompleteness: storage.UsageComplete,
+		StageKind:         domain.StageKindRepair,
+		StageName:         domain.StageKindRepair,
 	}
 	recordRunCost(&ciRunHistory, state.Rates)
 	if _, err := params.Store.AppendRunHistory(ctx, ciRunHistory); err != nil {

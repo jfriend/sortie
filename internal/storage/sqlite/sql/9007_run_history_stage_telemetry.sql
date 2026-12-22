@@ -1,0 +1,4 @@
+ALTER TABLE run_history ADD COLUMN stage_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE run_history ADD COLUMN stage_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE run_history ADD COLUMN provider TEXT NOT NULL DEFAULT '';
+ALTER TABLE run_history ADD COLUMN billing_mode TEXT NOT NULL DEFAULT '';

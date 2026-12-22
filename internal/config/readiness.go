@@ -59,6 +59,12 @@ type RefineAgentConfig struct {
 	MaxTurns   int
 	MaxCostUSD float64
 	Prompt     string
+
+	// Provider and BillingMode are the stage telemetry labels a
+	// refinement session carries. Empty derives them from the kind and
+	// the run's price source at record time.
+	Provider    string
+	BillingMode string
 }
 
 // Gate trigger values. TriggerBorderline also holds not_ready.
@@ -315,7 +321,7 @@ func fillRefineAgent(parent map[string]any) (RefineAgentConfig, error) {
 	if !ok {
 		return RefineAgentConfig{}, &ConfigError{Field: "readiness.gate.refine_agent", Message: fmt.Sprintf("expected map, got %T", v)}
 	}
-	if err := rejectUnknownKeys("readiness.gate.refine_agent", m, "kind", "model", "args", "max_turns", "max_cost_usd", "prompt"); err != nil {
+	if err := rejectUnknownKeys("readiness.gate.refine_agent", m, "kind", "model", "args", "max_turns", "max_cost_usd", "prompt", "provider", "billing_mode"); err != nil {
 		return RefineAgentConfig{}, err
 	}
 	kind, err := optionalString(m, "kind", "readiness.gate.refine_agent.kind")
@@ -348,7 +354,11 @@ func fillRefineAgent(parent map[string]any) (RefineAgentConfig, error) {
 	if _, set := m["prompt"]; set && m["prompt"] != nil && promptText == "" {
 		return RefineAgentConfig{}, &ConfigError{Field: "readiness.gate.refine_agent.prompt", Message: "must not be empty"}
 	}
-	return RefineAgentConfig{Kind: kind, Model: model, Args: args, MaxTurns: turns, MaxCostUSD: cost, Prompt: promptText}, nil
+	provider, billingMode, err := parseStageTelemetryFields(m, "readiness.gate.refine_agent")
+	if err != nil {
+		return RefineAgentConfig{}, err
+	}
+	return RefineAgentConfig{Kind: kind, Model: model, Args: args, MaxTurns: turns, MaxCostUSD: cost, Prompt: promptText, Provider: provider, BillingMode: billingMode}, nil
 }
 
 // ResolveReadinessGate finishes the gate after the workflow directory

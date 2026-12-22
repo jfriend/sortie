@@ -261,6 +261,19 @@ type RunningEntry struct {
 	// other run. Runtime-only until the exit copies it onto the run row.
 	JobKind string
 
+	// StageKind, StageName, Provider, and BillingMode are the stage
+	// telemetry identity frozen on the entry at dispatch. Empty fields
+	// derive at record time: the stage kind from JobKind and
+	// ReactionKind, the stage name from the dispatch rule, the provider
+	// from the agent kind, and the billing mode from the configured mode
+	// or the run's price source. A follow-up multi-stage pipeline sets
+	// them per stage; telemetry recording reads them through
+	// [RunningEntry.stageTelemetry] and never re-derives identity itself.
+	StageKind   string
+	StageName   string
+	Provider    string
+	BillingMode string
+
 	// Trigger is the OriginTrigger of the retry whose fire dispatched the
 	// entry; empty for a poll-tick dispatch. Runtime-only.
 	Trigger string
