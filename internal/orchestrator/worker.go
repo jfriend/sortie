@@ -480,6 +480,18 @@ type WorkerDeps struct {
 	// limit for this session. The refinement gate sets it.
 	MaxTurnsOverride int
 
+	// TurnTimeoutMS, when positive, bounds this session's turns instead
+	// of agent.turn_timeout_ms. A readiness stage sets it.
+	TurnTimeoutMS int
+
+	// Readiness supplies the readiness template variable of a stage
+	// prompt. Nil leaves the empty default.
+	Readiness *prompt.ReadinessContext
+
+	// RefineCheckout, when set, overrides the gate's refine_checkout
+	// for this session's scratch checkout.
+	RefineCheckout *bool
+
 	// SpecAppend is a refined-spec comment the worker adds to a rendered
 	// prompt that does not already carry it.
 	SpecAppend string
@@ -599,6 +611,15 @@ func effectiveTurnTimeoutMS(turnTimeoutMS int) int {
 		return turnTimeoutMS
 	}
 	return defaultTurnTimeoutMS
+}
+
+// turnTimeoutFor returns the per-turn bound for this session: the
+// dispatch override when set, otherwise the workflow agent bound.
+func turnTimeoutFor(cfg config.ServiceConfig, deps WorkerDeps) int {
+	if deps.TurnTimeoutMS > 0 {
+		return deps.TurnTimeoutMS
+	}
+	return cfg.Agent.TurnTimeoutMS
 }
 
 // runBoundedTurn calls adapter.RunTurn under a deadline derived from
@@ -1049,7 +1070,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		// not end the review on turn one.
 		workspace.CleanupStatusFile(ensureResult.Path, logger)
 		if scratchPath != "" {
-			o := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, deps.RuleName, ensureResult.Path, logger)
+			o := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, deps.RuleName, ensureResult.Path, logger, deps.RefineCheckout)
 			logger.Info("refinement checkout", slog.String("result", o), slog.String("workspace", ensureResult.Path))
 		}
 		wsResult = workspace.PrepareResult(ensureResult)
@@ -1288,7 +1309,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		verificationResult, verificationErr := agentcore.VerifyCredential(ctx, deps.AgentAdapter, agentcore.CredentialVerification{
 			Session:   params,
 			Issue:     issue,
-			TurnBound: time.Duration(effectiveTurnTimeoutMS(cfg.Agent.TurnTimeoutMS)) * time.Millisecond,
+			TurnBound: time.Duration(effectiveTurnTimeoutMS(turnTimeoutFor(cfg, deps))) * time.Millisecond,
 			StopBound: stopSessionDeadline(cfg),
 			OnRequest: func() { localMeasured = false },
 			OnEvent:   relayVerificationEvent,
@@ -1506,6 +1527,9 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 
 		issueMap := issue.ToTemplateMap()
 		refineOpts := refinementRenderOptions(cfg, deps.TemplateID)
+		if deps.Readiness != nil {
+			refineOpts = append(refineOpts, prompt.WithReadiness(*deps.Readiness))
+		}
 		// Place may call this more than once; it must stay free of effects
 		// beyond its result and presentedComments, assigned on every call.
 		renderTurn := func(sel commentfeed.Selection) (string, bool, error) {
@@ -1623,7 +1647,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			Prompt:  rendered,
 			Issue:   issue,
 			OnEvent: relayTurnEvent,
-		}, cfg.Agent.TurnTimeoutMS, logger, slog.Int("turn_number", turnNumber))
+		}, turnTimeoutFor(cfg, deps), logger, slog.Int("turn_number", turnNumber))
 		cancelledAtEnding = ctx.Err() != nil
 
 		handleTurnResult(turnResult)

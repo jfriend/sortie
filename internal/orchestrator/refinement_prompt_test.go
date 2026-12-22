@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/prompt"
 	"github.com/sortie-ai/sortie/internal/readiness"
@@ -17,7 +18,7 @@ func renderRefinementPrompt(t *testing.T, title, body string) string {
 
 func renderRefinementPromptBranch(t *testing.T, template, title, body, branch string) string {
 	t.Helper()
-	out, err := refinementTemplate(template).Render(
+	out, err := stageTemplate(config.ReadinessStageConfig{Kind: config.StageKindSpecRefine, Prompt: template}).Render(
 		map[string]any{"title": title, "description": body},
 		nil,
 		prompt.RunContext{},

@@ -370,7 +370,7 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 	// an absence. Its scratch directory is not a Git work tree, and
 	// scoring it would withhold the handoff and increment the absence
 	// count for the issue's later coding runs.
-	if workerResult.ExitKind == WorkerExitNormal && entry.JobKind != jobKindRefinement {
+	if workerResult.ExitKind == WorkerExitNormal && !isRefinementJobKind(entry.JobKind) {
 		issueIsActive = len(params.ActiveStates) == 0 || isActiveState(entry.Issue.State, params.ActiveStates)
 		blockedSoftStop = workerResult.SoftStop && workerResult.SoftStopReason == string(workspace.StatusBlocked)
 		drivesIssue = dispatchPostureForReactionKind(entry.ReactionKind).DrivesIssueState()
@@ -433,7 +433,7 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		}
 	}
 
-	if entry.JobKind != jobKindRefinement && workerResult.ProtectedPaths.Enabled() {
+	if !isRefinementJobKind(entry.JobKind) && workerResult.ProtectedPaths.Enabled() {
 		protectedBlock, protectedReason = evaluateProtectedPaths(ctx, workerResult)
 		if protectedBlock {
 			// A protected-path failure is its own disposition. It must not
@@ -795,22 +795,43 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		)
 	}
 
-	if entry.JobKind == jobKindRefinement {
+	if isRefinementJobKind(entry.JobKind) {
 		CancelRetry(state, workerResult.IssueID)
 		delete(state.Claimed, workerResult.IssueID)
 		deleteLivePass(ctx, params.Store, workerResult.IssueID, storage.LivePassRunning, log)
+		model := entry.ModelName
+		if model == "" {
+			model = entry.ConfiguredModel
+		}
+		var duration time.Duration
+		if !entry.StartedAt.IsZero() {
+			duration = time.Since(entry.StartedAt)
+		}
 		log.Info("refinement session finished",
-			slog.String("kind", jobKindRefinement),
+			slog.String("kind", entry.JobKind),
 			slog.String("stage_kind", tele.Kind),
 			slog.String("stage_name", tele.Name),
 			slog.String("exit_kind", string(workerResult.ExitKind)),
 		)
 		if params.OnRefinement != nil {
 			params.OnRefinement(refinementExit{
-				Issue:    entry.Issue,
-				Output:   workerResult.AgentOutput,
-				ExitKind: workerResult.ExitKind,
-				Err:      workerResult.Error,
+				Issue:            entry.Issue,
+				Output:           workerResult.AgentOutput,
+				ExitKind:         workerResult.ExitKind,
+				Err:              workerResult.Error,
+				StageName:        tele.Name,
+				StageKind:        tele.Kind,
+				AgentKind:        entry.AgentKind,
+				Model:            model,
+				Provider:         tele.Provider,
+				Effort:           entry.ConfiguredEffort,
+				CostUSD:          runHistory.EstimatedCostUSD,
+				CostStatus:       runHistory.CostStatus,
+				InputTokens:      entry.AgentInputTokens,
+				OutputTokens:     entry.AgentOutputTokens,
+				CacheReadTokens:  entry.CacheReadTokens,
+				CacheWriteTokens: entry.CacheWriteTokens,
+				Duration:         duration,
 			})
 		}
 		return ""

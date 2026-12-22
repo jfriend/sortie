@@ -52,7 +52,7 @@ type TemplateWarning struct {
 
 // coreKeys lists the top-level template variables [Template.Render]
 // always populates, independent of [continuationKeys].
-var coreKeys = []string{"issue", "attempt", "run", "stage", "park", "comment_feed"}
+var coreKeys = []string{"issue", "attempt", "run", "stage", "park", "comment_feed", "readiness"}
 
 // topLevelOrder is coreKeys followed by every entry of continuationKeys,
 // in that order. It fixes the enumeration order used by topLevelList.
@@ -131,6 +131,18 @@ var templateFieldSchema = map[string]map[string]map[string]bool{
 	"comment_feed": {
 		"new":     nil,
 		"earlier": nil,
+	},
+	"readiness": {
+		"score":            nil,
+		"verdict":          nil,
+		"design_unsettled": nil,
+		"criteria":         {"id": true, "name": true, "grade": true, "reason": true, "gap": true},
+		"failed_criteria":  {"id": true, "name": true, "grade": true, "reason": true, "gap": true},
+		"prior_stages":     {"name": true, "kind": true, "verdict": true, "summary": true, "gaps": true},
+		"prior_gaps":       {"stage": true, "category": true, "severity": true, "description": true, "files": true, "symbols": true},
+		"current_spec":     nil,
+		"stage_name":       nil,
+		"stage_kind":       nil,
 	},
 	"attempt": nil,
 	"ci_failure": {

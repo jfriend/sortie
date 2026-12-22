@@ -1231,7 +1231,7 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	}
 	jobKind := ""
 	if plan.Action == refineSession {
-		jobKind = storage.RefinementJobKind
+		jobKind = stageJobKind(plan.Stage)
 	}
 	if popped.ReactionKind == "" && holdSessionType("", jobKind, host) {
 		if !chainMoved {
@@ -1255,9 +1255,9 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 	DispatchIssue(dispatchCtx, state, issue, &attempt, host, params.MakeWorkerFn(resumeSessionID, host, ruleName, agentKind, templateID, popped.ReactionKind, adapter, attemptSettings))
 	if entry := state.Running[issue.ID]; entry != nil {
 		if plan.Action == refineSession {
-			entry.JobKind = jobKindRefinement
-			entry.StageKind = domain.StageKindSpecRefine
-			entry.StageName = domain.StageKindSpecRefine
+			entry.JobKind = stageJobKind(plan.Stage)
+			entry.StageKind = plan.Stage.Kind
+			entry.StageName = plan.Stage.Name
 			entry.Provider = plan.Provider
 			entry.BillingMode = plan.BillingMode
 		} else {

@@ -545,7 +545,7 @@ agent:
 | -------------------------------- | --------------------------------- | ----------------------------------- | --------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `kind`                           | string                            | No                                  | `claude-code`   | Future dispatches                          | Agent adapter identifier. This is the default kind used when no `dispatch.rules` entry (and no `dispatch.default.agent`) overrides it. Built-in adapters: `claude-code`, `codex`, `mock`, and `agent-client-protocol`. Copilot CLI and OpenCode run through `agent-client-protocol`. A workflow naming the removed `copilot-cli` or `opencode` kind loads converted onto `agent-client-protocol`; the [Copilot CLI](#45-adapter-specific-pass-through-config) and [OpenCode](#45-adapter-specific-pass-through-config) blocks state how each runs there. Other kinds (for example, HTTP-based adapters) are available only if you register them separately. When a release removes an agent kind, a workflow that still names it in `agent.kind`, `dispatch.default.agent`, or a `dispatch.rules` entry's `agent` loads converted onto the kind that replaces it, together with the settings block the removed kind read. `sortie validate` and the running orchestrator each warn once, and the warning names what was converted, the launch the replacement kind now performs, and the settings that were not carried. `WORKFLOW.md` itself is never rewritten. The conversion is temporary, so change the file to name the replacement kind. |
 | `provider`                       | string                            | No                                  | derived from `kind` | Future dispatches                          | Provider label for stage telemetry (`sortie_stage_*` metrics, the `stage run telemetry` log event, and `run_history.provider`). A lowercase slug of at most 48 characters (`[a-z0-9_-]+`); any other value fails config load. Absent, the provider derives from the agent kind: `claude-code` reports `anthropic`, `codex` reports `openai`, `agent-client-protocol` reports `acp`, and any other kind reports its normalized kind name (`unknown` when that name is not a slug). Set it when a kind reaches a differently billed backend, for example an `agent-client-protocol` runtime whose backend is `openrouter`. |
-| `billing_mode`                   | string                            | No                                  | derived (see below) | Future dispatches                          | Billing mode for stage telemetry: `cash` (pay-per-token incremental spend), `subscription_equivalent` (API-equivalent value under a flat-rate subscription), or `estimated` (priced from `token_rates` or a price table). Any other value fails config load. Absent, the mode derives at each run's end from its price source: an amount the agent reported is `cash`, except `claude-code`, whose reported amount is `subscription_equivalent`; a price from `token_rates` or a price table is `estimated`; an unpriced or unmeasured run is `unknown`. The same keys are accepted on `readiness.gate.refine_agent`. |
+| `billing_mode`                   | string                            | No                                  | derived (see below) | Future dispatches                          | Billing mode for stage telemetry: `cash` (pay-per-token incremental spend), `subscription_equivalent` (API-equivalent value under a flat-rate subscription), or `estimated` (priced from `token_rates` or a price table). Any other value fails config load. Absent, the mode derives at each run's end from its price source: an amount the agent reported is `cash`, except `claude-code`, whose reported amount is `subscription_equivalent`; a price from `token_rates` or a price table is `estimated`; an unpriced or unmeasured run is `unknown`. The same keys are accepted on `readiness.gate.refine_agent` and on `readiness.gate.stages[].agent`. |
 | `command`                        | string (argument vector) or list of strings | Only when the default kind has no default command | Adapter-defined | Future dispatches                          | Command to launch the agent, for the default kind: `dispatch.default.agent` when set, otherwise `agent.kind`. It applies to adapters that run as a local subprocess (`claude-code`, `codex`, and `agent-client-protocol`). Every one of them except `agent-client-protocol` has a default command of its own, so you can leave `command` out for it; `agent-client-protocol` has none, so it needs `command`. A kind other than the default kind always launches its own default command and never reads this field. Written as a string, the value is split on whitespace into an argument vector when the agent runs locally and run without a shell, so shell syntax is not interpreted and `~` and `$VAR` are not expanded; when `worker.ssh_hosts` sends the agent to a remote host, the string is passed to the remote shell unsplit. Written as a list, element zero is the program and each later element is one argument, passed exactly as written: nothing splits, expands, or quotes it locally, and over SSH each element reaches the remote shell as one word. Use the list form when the program path or an argument contains a space. The list must not be empty, and every element must be a non-empty string. Sortie waits for the agent it starts and talks to it, so a string value ending in `&` detaches the agent and the session cannot work. Adapters that do not start a local process ignore this field. |
 | `turn_timeout_ms`                | integer                           | No                                  | `3600000` (1h)  | Future worker attempts                     | Wall-clock bound on a single agent turn, enforced by the orchestrator. Must be positive.                                                                                         |
 | `read_timeout_ms`                | integer                           | No                                  | `5000` (5s)     | Future worker attempts                     | Request/response timeout during startup and synchronous operations. A wait that ends only once the model starts answering is the larger of this value and 60 seconds: the Agent Client Protocol adapter's `initialize` wait, since a runtime may establish its credential with its backend before answering. It does not fail a healthy run at a short configured value. For `codex` and `agent-client-protocol` the timeout also bounds the wait at session start for the agent's first connection to Sortie's tool server: an agent that has not connected by then opens with the tool-server gap declared and a prompt that names no Sortie tools.                                                                                                              |
@@ -2216,6 +2216,84 @@ A scoring error, a tracker error, and a panic are logged at warning. On a lane t
 
 The session's tokens and cost count toward the issue and global caps, and the run is stored with `job_kind` `refinement`. Logs include `kind=refinement`. The runs API serves `kind`. The counter is `sortie_refinement_total`, labeled `started`, `refined`, `open_question`, `parked`, `failed`, or `released`.
 
+##### Multi-stage pipelines (`readiness.gate.stages`)
+
+Instead of the single `refine_agent` pass, `stages` runs an ordered pipeline of readiness stages. Setting both `refine_agent` and `stages` is an error. A workflow that sets only `refine_agent` behaves exactly as before: it normalizes into one `spec_refine` stage named `refine` whose trigger comes from `trigger` (`not_ready`, or `not_ready` plus `borderline`).
+
+```yaml
+readiness:
+  gate:
+    enabled: true
+    lanes: ["implement"]
+    trigger: "not_ready"
+    park_label: "needs-input"
+    refine_checkout: true
+    base_branch: "main"
+    stages:
+      - name: "eval"
+        kind: "spec_eval"       # spec_eval | spec_refine
+        enabled: true
+        agent:
+          kind: "agent-client-protocol"
+          model: "deepseek/deepseek-chat"
+          effort: "medium"
+          args: []
+        prompt: ""              # inline template or workflow-relative file; empty uses the built-in prompt
+        turn_timeout_ms: 180000 # optional; defaults to agent.turn_timeout_ms
+        max_turns: 8
+        max_cost_usd: 0.25
+        max_tokens: 100000      # optional
+        checkout: true          # optional; defaults to readiness.gate.refine_checkout
+        on_error: "park"        # park | refine (refine is valid only on spec_eval)
+        when:
+          deterministic_verdicts: ["ready", "borderline"]
+      - name: "refine-primary"
+        kind: "spec_refine"
+        enabled: true
+        agent:
+          kind: "agent-client-protocol"
+          model: "deepseek/deepseek-chat"
+          effort: "high"
+        max_turns: 12
+        max_cost_usd: 0.50
+        on_error: "park"
+        when:
+          prior_verdicts: ["refine"]
+      - name: "refine-high-risk"
+        kind: "spec_refine"
+        enabled: true
+        agent:
+          kind: "claude-code"
+          model: "claude-sonnet-4-6"
+          effort: "high"
+        max_turns: 10
+        max_cost_usd: 1.50
+        on_error: "park"
+        when:
+          risk_tiers: ["R2"]
+          labels_any: ["security", "risk:R2"]
+          prior_verdicts: ["refined", "refine"]
+```
+
+Each stage runs as one read-only session in the same scratch workspace as the refinement session, with the same tool restrictions per agent kind. `name` is required, unique, and matches `[a-zA-Z0-9_-]+`; it is the stage identifier in logs, persistence, and `when.prior_stage`. `kind` is `spec_eval` or `spec_refine`. `enabled` defaults to `true`; a disabled stage is still validated and is skipped at runtime. An enabled stage requires `agent.kind` (a registered kind), `max_turns` greater than 0, and `max_cost_usd` greater than 0. `prompt` is inline template text or a workflow-relative file, with the same containment and front-matter rules as `refine_agent.prompt`; empty selects the built-in prompt for the stage kind. `args`, when set, replaces the kind's launch arguments. `agent.provider` and `agent.billing_mode` are optional stage-telemetry labels with the same validation and derivation rules as the top-level `agent.provider`/`agent.billing_mode` keys: a stage's own labels label its `sortie_stage_*` metrics, `stage run telemetry` log event, and `run_history` row, the top-level labels are inherited only when the stage runs the top-level agent kind, and the legacy `refine_agent.provider`/`refine_agent.billing_mode` keys carry onto the normalized stage unchanged. Stage runs are stored in `run_history` with `job_kind` set to the stage kind (`spec_eval` or `spec_refine`) and logged with `stage_kind`, `stage_name`, `agent_kind`, `model`, `effort`, and, on completion, `verdict`, token counts, and `duration_ms`.
+
+A `spec_eval` stage's built-in prompt asks the model to inspect the checkout and answer with one strict JSON object: `verdict` (`pass`, `refine`, or `park`; `needs_input` reads as `park`), `summary`, and `gaps` (each with `category`, `severity`, `description`, `files`, and `symbols`). A `pass` carrying a blocking gap is downgraded to `refine`. Unparseable output, an empty answer, a timeout, or a failed session never reads as a pass: the stage follows `on_error`, parking the issue by default, or, with `on_error: "refine"` on a `spec_eval` stage, recording a synthetic `refine` gap so a downstream `spec_refine` stage can run (parking instead when none matches).
+
+Every stage's `when` conditions are AND-ed; omitting `when` runs the stage whenever the pipeline reaches it:
+
+- `labels_any`: the issue carries at least one listed label (case-insensitive).
+- `labels_none`: the issue carries none of the listed labels.
+- `risk_tiers`: the issue carries a label equal to a tier (`R2`) or `risk:<tier>`.
+- `score_below`: the deterministic score is below the value (0 to 5).
+- `deterministic_verdicts`: the deterministic verdict (`ready`, `borderline`, `not_ready`) is listed.
+- `failed_criteria_any`: a listed criterion is not passing (`acceptance`, `files`, `test_plan`, `scope`, `questions`, or `design_unsettled` for the design flag).
+- `prior_verdicts`: the immediately preceding executed stage (or the `prior_stage` stage) returned one of `pass`, `refine`, `refined`, `park`, or `failed`.
+- `prior_stage`: names an earlier stage; forward, self, and unknown references fail the load.
+
+Stage prompts receive `.readiness` in addition to the usual variables and `base_branch`: `score`, `verdict`, and `design_unsettled` from the deterministic report; `criteria` (all criteria) and `failed_criteria` (the non-passing ones), each with `id`, `name`, `grade`, `reason`, and `gap`; `prior_stages` (each completed stage's `name`, `kind`, `verdict`, `summary`, and `gaps`); `prior_gaps` (the flattened structured gaps, with `stage`, `category`, `severity`, `description`, `files`, and `symbols`); `current_spec` (the latest refined spec body, empty before any `spec_refine` stage); and `stage_name` and `stage_kind` for the running stage. The built-in refinement prompt renders the failed criteria, prior gaps, and any prior draft spec. Every stage template is compiled against a synthetic readiness context when the workflow loads, under the same `missingkey=error` rule.
+
+Pipeline progress persists per issue (`current_stage` and the completed stages with their verdicts and gaps), so a later dispatch resumes at the next matching stage. Intermediate refined specs are not posted; the final spec is posted once when no further stage matches, the issue is re-scored deterministically, and a still-triggering score parks it with `park_label` and `escalation.refinement_park` exactly as the single pass does. Removing `park_label` releases the whole pipeline, as before. A stage that was in flight when Sortie stopped is parked on restart, like the single pass. Legacy `refinement` run rows and single-pass records remain valid.
+
 The session returns either a refined spec or an open question. The spec is one comment. It starts with `<!-- sortie:refined-spec -->` and the heading `Refined spec (added by Sortie refinement, original issue unchanged)`. The issue title and body are not edited. The comment feed keeps that comment, and a later prompt includes it. The score on the next dispatch reads the body plus the spec, and it skips the readiness comment and the park comment.
 
 `refine_agent.prompt` replaces the built-in prompt. A value with no spaces and no `{{` is a path relative to the workflow file, with the same rules as a dispatch template: it must be a regular file inside the workflow directory, and it must not carry front matter. Any other value is the template text. Both forms are parsed when the workflow loads, and a syntax error or an unknown variable fails the load. The template receives the same variables as any other prompt, plus `base_branch`. Absent, the session uses the built-in prompt, which names no language and no particular tools. `refine_agent.args`, when set, replaces the kind's launch arguments for the session. An absent key inherits them. An empty list clears them. On `agent-client-protocol`, `model` is the session option the runtime must confirm and is not copied into `args`. A model that runtime lists and does not confirm fails the session start. A runtime that lists no model option takes its model from `args`. `refine_agent.kind` must name a registered agent kind. An unknown kind fails the load on the field `readiness.gate.refine_agent.kind`. A load with no agent-kind probe accepts any kind, and startup wires the probe to the registry.
@@ -2251,6 +2329,12 @@ GitHub and the file tracker edit the comment in place. A tracker that cannot edi
 - `readiness.gate.refine_agent.args` is not a list of non-empty strings.
 - `readiness.gate.refine_agent.prompt` is empty, is not template text or a readable template file, carries front matter, leaves the workflow directory, or does not parse.
 - `readiness.gate.enabled` is true and `refine_agent.kind` is empty, or `max_turns` or `max_cost_usd` is not greater than 0.
+- `readiness.gate.stages` and `readiness.gate.refine_agent` are both set.
+- A stage `name` is empty, duplicates another stage, or does not match `[a-zA-Z0-9_-]+`; a stage `kind` is not `spec_eval` or `spec_refine`.
+- An enabled stage has no `agent.kind`, or `max_turns` or `max_cost_usd` is not greater than 0; a set `turn_timeout_ms` or `max_tokens` is not greater than 0.
+- A stage `on_error` is not `park` or `refine`, or `refine` appears on a `spec_refine` stage.
+- A `when` value is out of range: an unknown deterministic verdict, failed criterion, or prior verdict; a `score_below` outside 0 to 5; or a `prior_stage` that is not an earlier stage name.
+- A stage `prompt` is not template text or a readable template file, carries front matter, leaves the workflow directory, or does not parse against the readiness context. A stage `agent.kind` is not a registered agent kind (same probe rule as `refine_agent.kind`).
 
 An absent, null, or empty `readiness` takes every default. A reload applies at the next dispatch (see [per-field reload behavior](#72-per-field-reload-behavior)).
 

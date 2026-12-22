@@ -269,6 +269,8 @@ func TestMigrate_ColumnCorrectness(t *testing.T) {
 				{"detail", "TEXT", true, 0},
 				{"spec", "TEXT", true, 0},
 				{"updated_at", "TEXT", true, 0},
+				{"current_stage", "TEXT", true, 0},
+				{"completed_stages_json", "TEXT", true, 0},
 			},
 		},
 		{

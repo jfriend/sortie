@@ -305,7 +305,7 @@ func TestRefineCheckoutOutcome(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			if got := refineCheckoutOutcome(context.Background(), tt.cfg, issue, 0, tt.ssh, "", dir, logger); got != tt.want {
+			if got := refineCheckoutOutcome(context.Background(), tt.cfg, issue, 0, tt.ssh, "", dir, logger, nil); got != tt.want {
 				t.Errorf("outcome = %q, want %q", got, tt.want)
 			}
 		})

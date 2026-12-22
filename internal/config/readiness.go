@@ -33,6 +33,10 @@ type ReadinessGate struct {
 	Trigger     string
 	ParkLabel   string
 	RefineAgent RefineAgentConfig
+	// Stages is the ordered readiness pipeline. A workflow sets either
+	// Stages or RefineAgent, never both; loading a legacy RefineAgent
+	// normalizes it into a single spec_refine stage here.
+	Stages []ReadinessStageConfig
 
 	// RefineCheckout gives the refinement session a read-only working copy
 	// of the repository by running the workflow's after_create hook in its
@@ -65,6 +69,104 @@ type RefineAgentConfig struct {
 	// the run's price source at record time.
 	Provider    string
 	BillingMode string
+}
+
+// Readiness stage kinds.
+const (
+	StageKindSpecEval   = "spec_eval"
+	StageKindSpecRefine = "spec_refine"
+)
+
+// Readiness stage on_error policies.
+const (
+	StageOnErrorPark   = "park"
+	StageOnErrorRefine = "refine"
+)
+
+// ReadinessStageAgent is the agent one readiness stage runs.
+type ReadinessStageAgent struct {
+	Kind   string
+	Model  string
+	Effort string
+	Args   []string
+	// Provider and BillingMode are the stage telemetry labels.
+	// Empty derives them from the kind and the run's price source,
+	// inheriting the top-level agent labels only when the stage runs
+	// the top-level agent kind.
+	Provider    string
+	BillingMode string
+}
+
+// StageConditions gates one readiness stage. Every populated field
+// must match (AND) for the stage to run.
+type StageConditions struct {
+	LabelsAny             []string
+	LabelsNone            []string
+	RiskTiers             []string
+	ScoreBelow            *float64
+	DeterministicVerdicts []string
+	FailedCriteriaAny     []string
+	PriorVerdicts         []string
+	PriorStage            string
+}
+
+// ReadinessStageConfig is one stage of the readiness pipeline. Prompt
+// holds the configured value until [ResolveReadinessGate] resolves a
+// workflow-relative path to its body.
+type ReadinessStageConfig struct {
+	Name          string
+	Kind          string
+	Enabled       bool
+	Agent         ReadinessStageAgent
+	Prompt        string
+	TurnTimeoutMS int
+	MaxTurns      int
+	MaxCostUSD    float64
+	MaxTokens     int
+	Checkout      *bool
+	OnError       string
+	When          StageConditions
+}
+
+// EffectiveStages returns the configured stages, or the single stage a
+// legacy RefineAgent normalizes into.
+func (g ReadinessGate) EffectiveStages() []ReadinessStageConfig {
+	if len(g.Stages) > 0 {
+		return g.Stages
+	}
+	if refineAgentConfigured(g.RefineAgent) {
+		return []ReadinessStageConfig{legacyRefineStage(g.RefineAgent, g.Trigger)}
+	}
+	return nil
+}
+
+func refineAgentConfigured(agent RefineAgentConfig) bool {
+	return agent.Kind != "" || agent.Model != "" || agent.Args != nil ||
+		agent.MaxTurns > 0 || agent.MaxCostUSD > 0 || agent.Prompt != ""
+}
+
+func legacyRefineStage(agent RefineAgentConfig, trigger string) ReadinessStageConfig {
+	verdicts := []string{GateTriggerNotReady}
+	if trigger == GateTriggerBorderline {
+		verdicts = []string{GateTriggerNotReady, GateTriggerBorderline}
+	}
+	return ReadinessStageConfig{
+		Name:    "refine",
+		Kind:    StageKindSpecRefine,
+		Enabled: true,
+		Agent: ReadinessStageAgent{
+			Kind:        agent.Kind,
+			Model:       agent.Model,
+			Args:        agent.Args,
+			Provider:    agent.Provider,
+			BillingMode: agent.BillingMode,
+		},
+		Prompt:     agent.Prompt,
+		MaxTurns:   agent.MaxTurns,
+		MaxCostUSD: agent.MaxCostUSD,
+		OnError:    StageOnErrorPark,
+		When:       StageConditions{DeterministicVerdicts: verdicts},
+	}
 }
 
 // Gate trigger values. TriggerBorderline also holds not_ready.
@@ -233,7 +335,7 @@ func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
 	if !ok {
 		return &ConfigError{Field: "readiness.gate", Message: fmt.Sprintf("expected map, got %T", v)}
 	}
-	if err := rejectUnknownKeys("readiness.gate", g, "enabled", "lanes", "trigger", "park_label", "refine_checkout", "base_branch", "refine_agent"); err != nil {
+	if err := rejectUnknownKeys("readiness.gate", g, "enabled", "lanes", "trigger", "park_label", "refine_checkout", "base_branch", "refine_agent", "stages"); err != nil {
 		return err
 	}
 	enabled, err := boolField(g, "enabled", "readiness.gate.enabled", false)
@@ -284,11 +386,26 @@ func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
 		}
 		branch = s
 	}
+	_, hasRefineAgent := g["refine_agent"]
+	if v, ok := g["refine_agent"]; ok && v == nil {
+		hasRefineAgent = false
+	}
+	_, hasStages := g["stages"]
+	if v, ok := g["stages"]; ok && v == nil {
+		hasStages = false
+	}
+	if hasRefineAgent && hasStages {
+		return &ConfigError{Field: "readiness.gate.stages", Message: "must not be set together with readiness.gate.refine_agent"}
+	}
 	agent, err := fillRefineAgent(g)
 	if err != nil {
 		return err
 	}
-	if enabled {
+	stages, err := fillReadinessStages(g)
+	if err != nil {
+		return err
+	}
+	if enabled && len(stages) == 0 {
 		if strings.TrimSpace(agent.Kind) == "" {
 			return &ConfigError{Field: "readiness.gate.refine_agent.kind", Message: "must be set when readiness.gate.enabled is true"}
 		}
@@ -299,15 +416,273 @@ func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
 			return &ConfigError{Field: "readiness.gate.refine_agent.max_cost_usd", Message: "must be greater than 0 when readiness.gate.enabled is true"}
 		}
 	}
+	if len(stages) == 0 && refineAgentConfigured(agent) {
+		stages = []ReadinessStageConfig{legacyRefineStage(agent, trigger)}
+	}
 	cfg.Gate = ReadinessGate{
 		Enabled:     enabled,
 		Lanes:       lanes,
 		Trigger:     trigger,
 		ParkLabel:   label,
 		RefineAgent: agent,
+		Stages:      stages,
 
 		RefineCheckout: checkout,
 		BaseBranch:     branch,
+	}
+	return nil
+}
+
+var stageNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+func fillReadinessStages(parent map[string]any) ([]ReadinessStageConfig, error) {
+	v, ok := parent["stages"]
+	if !ok || v == nil {
+		return nil, nil
+	}
+	list, ok := v.([]any)
+	if !ok {
+		return nil, &ConfigError{Field: "readiness.gate.stages", Message: fmt.Sprintf("expected list, got %T", v)}
+	}
+	seen := map[string]bool{}
+	var stages []ReadinessStageConfig
+	for i, elem := range list {
+		field := fmt.Sprintf("readiness.gate.stages[%d]", i)
+		m, ok := elem.(map[string]any)
+		if !ok {
+			return nil, &ConfigError{Field: field, Message: fmt.Sprintf("expected map, got %T", elem)}
+		}
+		if err := rejectUnknownKeys(field, m, "name", "kind", "enabled", "agent", "prompt", "turn_timeout_ms", "max_turns", "max_cost_usd", "max_tokens", "checkout", "on_error", "when"); err != nil {
+			return nil, err
+		}
+		stage, err := fillReadinessStage(m, field, seen)
+		if err != nil {
+			return nil, err
+		}
+		stages = append(stages, stage)
+		seen[stage.Name] = true
+	}
+	return stages, nil
+}
+
+func fillReadinessStage(m map[string]any, field string, earlier map[string]bool) (ReadinessStageConfig, error) {
+	name, err := optionalString(m, "name", field+".name")
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	if name == "" {
+		return ReadinessStageConfig{}, &ConfigError{Field: field + ".name", Message: "must be set"}
+	}
+	if !stageNamePattern.MatchString(name) {
+		return ReadinessStageConfig{}, &ConfigError{Field: field + ".name", Message: "must match [a-zA-Z0-9_-]+"}
+	}
+	if earlier[name] {
+		return ReadinessStageConfig{}, &ConfigError{Field: field + ".name", Message: fmt.Sprintf("duplicate stage name %q", name)}
+	}
+	kind, err := optionalString(m, "kind", field+".kind")
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	if kind != StageKindSpecEval && kind != StageKindSpecRefine {
+		return ReadinessStageConfig{}, &ConfigError{Field: field + ".kind", Message: "must be spec_eval or spec_refine"}
+	}
+	enabled, err := boolField(m, "enabled", field+".enabled", true)
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	agent, err := fillStageAgent(m, field, enabled)
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	promptText, err := optionalString(m, "prompt", field+".prompt")
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	turnTimeout, err := optionalPositiveInt(m, "turn_timeout_ms", field+".turn_timeout_ms")
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	maxTurns, err := optionalPositiveInt(m, "max_turns", field+".max_turns")
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	if enabled && maxTurns <= 0 {
+		return ReadinessStageConfig{}, &ConfigError{Field: field + ".max_turns", Message: "must be greater than 0 when the stage is enabled"}
+	}
+	cost, err := coerceNonNegativeFiniteFloat(m, "max_cost_usd", field+".max_cost_usd")
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	if _, set := m["max_cost_usd"]; set && m["max_cost_usd"] != nil && cost == 0 {
+		return ReadinessStageConfig{}, &ConfigError{Field: field + ".max_cost_usd", Message: "must be greater than 0"}
+	}
+	if enabled && cost <= 0 {
+		return ReadinessStageConfig{}, &ConfigError{Field: field + ".max_cost_usd", Message: "must be greater than 0 when the stage is enabled"}
+	}
+	maxTokens, err := optionalPositiveInt(m, "max_tokens", field+".max_tokens")
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	var checkout *bool
+	if raw, set := m["checkout"]; set && raw != nil {
+		b, ok := raw.(bool)
+		if !ok {
+			return ReadinessStageConfig{}, &ConfigError{Field: field + ".checkout", Message: fmt.Sprintf("expected bool, got %T", raw)}
+		}
+		checkout = &b
+	}
+	onError, err := optionalString(m, "on_error", field+".on_error")
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	if onError == "" {
+		onError = StageOnErrorPark
+	}
+	if onError != StageOnErrorPark && onError != StageOnErrorRefine {
+		return ReadinessStageConfig{}, &ConfigError{Field: field + ".on_error", Message: "must be park or refine"}
+	}
+	if onError == StageOnErrorRefine && kind != StageKindSpecEval {
+		return ReadinessStageConfig{}, &ConfigError{Field: field + ".on_error", Message: "refine is only valid on a spec_eval stage"}
+	}
+	when, err := fillStageConditions(m, field, earlier)
+	if err != nil {
+		return ReadinessStageConfig{}, err
+	}
+	return ReadinessStageConfig{
+		Name:          name,
+		Kind:          kind,
+		Enabled:       enabled,
+		Agent:         agent,
+		Prompt:        promptText,
+		TurnTimeoutMS: turnTimeout,
+		MaxTurns:      maxTurns,
+		MaxCostUSD:    cost,
+		MaxTokens:     maxTokens,
+		Checkout:      checkout,
+		OnError:       onError,
+		When:          when,
+	}, nil
+}
+
+func fillStageAgent(m map[string]any, field string, stageEnabled bool) (ReadinessStageAgent, error) {
+	v, ok := m["agent"]
+	if !ok || v == nil {
+		if stageEnabled {
+			return ReadinessStageAgent{}, &ConfigError{Field: field + ".agent.kind", Message: "must be set when the stage is enabled"}
+		}
+		return ReadinessStageAgent{}, nil
+	}
+	am, ok := v.(map[string]any)
+	if !ok {
+		return ReadinessStageAgent{}, &ConfigError{Field: field + ".agent", Message: fmt.Sprintf("expected map, got %T", v)}
+	}
+	af := field + ".agent"
+	if err := rejectUnknownKeys(af, am, "kind", "model", "effort", "args", "provider", "billing_mode"); err != nil {
+		return ReadinessStageAgent{}, err
+	}
+	kind, err := optionalString(am, "kind", af+".kind")
+	if err != nil {
+		return ReadinessStageAgent{}, err
+	}
+	if stageEnabled && kind == "" {
+		return ReadinessStageAgent{}, &ConfigError{Field: af + ".kind", Message: "must be set when the stage is enabled"}
+	}
+	model, err := optionalString(am, "model", af+".model")
+	if err != nil {
+		return ReadinessStageAgent{}, err
+	}
+	effort, err := optionalString(am, "effort", af+".effort")
+	if err != nil {
+		return ReadinessStageAgent{}, err
+	}
+	args, err := stringListField(am, "args", af+".args")
+	if err != nil {
+		return ReadinessStageAgent{}, err
+	}
+	provider, billingMode, err := parseStageTelemetryFields(am, af)
+	if err != nil {
+		return ReadinessStageAgent{}, err
+	}
+	// An explicit empty args list must survive stringListField, which
+	// returns nil for an absent key and a non-nil slice otherwise.
+	if _, set := am["args"]; set && am["args"] != nil && args == nil {
+		args = []string{}
+	}
+	return ReadinessStageAgent{Kind: kind, Model: model, Effort: effort, Args: args, Provider: provider, BillingMode: billingMode}, nil
+}
+
+var (
+	validDeterministicVerdicts = map[string]bool{"ready": true, "borderline": true, "not_ready": true}
+	validFailedCriteria        = map[string]bool{"acceptance": true, "files": true, "test_plan": true, "scope": true, "questions": true, "design_unsettled": true}
+	validPriorVerdicts         = map[string]bool{"pass": true, "refine": true, "refined": true, "park": true, "failed": true, "open_question": true}
+)
+
+func fillStageConditions(m map[string]any, field string, earlier map[string]bool) (StageConditions, error) {
+	v, ok := m["when"]
+	if !ok || v == nil {
+		return StageConditions{}, nil
+	}
+	wm, ok := v.(map[string]any)
+	if !ok {
+		return StageConditions{}, &ConfigError{Field: field + ".when", Message: fmt.Sprintf("expected map, got %T", v)}
+	}
+	wf := field + ".when"
+	if err := rejectUnknownKeys(wf, wm, "labels_any", "labels_none", "risk_tiers", "score_below", "deterministic_verdicts", "failed_criteria_any", "prior_verdicts", "prior_stage"); err != nil {
+		return StageConditions{}, err
+	}
+	var out StageConditions
+	var err error
+	if out.LabelsAny, err = stringListField(wm, "labels_any", wf+".labels_any"); err != nil {
+		return StageConditions{}, err
+	}
+	if out.LabelsNone, err = stringListField(wm, "labels_none", wf+".labels_none"); err != nil {
+		return StageConditions{}, err
+	}
+	if out.RiskTiers, err = stringListField(wm, "risk_tiers", wf+".risk_tiers"); err != nil {
+		return StageConditions{}, err
+	}
+	if raw, set := wm["score_below"]; set && raw != nil {
+		f, ferr := coerceFloat(raw)
+		if ferr != nil {
+			return StageConditions{}, &ConfigError{Field: wf + ".score_below", Message: ferr.Error()}
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 5 {
+			return StageConditions{}, &ConfigError{Field: wf + ".score_below", Message: "must be between 0 and 5"}
+		}
+		out.ScoreBelow = &f
+	}
+	if out.DeterministicVerdicts, err = stringListField(wm, "deterministic_verdicts", wf+".deterministic_verdicts"); err != nil {
+		return StageConditions{}, err
+	}
+	if err := validateEnumList(out.DeterministicVerdicts, validDeterministicVerdicts, wf+".deterministic_verdicts"); err != nil {
+		return StageConditions{}, err
+	}
+	if out.FailedCriteriaAny, err = stringListField(wm, "failed_criteria_any", wf+".failed_criteria_any"); err != nil {
+		return StageConditions{}, err
+	}
+	if err := validateEnumList(out.FailedCriteriaAny, validFailedCriteria, wf+".failed_criteria_any"); err != nil {
+		return StageConditions{}, err
+	}
+	if out.PriorVerdicts, err = stringListField(wm, "prior_verdicts", wf+".prior_verdicts"); err != nil {
+		return StageConditions{}, err
+	}
+	if err := validateEnumList(out.PriorVerdicts, validPriorVerdicts, wf+".prior_verdicts"); err != nil {
+		return StageConditions{}, err
+	}
+	if out.PriorStage, err = optionalString(wm, "prior_stage", wf+".prior_stage"); err != nil {
+		return StageConditions{}, err
+	}
+	if out.PriorStage != "" && !earlier[out.PriorStage] {
+		return StageConditions{}, &ConfigError{Field: wf + ".prior_stage", Message: fmt.Sprintf("must reference an earlier stage name, got %q", out.PriorStage)}
+	}
+	return out, nil
+}
+
+func validateEnumList(values []string, allowed map[string]bool, field string) error {
+	for i, value := range values {
+		if !allowed[strings.ToLower(value)] {
+			return &ConfigError{Field: fmt.Sprintf("%s[%d]", field, i), Message: fmt.Sprintf("invalid value %q", value)}
+		}
 	}
 	return nil
 }
@@ -374,24 +749,68 @@ func ResolveReadinessGate(gate *ReadinessGate, workflowDir string, kindKnown fun
 	if err := validateRefineKind(gate.RefineAgent.Kind, kindKnown); err != nil {
 		return err
 	}
+	for i := range gate.Stages {
+		stage := &gate.Stages[i]
+		if err := validateStageKind(stage, i, kindKnown); err != nil {
+			return err
+		}
+	}
 	// A prompt path is checked against the canonical workflow directory.
 	// On Windows the caller path can be an 8.3 short name while the file
 	// resolves to the long name, and the containment check would then
 	// reject a file that is inside the tree.
 	dir := workflowDir
-	if gate.RefineAgent.Prompt != "" && isRefinePromptPath(gate.RefineAgent.Prompt) {
+	needsDir := gate.RefineAgent.Prompt != "" && isRefinePromptPath(gate.RefineAgent.Prompt)
+	for i := range gate.Stages {
+		if p := gate.Stages[i].Prompt; p != "" && isRefinePromptPath(p) {
+			needsDir = true
+		}
+	}
+	if needsDir {
 		resolved, err := resolveWorkflowDir(workflowDir)
 		if err != nil {
 			return &ConfigError{Field: refinePromptField, Message: fmt.Sprintf("cannot resolve workflow directory: %v", err)}
 		}
 		dir = resolved
 	}
-	body, err := resolveRefinePrompt(gate.RefineAgent.Prompt, dir)
-	if err != nil {
-		return err
+	// Resolve the legacy prompt first: a stage normalized from
+	// refine_agent shares its raw value, and its errors keep the
+	// legacy field name.
+	rawLegacyPrompt := gate.RefineAgent.Prompt
+	legacyBody := ""
+	if rawLegacyPrompt != "" {
+		body, err := resolveRefinePrompt(rawLegacyPrompt, dir)
+		if err != nil {
+			return err
+		}
+		legacyBody = body
+		gate.RefineAgent.Prompt = body
 	}
-	gate.RefineAgent.Prompt = body
+	for i := range gate.Stages {
+		stage := &gate.Stages[i]
+		if rawLegacyPrompt != "" && stage.Prompt == rawLegacyPrompt {
+			stage.Prompt = legacyBody
+			continue
+		}
+		field := fmt.Sprintf("readiness.gate.stages[%d].prompt", i)
+		body, err := resolveRefinePromptFor(stage.Prompt, dir, field)
+		if err != nil {
+			return err
+		}
+		stage.Prompt = body
+	}
 	return nil
+}
+
+func validateStageKind(stage *ReadinessStageConfig, index int, known func(string) bool) error {
+	kind := strings.TrimSpace(stage.Agent.Kind)
+	if kind == "" || known == nil || known(kind) {
+		return nil
+	}
+	return &ConfigError{
+		Field:   fmt.Sprintf("readiness.gate.stages[%d].agent.kind", index),
+		Message: fmt.Sprintf("unknown agent kind %q", kind),
+	}
 }
 
 func validateRefineKind(kind string, known func(string) bool) error {
@@ -414,32 +833,36 @@ const refinePromptField = "readiness.gate.refine_agent.prompt"
 // spaces, newlines, or template action is a path, resolved like a
 // dispatch template. Anything else is the template text.
 func resolveRefinePrompt(raw, workflowDir string) (string, error) {
+	return resolveRefinePromptFor(raw, workflowDir, refinePromptField)
+}
+
+func resolveRefinePromptFor(raw, workflowDir, field string) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
 	if !isRefinePromptPath(raw) {
-		if err := compileRefinePrompt(raw, refinePromptField); err != nil {
+		if err := compileRefinePrompt(raw, field, field); err != nil {
 			return "", err
 		}
 		return raw, nil
 	}
-	resolved, err := resolveTemplatePath(raw, workflowDir, refinePromptField)
+	resolved, err := resolveTemplatePath(raw, workflowDir, field)
 	if err != nil {
 		return "", err
 	}
 	body, err := os.ReadFile(resolved) //nolint:gosec // path was resolved under the workflow directory
 	if err != nil {
-		return "", &ConfigError{Field: refinePromptField, Message: fmt.Sprintf("cannot read template: %v", err)}
+		return "", &ConfigError{Field: field, Message: fmt.Sprintf("cannot read template: %v", err)}
 	}
 	body = bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
 	if refinePromptHasFrontMatter(body) {
-		return "", &ConfigError{Field: refinePromptField, Message: "prompt file must not carry front matter"}
+		return "", &ConfigError{Field: field, Message: "prompt file must not carry front matter"}
 	}
 	text := string(body)
 	if strings.TrimSpace(text) == "" {
-		return "", &ConfigError{Field: refinePromptField, Message: "must not be empty"}
+		return "", &ConfigError{Field: field, Message: "must not be empty"}
 	}
-	if err := compileRefinePrompt(text, resolved); err != nil {
+	if err := compileRefinePrompt(text, resolved, field); err != nil {
 		return "", err
 	}
 	return text, nil
@@ -454,14 +877,32 @@ func refinePromptHasFrontMatter(b []byte) bool {
 	return bytes.HasPrefix(trimmed, []byte("---"))
 }
 
-func compileRefinePrompt(body, source string) error {
+func compileRefinePrompt(body, source, field string) error {
 	tmpl, err := prompt.Parse(body, source, 0)
 	if err != nil {
-		return &ConfigError{Field: refinePromptField, Message: err.Error()}
+		return &ConfigError{Field: field, Message: err.Error()}
 	}
 	issue := domain.Issue{Title: "t", Description: "d"}
-	if _, err := tmpl.Render(issue.ToTemplateMap(), nil, prompt.RunContext{TurnNumber: 1, MaxTurns: 1}, prompt.WithBaseBranch(DefaultBaseBranch)); err != nil {
-		return &ConfigError{Field: refinePromptField, Message: err.Error()}
+	synthetic := prompt.ReadinessContext{
+		Score:           1,
+		Verdict:         "not_ready",
+		DesignUnsettled: true,
+		Criteria: []prompt.ReadinessCriterion{
+			{ID: "acceptance", Name: "Acceptance criteria", Grade: "fail", Reason: "r", Gap: "g"},
+		},
+		PriorStages: []prompt.ReadinessPriorStage{{
+			Name: "eval", Kind: StageKindSpecEval, Verdict: "refine", Summary: "s",
+			Gaps: []prompt.ReadinessGap{{
+				Stage: "eval", Category: "files", Severity: "major", Description: "d",
+				Files: []string{"a.go"}, Symbols: []string{"F"},
+			}},
+		}},
+		CurrentSpec: "spec",
+		StageName:   "refine",
+		StageKind:   StageKindSpecRefine,
+	}
+	if _, err := tmpl.Render(issue.ToTemplateMap(), nil, prompt.RunContext{TurnNumber: 1, MaxTurns: 1}, prompt.WithBaseBranch(DefaultBaseBranch), prompt.WithReadiness(synthetic)); err != nil {
+		return &ConfigError{Field: field, Message: err.Error()}
 	}
 	return nil
 }
