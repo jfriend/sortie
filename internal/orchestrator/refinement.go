@@ -216,11 +216,20 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 		o.metrics.IncRefinement("started")
 	}
 	posture := PostureReview
+	provider, billingMode := gate.RefineAgent.Provider, gate.RefineAgent.BillingMode
+	if kind == "" || kind == cfg.Agent.Kind {
+		if provider == "" {
+			provider = cfg.Agent.Provider
+		}
+		if billingMode == "" {
+			billingMode = cfg.Agent.BillingMode
+		}
+	}
 	return refinePlan{
 		Action:      refineSession,
 		AgentKind:   kind,
-		Provider:    gate.RefineAgent.Provider,
-		BillingMode: gate.RefineAgent.BillingMode,
+		Provider:    provider,
+		BillingMode: billingMode,
 		TemplateID:  refinementTemplateID,
 		Adapter:     adapter,
 		Settings:    settings,

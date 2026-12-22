@@ -97,6 +97,13 @@ type HandleRetryTimerParams struct {
 	// before dispatch rule routing).
 	DefaultAgentKind string
 
+	// AgentProvider and AgentBillingMode are the top-level agent
+	// configuration's stage telemetry labels. A non-refinement retry
+	// freezes them onto its entry only when its agent kind is
+	// DefaultAgentKind, the kind they belong to.
+	AgentProvider    string
+	AgentBillingMode string
+
 	OnRetryFire func(issueID string)
 
 	Ctx context.Context
@@ -1253,6 +1260,8 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 			entry.StageName = domain.StageKindSpecRefine
 			entry.Provider = plan.Provider
 			entry.BillingMode = plan.BillingMode
+		} else {
+			entry.Provider, entry.BillingMode = inheritConfiguredTelemetry(agentKind, params.DefaultAgentKind, params.AgentProvider, params.AgentBillingMode)
 		}
 		entry.WorkflowFile = params.WorkflowFile
 		entry.AgentKind = agentKind

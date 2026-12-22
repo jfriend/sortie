@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/storage"
 )
 
 func stageUsage() domain.TokenUsage {
@@ -184,6 +185,7 @@ func TestHandleWorkerExit_StageTelemetryExplicitStageAndBillingOverride(t *testi
 	params := defaultExitParams(t, store)
 	params.Metrics = spy
 	params.AgentBillingMode = domain.BillingModeCash // entry wins over params
+	params.ConfiguredAgentKind = "claude-code"       // params labels belong to this kind
 
 	HandleWorkerExit(state, WorkerResult{
 		IssueID:        issueID,
@@ -312,5 +314,184 @@ func TestStageTelemetryDerivation(t *testing.T) {
 	tele = fix.stageTelemetry()
 	if tele.Kind != domain.StageKindRepair || tele.BillingMode != domain.BillingModeCash {
 		t.Errorf("repair kind/billing = %q/%q, want repair/cash", tele.Kind, tele.BillingMode)
+	}
+}
+
+// Regression: top-level agent labels belong to the top-level kind only.
+// A refinement run under a different kind must never inherit them at exit
+// (its in-flight tokens already derived its own provider/billing).
+func TestHandleWorkerExit_StageTelemetryRefinementKindMismatchDoesNotInheritTopLevel(t *testing.T) {
+	const issueID = "ST-REFINE-KIND-1"
+	store := &mockExitStore{}
+	spy := &spyMetrics{}
+	state := exitStateWithIssue(t, issueID, "In Progress")
+	entry := state.Running[issueID]
+	entry.JobKind = jobKindRefinement
+	entry.AgentKind = "claude-code"
+	entry.DispatchID = "dispatch-st-kind-1"
+	entry.ModelName = "model-a"
+
+	// In flight, the entry carries no configured labels (the refine kind
+	// differs from the top-level kind), so tokens derive from its kind.
+	applyUsageDelta(state, entry, stageUsage(), nil, "model-a", spy)
+	if len(spy.stageTokens) == 0 {
+		t.Fatal("no in-flight stage tokens recorded")
+	}
+	for _, call := range spy.stageTokens {
+		if call.provider != "anthropic" || call.billingMode != domain.BillingModeSubscriptionEquivalent {
+			t.Errorf("in-flight stage token = %+v, want anthropic/subscription_equivalent", call)
+		}
+	}
+
+	params := defaultExitParams(t, store)
+	params.Metrics = spy
+	params.AgentProvider = "openrouter"
+	params.AgentBillingMode = domain.BillingModeCash
+	params.ConfiguredAgentKind = "agent-client-protocol"
+	var logs bytes.Buffer
+	params.Logger = debugLogger(t, &logs)
+
+	HandleWorkerExit(state, WorkerResult{
+		IssueID:         issueID,
+		Identifier:      issueID + "-ident",
+		ExitKind:        WorkerExitNormal,
+		TurnsCompleted:  1,
+		AgentAdapter:    "claude-code",
+		ModelName:       "model-a",
+		Usage:           stageUsage(),
+		UsageMeasured:   true,
+		ReportedAmounts: []domain.ReportedAmount{{Unit: domain.UnitUSD, Model: "model-a", Amount: 1.5}},
+	}, params)
+
+	row := store.runHistories[0]
+	if row.Provider != "anthropic" || row.BillingMode != domain.BillingModeSubscriptionEquivalent || row.StageKind != domain.StageKindSpecRefine {
+		t.Errorf("row = %q/%q/%q, want anthropic/subscription_equivalent/spec_refine (no top-level contamination)", row.Provider, row.BillingMode, row.StageKind)
+	}
+	if len(spy.stageCosts) != 1 || spy.stageCosts[0].provider != "anthropic" || spy.stageCosts[0].billingMode != domain.BillingModeSubscriptionEquivalent {
+		t.Errorf("stage costs = %v, want one anthropic/subscription_equivalent", spy.stageCosts)
+	}
+	if len(spy.stageRuns) != 1 || spy.stageRuns[0].provider != "anthropic" || spy.stageRuns[0].billingMode != domain.BillingModeSubscriptionEquivalent {
+		t.Errorf("stage runs = %v, want one anthropic/subscription_equivalent", spy.stageRuns)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "provider=anthropic") || !strings.Contains(out, "billing_mode=subscription_equivalent") || strings.Contains(out, "provider=openrouter") {
+		t.Errorf("log misattributes refinement run\nlogs:\n%s", out)
+	}
+}
+
+// Regression: a dispatch rule that overrides the agent kind must not
+// inherit the top-level kind's provider/billing at exit either.
+func TestHandleWorkerExit_StageTelemetryRuleKindOverrideDoesNotInheritTopLevel(t *testing.T) {
+	const issueID = "ST-RULE-KIND-1"
+	store := &mockExitStore{}
+	spy := &spyMetrics{}
+	state := exitStateWithIssue(t, issueID, "In Progress")
+	entry := state.Running[issueID]
+	entry.AgentKind = "claude-code" // dispatch rule override kind
+	entry.RuleName = "claude-lane"
+	entry.ModelName = "model-a"
+
+	params := defaultExitParams(t, store)
+	params.Metrics = spy
+	params.AgentProvider = "openrouter"
+	params.AgentBillingMode = domain.BillingModeCash
+	params.ConfiguredAgentKind = "agent-client-protocol"
+
+	HandleWorkerExit(state, WorkerResult{
+		IssueID:         issueID,
+		Identifier:      issueID + "-ident",
+		ExitKind:        WorkerExitNormal,
+		TurnsCompleted:  1,
+		AgentAdapter:    "claude-code",
+		ModelName:       "model-a",
+		Usage:           stageUsage(),
+		UsageMeasured:   true,
+		ReportedAmounts: []domain.ReportedAmount{{Unit: domain.UnitUSD, Model: "model-a", Amount: 1}},
+	}, params)
+
+	row := store.runHistories[0]
+	if row.Provider != "anthropic" || row.BillingMode != domain.BillingModeSubscriptionEquivalent || row.StageKind != domain.StageKindImplement {
+		t.Errorf("row = %q/%q/%q, want anthropic/subscription_equivalent/implement", row.Provider, row.BillingMode, row.StageKind)
+	}
+	if len(spy.stageCosts) != 1 || spy.stageCosts[0].provider != "anthropic" || spy.stageCosts[0].billingMode != domain.BillingModeSubscriptionEquivalent {
+		t.Errorf("stage costs = %v, want one anthropic/subscription_equivalent", spy.stageCosts)
+	}
+}
+
+func TestInheritConfiguredTelemetry(t *testing.T) {
+	t.Parallel()
+	provider, billing := inheritConfiguredTelemetry("agent-client-protocol", "agent-client-protocol", "openrouter", "cash")
+	if provider != "openrouter" || billing != "cash" {
+		t.Errorf("matching kind = %q/%q, want openrouter/cash", provider, billing)
+	}
+	provider, billing = inheritConfiguredTelemetry("claude-code", "agent-client-protocol", "openrouter", "cash")
+	if provider != "" || billing != "" {
+		t.Errorf("mismatched kind = %q/%q, want empty/empty", provider, billing)
+	}
+	provider, billing = inheritConfiguredTelemetry("claude-code", "", "openrouter", "cash")
+	if provider != "" || billing != "" {
+		t.Errorf("no configured kind = %q/%q, want empty/empty", provider, billing)
+	}
+}
+
+// Regression: a non-refinement retry freezes the configured labels onto
+// its entry so in-flight tokens and exit telemetry agree.
+func TestHandleRetryTimer_StageTelemetryFrozenOnEntry(t *testing.T) {
+	const issueID = "ST-RETRY-1"
+	store := &mockRetryStore{}
+	tracker := &mockRetryTracker{fetchedIssue: candidateIssue(issueID, issueID, "To Do")}
+	state := retryState(t, issueID, issueID, 1)
+
+	params := defaultRetryParams(t, store, tracker)
+	params.DefaultAgentKind = "agent-client-protocol"
+	params.AgentProvider = "openrouter"
+	params.AgentBillingMode = domain.BillingModeCash
+
+	HandleRetryTimer(state, issueID, params)
+
+	entry := state.Running[issueID]
+	if entry == nil {
+		t.Fatal("retry did not dispatch a running entry")
+	}
+	if entry.AgentKind != "agent-client-protocol" {
+		t.Fatalf("entry AgentKind = %q, want agent-client-protocol", entry.AgentKind)
+	}
+	if entry.Provider != "openrouter" || entry.BillingMode != domain.BillingModeCash {
+		t.Fatalf("entry telemetry = %q/%q, want openrouter/cash frozen at retry dispatch", entry.Provider, entry.BillingMode)
+	}
+
+	spy := &spyMetrics{}
+	applyUsageDelta(state, entry, stageUsage(), nil, "model-b", spy)
+	if len(spy.stageTokens) == 0 {
+		t.Fatal("no in-flight stage tokens recorded for retry run")
+	}
+	for _, call := range spy.stageTokens {
+		if call.provider != "openrouter" || call.billingMode != domain.BillingModeCash {
+			t.Errorf("in-flight stage token = %+v, want openrouter/cash (must match exit telemetry)", call)
+		}
+	}
+}
+
+func TestStageRunTelemetry_ZeroAgentPriceStillResolvesSourceAndBilling(t *testing.T) {
+	t.Parallel()
+	zero := 0.0
+	row := &storage.RunHistory{
+		IssueID:          "ST-ZERO-1",
+		AgentAdapter:     "agent-client-protocol",
+		CostStatus:       "estimated",
+		EstimatedCostUSD: &zero,
+		ModelCosts: map[string]storage.ModelCost{
+			"model-a": {EstimatedCostUSD: &zero, CostStatus: "estimated", PriceSource: "agent"},
+		},
+		DispatchID: new("dispatch-zero"),
+	}
+	if got := priceSourceOfRun(row); got != domain.CostSourceAgent {
+		t.Fatalf("priceSourceOfRun($0 agent part) = %q, want agent", got)
+	}
+	spy := &spyMetrics{}
+	tele := stageTelemetry{Kind: domain.StageKindImplement, Name: domain.StageKindImplement, Provider: "acp", BillingMode: domain.BillingModeUnknown}
+	billing := stageRunTelemetry(discardLogger(), spy, tele, row, "normal", "model-a", "", 1)
+	if billing != domain.BillingModeCash {
+		t.Errorf("billing for $0 agent price = %q, want cash", billing)
 	}
 }

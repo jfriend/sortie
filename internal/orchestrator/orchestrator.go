@@ -769,6 +769,7 @@ func (o *Orchestrator) handleWorkerExit(ctx context.Context, workerExit WorkerRe
 			Rates:                             rates,
 			AgentProvider:                     cfg.Agent.Provider,
 			AgentBillingMode:                  cfg.Agent.BillingMode,
+			ConfiguredAgentKind:               cfg.Agent.Kind,
 			Store:                             o.store,
 			RunEventRetry:                     o.runEventRetry,
 			MaxRetryBackoffMS:                 cfg.Agent.MaxRetryBackoffMS,
@@ -903,6 +904,8 @@ func (o *Orchestrator) Run(ctx context.Context) {
 				ResolveSelection:       resolveSelection,
 				ResolveAttemptSettings: resolveAttemptSettings,
 				DefaultAgentKind:       cfg.Agent.Kind,
+				AgentProvider:          cfg.Agent.Provider,
+				AgentBillingMode:       cfg.Agent.BillingMode,
 				OnRetryFire:            o.onRetryFire,
 				Ctx:                    ctx,
 				Logger:                 o.logger,
@@ -1654,8 +1657,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 				entry.Provider = plan.Provider
 				entry.BillingMode = plan.BillingMode
 			} else {
-				entry.Provider = cfg.Agent.Provider
-				entry.BillingMode = cfg.Agent.BillingMode
+				entry.Provider, entry.BillingMode = inheritConfiguredTelemetry(resolution.AgentKind, cfg.Agent.Kind, cfg.Agent.Provider, cfg.Agent.BillingMode)
 			}
 			entry.ContinuationContext = seed
 			entry.WorkflowFile = o.workflowFile()
@@ -3012,6 +3014,7 @@ func (o *Orchestrator) drainRunningWorkers() {
 				Rates:                             rates,
 				AgentProvider:                     cfg.Agent.Provider,
 				AgentBillingMode:                  cfg.Agent.BillingMode,
+				ConfiguredAgentKind:               cfg.Agent.Kind,
 				Store:                             o.store,
 				MaxRetryBackoffMS:                 cfg.Agent.MaxRetryBackoffMS,
 				ReleaseHeld:                       o.once != nil,

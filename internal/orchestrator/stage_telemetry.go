@@ -72,6 +72,20 @@ func resolveStageTelemetry(entry *RunningEntry, configuredProvider, configuredBi
 	}
 }
 
+// inheritConfiguredTelemetry returns the provider and billing mode a run
+// of agentKind inherits from the top-level agent configuration, whose
+// values belong to configuredKind. A run under any other kind -- a
+// dispatch rule's override kind, a refinement kind, a retry under a
+// different default -- inherits nothing and derives both labels from its
+// own kind instead, so one kind's billing configuration never
+// misattributes another kind's spend.
+func inheritConfiguredTelemetry(agentKind, configuredKind, provider, billingMode string) (string, string) {
+	if configuredKind != "" && agentKind == configuredKind {
+		return provider, billingMode
+	}
+	return "", ""
+}
+
 // priceSourceOfRun returns the price source a finished run's cost came
 // from: the source of its first priced model part by model name, the
 // operator kind rates when a kind-level price carries no parts, and
@@ -79,7 +93,7 @@ func resolveStageTelemetry(entry *RunningEntry, configuredProvider, configuredBi
 func priceSourceOfRun(row *storage.RunHistory) string {
 	for _, model := range slices.Sorted(maps.Keys(row.ModelCosts)) {
 		part := row.ModelCosts[model]
-		if part.EstimatedCostUSD != nil && *part.EstimatedCostUSD > 0 && part.PriceSource != "" {
+		if part.EstimatedCostUSD != nil && *part.EstimatedCostUSD >= 0 && part.PriceSource != "" {
 			return domain.NormalizeCostSource(part.PriceSource)
 		}
 	}

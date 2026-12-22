@@ -102,6 +102,13 @@ type HandleWorkerExitParams struct {
 	AgentProvider    string
 	AgentBillingMode string
 
+	// ConfiguredAgentKind is the agent kind AgentProvider and
+	// AgentBillingMode belong to (the top-level agent.kind). The
+	// configured labels apply only to a run of that kind; a run under any
+	// other kind derives its provider and billing mode instead. Empty
+	// applies the configured labels to no run.
+	ConfiguredAgentKind string
+
 	// BeforeRemoveHook is the before_remove hook script. Empty means none.
 	BeforeRemoveHook string
 
@@ -495,7 +502,12 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		sessionID = entry.SessionID
 	}
 
-	tele := resolveStageTelemetry(entry, params.AgentProvider, params.AgentBillingMode)
+	runKind := entry.AgentKind
+	if runKind == "" {
+		runKind = workerResult.AgentAdapter
+	}
+	configuredProvider, configuredBilling := inheritConfiguredTelemetry(runKind, params.ConfiguredAgentKind, params.AgentProvider, params.AgentBillingMode)
+	tele := resolveStageTelemetry(entry, configuredProvider, configuredBilling)
 	if tele.Provider == "unknown" && workerResult.AgentAdapter != "" {
 		tele.Provider = domain.ProviderForAgentKind(workerResult.AgentAdapter)
 	}
