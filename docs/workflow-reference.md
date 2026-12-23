@@ -2136,19 +2136,34 @@ readiness: # optional; every key is optional
     acceptance:
       headings: []
       patterns: []
+      # headings_override: []    # replaces the built-in acceptance headings; [] disables them
     files:
       patterns: []
+      # file_ext_patterns_override: []     # replaces the built-in file-extension patterns
+      # named_area_patterns_override: []   # replaces the built-in named-area patterns
+      # vague_area_patterns_override: []   # replaces the built-in general-area patterns
     test_plan:
       headings: []
       patterns: []
+      # headings_override: []              # replaces the built-in test-plan headings
+      # verify_command_patterns_override: []  # replaces the built-in verification-command patterns
+      # test_word_patterns_override: []       # replaces the built-in test-word patterns
     scope:
       max_body_chars: 8000
       max_checklist_items: 15
       max_areas: 6
       patterns: []
+      # ignore_patterns: ['epic/\S+']      # removed before the scope classifiers run
+      # and_also_patterns_override: []      # replaces the built-in "and also" patterns
+      # epic_patterns_override: []          # replaces the built-in "epic" patterns
     questions:
       markers: []
       patterns: []
+      # markers_override: []                # replaces the built-in question markers
+      # unsettled_patterns_override: []     # replaces the built-in unsettled-design phrases
+      # settled_headings_override: []       # replaces the built-in settled-fix headings
+      # settled_inline_patterns_override: []  # replaces the built-in settled-fix line patterns
+      # negated_before_patterns_override: []  # replaces the built-in design negation patterns
   # gate:                     # off unless enabled and lanes is non-empty
   #   enabled: false
   #   lanes: []               # rule names, or match labels such as lane:auto
@@ -2202,7 +2217,21 @@ An issue can be well formatted and still not be settled. When the original title
 
 Question marks and markers inside fenced code, inline code, and URLs do not count. A score at or above `ready` (default 4) is `ready`. A score at or above `borderline` (default 2.5) and below that is `borderline`. Anything lower is `not_ready`.
 
-`criteria` adds to those checks. A heading or pattern under acceptance, files, or test plan is another way to pass. A pattern under scope, or a marker or pattern under questions, is another way to fail. Nothing in `criteria` turns a built-in check off.
+`criteria` adds to those checks. A heading or pattern under acceptance, files, or test plan is another way to pass. A pattern under scope, or a marker or pattern under questions, is another way to fail.
+
+Each built-in word list and classifier pattern group can also be replaced by its `*_override` key: `acceptance.headings_override`, `files.file_ext_patterns_override`, `files.named_area_patterns_override`, `files.vague_area_patterns_override`, `test_plan.headings_override`, `test_plan.verify_command_patterns_override`, `test_plan.test_word_patterns_override`, `scope.and_also_patterns_override`, `scope.epic_patterns_override`, `questions.markers_override`, and the design classifier overrides under `questions` (`unsettled_patterns_override`, `settled_headings_override`, `settled_inline_patterns_override`, `negated_before_patterns_override`). An override replaces the whole built-in list for that group. An explicit empty override (`[]`) disables that built-in list. Omitting the key keeps the built-in default, so existing scores are unchanged. The additive keys (`headings`, `patterns`, `markers`) keep adding on top of the effective list. A settled-inline override pattern should capture the fix text in its first capture group.
+
+`scope.ignore_patterns` lists regular expressions whose matches are removed from the title and body before the scope classifiers (`and also`, `epic`, and `scope.patterns`) run. It does not change the body-length, checklist, or area-count limits. For example, a branch reference such as `epic/<id>` otherwise matches the built-in `epic` check because `\b` matches between `c` and `/`. This configuration ignores those references while a plain "epic" elsewhere still counts, and it needs no binary change:
+
+```yaml
+readiness:
+  criteria:
+    scope:
+      ignore_patterns:
+        - 'epic/\S+'
+```
+
+With no ignore pattern configured, `epic/<id>` still counts as "epic", exactly as before. Structural parsing (fenced and inline code, URLs, headings, checkboxes, and path-like tokens), the grade rules, and the score arithmetic stay in the binary.
 
 With `comment: true` (the default), Sortie posts one comment. The issue comment feed leaves that comment out, so it never enters a prompt. It starts with the hidden marker `<!-- sortie:readiness -->`, then the score, the verdict, a table of the five criteria, and a short list of what would make the issue ready. On a lane the gate does not hold, the comment says it is report-only and does not affect dispatch. A later dispatch edits that comment instead of posting another, and skips the tracker call when the text is unchanged. The call has a three-second deadline and does not delay dispatch. `comment: false` still scores, logs, and counts the verdict.
 
@@ -2318,7 +2347,7 @@ GitHub and the file tracker edit the comment in place. A tracker that cannot edi
 - `thresholds.ready` or `thresholds.borderline` is not a finite number from 0 to 5, or ready is below borderline.
 - A scope limit is not an integer greater than 0.
 - A headings, patterns, or markers list is not a list, or holds a blank or non-string entry.
-- A pattern does not compile as a regular expression.
+- A pattern does not compile as a regular expression. Every configured pattern is checked, including additive patterns, every `*_override` pattern list, and `scope.ignore_patterns`; the error names the field (for example `readiness.criteria.scope.ignore_patterns[0]`). An invalid pattern fails the load, and a failed reload keeps the configuration already in effect.
 - `readiness.gate` is not a map, or it holds an unknown key.
 - `readiness.gate.enabled` is not a boolean.
 - `readiness.gate.lanes` is not a list of non-empty strings.
@@ -6954,7 +6983,7 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `readiness.comment`                     | boolean          | `true`                       | _(none)_                                        | Posts or edits the one readiness comment; `false` still scores |
 | `readiness.thresholds.ready`            | number           | `4`                          | _(none)_                                        | Score at or above this is ready; 0 to 5, and at least borderline |
 | `readiness.thresholds.borderline`       | number           | `2.5`                        | _(none)_                                        | Score at or above this and below ready is borderline |
-| `readiness.criteria.*`                  | see [§2.13](#213-readiness-report-only-issue-readiness) | built-in checks | _(none)_                         | Extra headings, patterns, markers, and scope limits; additions, not replacements |
+| `readiness.criteria.*`                  | see [§2.13](#213-readiness-report-only-issue-readiness) | built-in checks | _(none)_                         | Extra headings, patterns, markers, and scope limits; `*_override` keys replace a built-in list (`[]` disables it); `scope.ignore_patterns` are removed before the scope classifiers |
 | `readiness.gate.enabled`                | boolean          | `false`                      | _(none)_                                        | Arms the refinement gate; `false` or an empty `lanes` leaves every lane report-only |
 | `readiness.gate.lanes`                  | `[string]`       | `[]` (empty)                 | _(none)_                                        | Rule names or match labels the gate holds, such as `lane:auto` |
 | `readiness.gate.trigger`                | string           | `not_ready`                  | _(none)_                                        | `not_ready`, or `borderline` (which also holds `not_ready`) |

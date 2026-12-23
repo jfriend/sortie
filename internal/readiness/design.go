@@ -1,7 +1,6 @@
 package readiness
 
 import (
-	"regexp"
 	"strings"
 )
 
@@ -25,31 +24,31 @@ import (
 // holds a ready verdict at borderline. It never fails an issue by itself
 // and never changes a verdict that is already below ready.
 
-// unsettledPhrases are the investigation phrases. Each matches as whole
+// defaultUnsettledPatterns are the investigation phrases. Each matches as whole
 // words, ignoring case. They are deliberately specific: a bare "find" or
 // "cause" is not a signal, and neither is "diagnostics" or "investigated".
-var unsettledPhrases = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\binvestigat(?:e|ion)\b`),
-	regexp.MustCompile(`(?i)\bdiagnos(?:e|is|ing)\b`),
-	regexp.MustCompile(`(?i)\b(?:find|identify|determine|establish|understand|track[ \t]+down)[ \t]+(?:out[ \t]+)?(?:the[ \t]+)?(?:root[ \t-]+)?cause\b`),
-	regexp.MustCompile(`(?i)\broot[ \t-]+cause[ \t]+(?:is[ \t]+|remains[ \t]+)?(?:unknown|unclear|not[ \t]+known|not[ \t]+yet[ \t]+known)\b`),
-	regexp.MustCompile(`(?i)\b(?:unknown|unclear)[ \t]+(?:root[ \t-]+)?cause\b`),
-	regexp.MustCompile(`(?i)\b(?:figure|work|find)[ \t]+out[ \t]+(?:why|how|what|whether|if)\b`),
-	regexp.MustCompile(`(?i)\bdetermine[ \t]+(?:why|how|whether|if)\b`),
-	regexp.MustCompile(`(?i)\blook(?:ing)?[ \t]+into[ \t]+(?:why|how|whether|if)\b`),
-	regexp.MustCompile(`(?i)\bnot[ \t]+(?:yet[ \t]+)?sure[ \t]+(?:why|how|what|whether|if)\b`),
-	regexp.MustCompile(`(?i)\bno[ \t]+idea[ \t]+(?:why|how|what)\b`),
-	regexp.MustCompile(`(?i)\bneeds?[ \t]+(?:further[ \t]+|more[ \t]+)?(?:investigation|diagnosis|analysis)\b`),
-	regexp.MustCompile(`(?i)\b(?:explore|evaluate|compare)[ \t]+(?:the[ \t]+)?(?:options|approaches|alternatives)\b`),
-	regexp.MustCompile(`(?i)\b(?:fix|approach|design|solution)[ \t]+(?:is[ \t]+)?(?:undecided|not[ \t]+(?:yet[ \t]+)?(?:decided|settled|known))\b`),
+var defaultUnsettledPatterns = []string{
+	`(?i)\binvestigat(?:e|ion)\b`,
+	`(?i)\bdiagnos(?:e|is|ing)\b`,
+	`(?i)\b(?:find|identify|determine|establish|understand|track[ \t]+down)[ \t]+(?:out[ \t]+)?(?:the[ \t]+)?(?:root[ \t-]+)?cause\b`,
+	`(?i)\broot[ \t-]+cause[ \t]+(?:is[ \t]+|remains[ \t]+)?(?:unknown|unclear|not[ \t]+known|not[ \t]+yet[ \t]+known)\b`,
+	`(?i)\b(?:unknown|unclear)[ \t]+(?:root[ \t-]+)?cause\b`,
+	`(?i)\b(?:figure|work|find)[ \t]+out[ \t]+(?:why|how|what|whether|if)\b`,
+	`(?i)\bdetermine[ \t]+(?:why|how|whether|if)\b`,
+	`(?i)\blook(?:ing)?[ \t]+into[ \t]+(?:why|how|whether|if)\b`,
+	`(?i)\bnot[ \t]+(?:yet[ \t]+)?sure[ \t]+(?:why|how|what|whether|if)\b`,
+	`(?i)\bno[ \t]+idea[ \t]+(?:why|how|what)\b`,
+	`(?i)\bneeds?[ \t]+(?:further[ \t]+|more[ \t]+)?(?:investigation|diagnosis|analysis)\b`,
+	`(?i)\b(?:explore|evaluate|compare)[ \t]+(?:the[ \t]+)?(?:options|approaches|alternatives)\b`,
+	`(?i)\b(?:fix|approach|design|solution)[ \t]+(?:is[ \t]+)?(?:undecided|not[ \t]+(?:yet[ \t]+)?(?:decided|settled|known))\b`,
 }
 
-// negatedBefore matches the words just before a phrase that turn it into
+// defaultNegatedBeforePatterns match the words just before a phrase that turn it into
 // "do not investigate" rather than a request to investigate.
-var negatedBefore = regexp.MustCompile(`(?i)(?:\bnot|n't|\bno[ \t]+need[ \t]+to|\bwithout|\bnever|\bavoid|\bno[ \t]+further)[ \t]+(?:\w+[ \t]+){0,2}$`)
+var defaultNegatedBeforePatterns = []string{`(?i)(?:\bnot|n't|\bno[ \t]+need[ \t]+to|\bwithout|\bnever|\bavoid|\bno[ \t]+further)[ \t]+(?:\w+[ \t]+){0,2}$`}
 
-// settledHeadings are headings whose section states the fix.
-var settledHeadings = []string{
+// defaultSettledHeadings are headings whose section states the fix.
+var defaultSettledHeadings = []string{
 	"proposed fix",
 	"suggested fix",
 	"fix",
@@ -66,21 +65,21 @@ var settledHeadings = []string{
 	"implementation",
 }
 
-// settledInline is a "Fix: ..." style line with content after the label.
-var settledInline = regexp.MustCompile(`(?im)^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?(?:proposed[ \t]+|suggested[ \t]+)?(?:fix|solution|approach|design|implementation[ \t]+plan)(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(\S.*)$`)
+// defaultSettledInlinePatterns is a "Fix: ..." style line with content after the label.
+var defaultSettledInlinePatterns = []string{`(?im)^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?(?:proposed[ \t]+|suggested[ \t]+)?(?:fix|solution|approach|design|implementation[ \t]+plan)(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(\S.*)$`}
 
 // minSettledChars is the least content that counts as a stated fix.
 const minSettledChars = 20
 
 // unsettledSignal returns the earliest investigation phrase in text,
 // lower-cased, or "" when there is none.
-func unsettledSignal(text string) string {
+func unsettledSignal(text string, cfg resolvedSettings) string {
 	best := ""
 	bestAt := -1
-	for _, re := range unsettledPhrases {
+	for _, re := range cfg.designUnsettledPatterns {
 		for _, loc := range re.FindAllStringIndex(text, -1) {
 			start := max(loc[0]-40, 0)
-			if negatedBefore.MatchString(text[start:loc[0]]) {
+			if anyPattern(text[start:loc[0]], cfg.designNegatedBeforePatterns) {
 				continue
 			}
 			if bestAt < 0 || loc[0] < bestAt {
@@ -96,18 +95,24 @@ func unsettledSignal(text string) string {
 // fixStated reports whether prose names a concrete fix: a fix-shaped
 // heading or a labelled line with real content that is not itself a
 // request to investigate.
-func fixStated(prose string) bool {
+func fixStated(prose string, cfg resolvedSettings) bool {
 	for _, sec := range sections(prose) {
-		if !headingMatch(sec.title, settledHeadings) {
+		if !headingMatch(sec.title, cfg.designSettledHeadings) {
 			continue
 		}
-		if contentLen(sec.body) >= minSettledChars && unsettledSignal(sec.body) == "" {
+		if contentLen(sec.body) >= minSettledChars && unsettledSignal(sec.body, cfg) == "" {
 			return true
 		}
 	}
-	for _, m := range settledInline.FindAllStringSubmatch(prose, -1) {
-		if contentLen(m[1]) >= minSettledChars && unsettledSignal(m[1]) == "" {
-			return true
+	for _, re := range cfg.designSettledInlinePatterns {
+		for _, m := range re.FindAllStringSubmatch(prose, -1) {
+			content := m[0]
+			if len(m) > 1 && m[1] != "" {
+				content = m[1]
+			}
+			if contentLen(content) >= minSettledChars && unsettledSignal(content, cfg) == "" {
+				return true
+			}
 		}
 	}
 	return false
@@ -125,15 +130,15 @@ func hasRefinedSpec(comments []string) bool {
 
 // designSignal returns the investigation phrase that leaves the design
 // unsettled, or "" when the design is settled or no signal is present.
-func designSignal(in Input) string {
+func designSignal(in Input, cfg resolvedSettings) string {
 	if hasRefinedSpec(in.Comments) {
 		return ""
 	}
-	signal := unsettledSignal(stripCode(stripFences(in.Title + "\n" + in.Body)))
+	signal := unsettledSignal(stripCode(stripFences(in.Title+"\n"+in.Body)), cfg)
 	if signal == "" {
 		return ""
 	}
-	if fixStated(stripFences(in.Body)) {
+	if fixStated(stripFences(in.Body), cfg) {
 		return ""
 	}
 	return signal

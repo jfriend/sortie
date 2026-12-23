@@ -190,38 +190,75 @@ type ReadinessThresholds struct {
 	Borderline float64
 }
 
-// ReadinessCriteria holds the optional per-criterion additions. Each
-// list is extra signal on top of the built-in checks.
+// ReadinessCriteria holds the optional per-criterion additions and
+// built-in overrides. Each additive list is extra signal on top of the
+// built-in checks. An Override field, when non-nil, replaces the
+// corresponding built-in list; an override pointing at an empty slice
+// disables that built-in list. A nil Override keeps the default.
 type ReadinessCriteria struct {
 	Acceptance ReadinessPattern
-	Files      ReadinessPattern
-	TestPlan   ReadinessPattern
+	Files      ReadinessFiles
+	TestPlan   ReadinessTestPlan
 	Scope      ReadinessScope
 	Questions  ReadinessQuestions
 }
 
 // ReadinessPattern is an optional set of extra headings and regular
 // expressions for one criterion. A matching pattern is another way for
-// that criterion to pass.
+// that criterion to pass. HeadingsOverride replaces the built-in
+// acceptance headings when set.
 type ReadinessPattern struct {
-	Headings []string
-	Patterns []string
+	Headings         []string
+	Patterns         []string
+	HeadingsOverride *[]string
+}
+
+// ReadinessFiles is the files criterion: additive patterns plus
+// overrides for each built-in classifier group.
+type ReadinessFiles struct {
+	Patterns                  []string
+	FileExtPatternsOverride   *[]string
+	NamedAreaPatternsOverride *[]string
+	VagueAreaPatternsOverride *[]string
+}
+
+// ReadinessTestPlan is the test-plan criterion: additive headings and
+// patterns plus overrides for the built-in headings and classifier
+// pattern groups.
+type ReadinessTestPlan struct {
+	Headings                      []string
+	Patterns                      []string
+	HeadingsOverride              *[]string
+	VerifyCommandPatternsOverride *[]string
+	TestWordPatternsOverride      *[]string
 }
 
 // ReadinessScope is the oversized-scope cutoff plus extra patterns that
-// count as oversized when they match.
+// count as oversized when they match, ignore patterns removed before
+// the scope classifiers run, and overrides for the built-in scope
+// classifier patterns.
 type ReadinessScope struct {
-	MaxBodyChars      int
-	MaxChecklistItems int
-	MaxAreas          int
-	Patterns          []string
+	MaxBodyChars            int
+	MaxChecklistItems       int
+	MaxAreas                int
+	Patterns                []string
+	IgnorePatterns          []string
+	AndAlsoPatternsOverride *[]string
+	EpicPatternsOverride    *[]string
 }
 
 // ReadinessQuestions is the extra open-question markers and patterns.
-// A match counts as an unresolved question.
+// A match counts as an unresolved question. MarkersOverride replaces
+// the built-in markers; the Design* overrides replace the built-in
+// design classifier lists.
 type ReadinessQuestions struct {
-	Markers  []string
-	Patterns []string
+	Markers                       []string
+	Patterns                      []string
+	MarkersOverride               *[]string
+	UnsettledPatternsOverride     *[]string
+	SettledHeadingsOverride       *[]string
+	SettledInlinePatternsOverride *[]string
+	NegatedBeforePatternsOverride *[]string
 }
 
 // DefaultReadinessConfig is the on-by-default policy.
@@ -996,16 +1033,14 @@ func fillReadinessCriteria(m map[string]any, cfg *ReadinessConfig) error {
 		return err
 	}
 	var err error
-	cfg.Criteria.Acceptance, err = patternBlock(c, "acceptance", true)
+	cfg.Criteria.Acceptance, err = patternBlock(c, "acceptance")
 	if err != nil {
 		return err
 	}
-	cfg.Criteria.Files, err = patternBlock(c, "files", false)
-	if err != nil {
+	if err := filesBlock(c, &cfg.Criteria.Files); err != nil {
 		return err
 	}
-	cfg.Criteria.TestPlan, err = patternBlock(c, "test_plan", true)
-	if err != nil {
+	if err := testPlanBlock(c, &cfg.Criteria.TestPlan); err != nil {
 		return err
 	}
 	if err := scopeBlock(c, &cfg.Criteria.Scope); err != nil {
@@ -1014,36 +1049,118 @@ func fillReadinessCriteria(m map[string]any, cfg *ReadinessConfig) error {
 	return questionBlock(c, &cfg.Criteria.Questions)
 }
 
-func patternBlock(parent map[string]any, name string, headings bool) (ReadinessPattern, error) {
+func criteriaSubmap(parent map[string]any, name string) (map[string]any, string, error) {
 	field := "readiness.criteria." + name
 	v, ok := parent[name]
 	if !ok || v == nil {
-		return ReadinessPattern{}, nil
+		return nil, field, nil
 	}
 	m, ok := v.(map[string]any)
 	if !ok {
-		return ReadinessPattern{}, &ConfigError{Field: field, Message: fmt.Sprintf("expected map, got %T", v)}
+		return nil, field, &ConfigError{Field: field, Message: fmt.Sprintf("expected map, got %T", v)}
 	}
-	allowed := []string{"patterns"}
-	if headings {
-		allowed = []string{"headings", "patterns"}
+	return m, field, nil
+}
+
+// stringOverrideField returns nil when key is absent, and a pointer to
+// the list (possibly empty) when key is set, so an explicit empty
+// override is distinguishable from no override.
+func stringOverrideField(m map[string]any, key, field string) (*[]string, error) {
+	if _, ok := m[key]; !ok || m[key] == nil {
+		return nil, nil
 	}
-	if err := rejectUnknownKeys(field, m, allowed...); err != nil {
+	list, err := stringListField(m, key, field)
+	if err != nil {
+		return nil, err
+	}
+	if list == nil {
+		list = []string{}
+	}
+	return &list, nil
+}
+
+func patternOverrideField(m map[string]any, key, field string) (*[]string, error) {
+	if _, ok := m[key]; !ok || m[key] == nil {
+		return nil, nil
+	}
+	list, err := patternListField(m, key, field)
+	if err != nil {
+		return nil, err
+	}
+	if list == nil {
+		list = []string{}
+	}
+	return &list, nil
+}
+
+func patternBlock(parent map[string]any, name string) (ReadinessPattern, error) {
+	m, field, err := criteriaSubmap(parent, name)
+	if err != nil || m == nil {
+		return ReadinessPattern{}, err
+	}
+	if err := rejectUnknownKeys(field, m, "headings", "patterns", "headings_override"); err != nil {
 		return ReadinessPattern{}, err
 	}
 	var out ReadinessPattern
-	var err error
-	if headings {
-		out.Headings, err = stringListField(m, "headings", field+".headings")
-		if err != nil {
-			return ReadinessPattern{}, err
-		}
+	if out.Headings, err = stringListField(m, "headings", field+".headings"); err != nil {
+		return ReadinessPattern{}, err
 	}
-	out.Patterns, err = patternListField(m, "patterns", field+".patterns")
-	if err != nil {
+	if out.Patterns, err = patternListField(m, "patterns", field+".patterns"); err != nil {
+		return ReadinessPattern{}, err
+	}
+	if out.HeadingsOverride, err = stringOverrideField(m, "headings_override", field+".headings_override"); err != nil {
 		return ReadinessPattern{}, err
 	}
 	return out, nil
+}
+
+func filesBlock(parent map[string]any, dst *ReadinessFiles) error {
+	m, field, err := criteriaSubmap(parent, "files")
+	if err != nil || m == nil {
+		return err
+	}
+	if err := rejectUnknownKeys(field, m, "patterns", "file_ext_patterns_override", "named_area_patterns_override", "vague_area_patterns_override"); err != nil {
+		return err
+	}
+	if dst.Patterns, err = patternListField(m, "patterns", field+".patterns"); err != nil {
+		return err
+	}
+	if dst.FileExtPatternsOverride, err = patternOverrideField(m, "file_ext_patterns_override", field+".file_ext_patterns_override"); err != nil {
+		return err
+	}
+	if dst.NamedAreaPatternsOverride, err = patternOverrideField(m, "named_area_patterns_override", field+".named_area_patterns_override"); err != nil {
+		return err
+	}
+	if dst.VagueAreaPatternsOverride, err = patternOverrideField(m, "vague_area_patterns_override", field+".vague_area_patterns_override"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func testPlanBlock(parent map[string]any, dst *ReadinessTestPlan) error {
+	m, field, err := criteriaSubmap(parent, "test_plan")
+	if err != nil || m == nil {
+		return err
+	}
+	if err := rejectUnknownKeys(field, m, "headings", "patterns", "headings_override", "verify_command_patterns_override", "test_word_patterns_override"); err != nil {
+		return err
+	}
+	if dst.Headings, err = stringListField(m, "headings", field+".headings"); err != nil {
+		return err
+	}
+	if dst.Patterns, err = patternListField(m, "patterns", field+".patterns"); err != nil {
+		return err
+	}
+	if dst.HeadingsOverride, err = stringOverrideField(m, "headings_override", field+".headings_override"); err != nil {
+		return err
+	}
+	if dst.VerifyCommandPatternsOverride, err = patternOverrideField(m, "verify_command_patterns_override", field+".verify_command_patterns_override"); err != nil {
+		return err
+	}
+	if dst.TestWordPatternsOverride, err = patternOverrideField(m, "test_word_patterns_override", field+".test_word_patterns_override"); err != nil {
+		return err
+	}
+	return nil
 }
 
 func scopeBlock(parent map[string]any, dst *ReadinessScope) error {
@@ -1056,7 +1173,7 @@ func scopeBlock(parent map[string]any, dst *ReadinessScope) error {
 	if !ok {
 		return &ConfigError{Field: field, Message: fmt.Sprintf("expected map, got %T", v)}
 	}
-	if err := rejectUnknownKeys(field, m, "max_body_chars", "max_checklist_items", "max_areas", "patterns"); err != nil {
+	if err := rejectUnknownKeys(field, m, "max_body_chars", "max_checklist_items", "max_areas", "patterns", "ignore_patterns", "and_also_patterns_override", "epic_patterns_override"); err != nil {
 		return err
 	}
 	body, err := positiveIntField(m, "max_body_chars", field+".max_body_chars", dst.MaxBodyChars)
@@ -1075,10 +1192,25 @@ func scopeBlock(parent map[string]any, dst *ReadinessScope) error {
 	if err != nil {
 		return err
 	}
+	ignore, err := patternListField(m, "ignore_patterns", field+".ignore_patterns")
+	if err != nil {
+		return err
+	}
+	andAlso, err := patternOverrideField(m, "and_also_patterns_override", field+".and_also_patterns_override")
+	if err != nil {
+		return err
+	}
+	epicOverride, err := patternOverrideField(m, "epic_patterns_override", field+".epic_patterns_override")
+	if err != nil {
+		return err
+	}
 	dst.MaxBodyChars = body
 	dst.MaxChecklistItems = items
 	dst.MaxAreas = areas
 	dst.Patterns = patterns
+	dst.IgnorePatterns = ignore
+	dst.AndAlsoPatternsOverride = andAlso
+	dst.EpicPatternsOverride = epicOverride
 	return nil
 }
 
@@ -1092,7 +1224,7 @@ func questionBlock(parent map[string]any, dst *ReadinessQuestions) error {
 	if !ok {
 		return &ConfigError{Field: field, Message: fmt.Sprintf("expected map, got %T", v)}
 	}
-	if err := rejectUnknownKeys(field, m, "markers", "patterns"); err != nil {
+	if err := rejectUnknownKeys(field, m, "markers", "patterns", "markers_override", "unsettled_patterns_override", "settled_headings_override", "settled_inline_patterns_override", "negated_before_patterns_override"); err != nil {
 		return err
 	}
 	markers, err := stringListField(m, "markers", field+".markers")
@@ -1103,8 +1235,33 @@ func questionBlock(parent map[string]any, dst *ReadinessQuestions) error {
 	if err != nil {
 		return err
 	}
+	markersOverride, err := stringOverrideField(m, "markers_override", field+".markers_override")
+	if err != nil {
+		return err
+	}
+	unsettled, err := patternOverrideField(m, "unsettled_patterns_override", field+".unsettled_patterns_override")
+	if err != nil {
+		return err
+	}
+	settledHeadings, err := stringOverrideField(m, "settled_headings_override", field+".settled_headings_override")
+	if err != nil {
+		return err
+	}
+	settledInline, err := patternOverrideField(m, "settled_inline_patterns_override", field+".settled_inline_patterns_override")
+	if err != nil {
+		return err
+	}
+	negated, err := patternOverrideField(m, "negated_before_patterns_override", field+".negated_before_patterns_override")
+	if err != nil {
+		return err
+	}
 	dst.Markers = markers
 	dst.Patterns = patterns
+	dst.MarkersOverride = markersOverride
+	dst.UnsettledPatternsOverride = unsettled
+	dst.SettledHeadingsOverride = settledHeadings
+	dst.SettledInlinePatternsOverride = settledInline
+	dst.NegatedBeforePatternsOverride = negated
 	return nil
 }
 
@@ -1154,7 +1311,7 @@ func patternListField(m map[string]any, key, field string) ([]string, error) {
 	}
 	for i, p := range list {
 		if _, err := regexp.Compile(p); err != nil {
-			return nil, &ConfigError{Field: fmt.Sprintf("%s[%d]", field, i), Message: "must be a valid regular expression"}
+			return nil, &ConfigError{Field: fmt.Sprintf("%s[%d]", field, i), Message: fmt.Sprintf("invalid regular expression %q: %v", p, err)}
 		}
 	}
 	return list, nil

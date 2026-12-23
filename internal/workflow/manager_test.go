@@ -44,6 +44,10 @@ func ciWatchWindowWorkflow(ms int) []byte {
 	return fmt.Appendf(nil, "---\npolling:\n  interval_ms: 5000\nreactions:\n  ci_failure:\n    provider: github-actions\n    watch_window_ms: %d\n---\nDo the task for {{ .issue.title }}.\n", ms)
 }
 
+func readinessIgnoreWorkflow(pattern string) []byte {
+	return fmt.Appendf(nil, "---\npolling:\n  interval_ms: 5000\nreadiness:\n  criteria:\n    scope:\n      ignore_patterns:\n        - %q\n---\nDo the task for {{ .issue.title }}.\n", pattern)
+}
+
 // The endpoint is spliced in unquoted so a numeric literal decodes as a YAML
 // integer rather than a string.
 func trackerEndpointWorkflow(endpoint string) []byte {
@@ -284,6 +288,7 @@ func TestManager_ReloadFailSafe(t *testing.T) {
 		{name: "deleted partial whose entry expands to nothing", before: []byte(partialsWorkflow), remove: true, wantField: "dispatch.partials[0]"},
 		{name: "operator table file gone", before: priceTableWorkflow("prices.json"), after: priceTableWorkflow("gone.json"), wantField: "price_table.replace_file"},
 		{name: "operator table file invalid", before: priceTableWorkflow("prices.json"), after: priceTableWorkflow("invalid.json"), wantField: "price_table.replace_file"},
+		{name: "invalid readiness ignore pattern", before: readinessIgnoreWorkflow(`epic/\S+`), after: readinessIgnoreWorkflow("("), wantField: "readiness.criteria.scope.ignore_patterns[0]"},
 	}
 
 	for _, tt := range tests {

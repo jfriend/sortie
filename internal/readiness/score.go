@@ -9,6 +9,7 @@ package readiness
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"regexp"
 	"strconv"
@@ -69,28 +70,47 @@ type ScopeLimits struct {
 
 // Settings is the scoring policy. [DefaultSettings] fills every field.
 // Extra headings, patterns, and markers are added to the built-in
-// checks; they do not replace them.
+// checks; they do not replace them. An Override field, when non-nil,
+// replaces the corresponding built-in list instead; an override pointing
+// at an empty slice disables that built-in list. A nil Override keeps
+// the built-in default.
 //
 // Patterns are regular expressions. A pattern under acceptance, files,
 // or test plan is another way to pass that criterion. A pattern under
-// questions or scope is another way to fail it.
+// questions or scope is another way to fail it. ScopeIgnorePatterns are
+// removed from the title and body before the scope classifiers run.
 type Settings struct {
 	ReadyAt      float64
 	BorderlineAt float64
 
-	AcceptanceHeadings []string
-	AcceptancePatterns []string
+	AcceptanceHeadings         []string
+	AcceptancePatterns         []string
+	AcceptanceHeadingsOverride *[]string
 
-	FilePatterns []string
+	FilePatterns              []string
+	FileExtPatternsOverride   *[]string
+	NamedAreaPatternsOverride *[]string
+	VagueAreaPatternsOverride *[]string
 
-	TestPlanHeadings []string
-	TestPlanPatterns []string
+	TestPlanHeadings              []string
+	TestPlanPatterns              []string
+	TestPlanHeadingsOverride      *[]string
+	VerifyCommandPatternsOverride *[]string
+	TestWordPatternsOverride      *[]string
 
-	Scope         ScopeLimits
-	ScopePatterns []string
+	Scope                   ScopeLimits
+	ScopePatterns           []string
+	ScopeIgnorePatterns     []string
+	AndAlsoPatternsOverride *[]string
+	EpicPatternsOverride    *[]string
 
-	QuestionMarkers  []string
-	QuestionPatterns []string
+	QuestionMarkers                     []string
+	QuestionPatterns                    []string
+	QuestionMarkersOverride             *[]string
+	DesignUnsettledPatternsOverride     *[]string
+	DesignSettledHeadingsOverride       *[]string
+	DesignSettledInlinePatternsOverride *[]string
+	DesignNegatedBeforePatternsOverride *[]string
 }
 
 // DefaultSettings is the policy used when a workflow omits the knobs.
@@ -145,17 +165,20 @@ var _ Scorer = Heuristic{}
 
 // Score applies the five built-in checks. It ignores ctx.
 func (Heuristic) Score(_ context.Context, in Input, cfg Settings) (Report, error) {
-	cfg = resolveSettings(cfg)
+	resolved, err := resolveSettings(cfg)
+	if err != nil {
+		return Report{}, err
+	}
 	text := corpus(in)
 	prose := stripFences(text)
 	criteria := []Criterion{
-		scoreAcceptance(prose, cfg),
-		scoreFiles(text, cfg),
-		scoreTestPlan(text, cfg),
-		scoreScope(in, text, cfg),
-		scoreQuestions(stripCode(prose), cfg),
+		scoreAcceptance(prose, resolved),
+		scoreFiles(text, resolved),
+		scoreTestPlan(text, resolved),
+		scoreScope(in, text, resolved),
+		scoreQuestions(stripCode(prose), resolved),
 	}
-	signal := designSignal(in)
+	signal := designSignal(in, resolved)
 	if signal != "" {
 		criteria[4] = applyDesign(criteria[4], signal)
 	}
@@ -169,7 +192,7 @@ func (Heuristic) Score(_ context.Context, in Input, cfg Settings) (Report, error
 		}
 	}
 	score := float64(halves) / 2
-	verdict := verdictOf(score, cfg)
+	verdict := verdictOf(score, resolved)
 	if signal != "" && verdict == VerdictReady {
 		verdict = VerdictBorderline
 	}
@@ -181,7 +204,61 @@ func (Heuristic) Score(_ context.Context, in Input, cfg Settings) (Report, error
 	}, nil
 }
 
-func resolveSettings(cfg Settings) Settings {
+// resolvedSettings is Settings with overrides applied and every pattern
+// compiled. Compilation happens once per Score call so a bad configured
+// pattern is an error, never a skipped pattern that mis-scores.
+type resolvedSettings struct {
+	readyAt      float64
+	borderlineAt float64
+	scope        ScopeLimits
+
+	acceptanceHeadings    []string
+	acceptancePatterns    []*regexp.Regexp
+	filePatterns          []*regexp.Regexp
+	fileExtPatterns       []*regexp.Regexp
+	namedAreaPatterns     []*regexp.Regexp
+	vagueAreaPatterns     []*regexp.Regexp
+	testPlanHeadings      []string
+	testPlanPatterns      []*regexp.Regexp
+	verifyCommandPatterns []*regexp.Regexp
+	testWordPatterns      []*regexp.Regexp
+	scopePatterns         []*regexp.Regexp
+	scopeIgnorePatterns   []*regexp.Regexp
+	andAlsoPatterns       []*regexp.Regexp
+	epicPatterns          []*regexp.Regexp
+	questionMarkers       []string
+	questionPatterns      []*regexp.Regexp
+
+	designUnsettledPatterns     []*regexp.Regexp
+	designSettledHeadings       []string
+	designSettledInlinePatterns []*regexp.Regexp
+	designNegatedBeforePatterns []*regexp.Regexp
+}
+
+func effectiveList(override *[]string, def []string) []string {
+	if override != nil {
+		return append([]string{}, (*override)...)
+	}
+	return append([]string{}, def...)
+}
+
+func compilePatterns(patterns []string, field string) ([]*regexp.Regexp, error) {
+	out := make([]*regexp.Regexp, 0, len(patterns))
+	for _, p := range patterns {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return nil, fmt.Errorf("readiness: invalid pattern %q in %s: %w", p, field, err)
+		}
+		out = append(out, re)
+	}
+	return out, nil
+}
+
+func compileGroup(patterns []string, field string) ([]*regexp.Regexp, error) {
+	return compilePatterns(patterns, field)
+}
+
+func resolveSettings(cfg Settings) (resolvedSettings, error) {
 	def := DefaultSettings()
 	// Thresholds are taken as given, including zero. The config layer
 	// fills the defaults; a zero ready threshold means every score is ready.
@@ -194,14 +271,59 @@ func resolveSettings(cfg Settings) Settings {
 	if cfg.Scope.MaxAreas <= 0 {
 		cfg.Scope.MaxAreas = def.Scope.MaxAreas
 	}
-	return cfg
+	r := resolvedSettings{
+		readyAt:      cfg.ReadyAt,
+		borderlineAt: cfg.BorderlineAt,
+		scope:        cfg.Scope,
+		// Effective headings and markers: override (or default) plus additive.
+		acceptanceHeadings:    append(effectiveList(cfg.AcceptanceHeadingsOverride, defaultAcceptanceHeadings), cfg.AcceptanceHeadings...),
+		testPlanHeadings:      append(effectiveList(cfg.TestPlanHeadingsOverride, defaultTestHeadings), cfg.TestPlanHeadings...),
+		designSettledHeadings: effectiveList(cfg.DesignSettledHeadingsOverride, defaultSettledHeadings),
+	}
+	// Question markers: effective list plus additive, de-duplicated fold-wise.
+	r.questionMarkers = effectiveList(cfg.QuestionMarkersOverride, defaultQuestionMarkers)
+	for _, m := range cfg.QuestionMarkers {
+		if !containsFold(r.questionMarkers, m) {
+			r.questionMarkers = append(r.questionMarkers, m)
+		}
+	}
+	groups := []struct {
+		dst      *[]*regexp.Regexp
+		patterns []string
+		field    string
+	}{
+		{&r.acceptancePatterns, cfg.AcceptancePatterns, "readiness.criteria.acceptance.patterns"},
+		{&r.filePatterns, cfg.FilePatterns, "readiness.criteria.files.patterns"},
+		{&r.fileExtPatterns, effectiveList(cfg.FileExtPatternsOverride, defaultFileExtPatterns), "readiness.criteria.files.file_ext_patterns_override"},
+		{&r.namedAreaPatterns, effectiveList(cfg.NamedAreaPatternsOverride, defaultNamedAreaPatterns), "readiness.criteria.files.named_area_patterns_override"},
+		{&r.vagueAreaPatterns, effectiveList(cfg.VagueAreaPatternsOverride, defaultVagueAreaPatterns), "readiness.criteria.files.vague_area_patterns_override"},
+		{&r.testPlanPatterns, cfg.TestPlanPatterns, "readiness.criteria.test_plan.patterns"},
+		{&r.verifyCommandPatterns, effectiveList(cfg.VerifyCommandPatternsOverride, defaultVerifyCommandPatterns), "readiness.criteria.test_plan.verify_command_patterns_override"},
+		{&r.testWordPatterns, effectiveList(cfg.TestWordPatternsOverride, defaultTestWordPatterns), "readiness.criteria.test_plan.test_word_patterns_override"},
+		{&r.scopePatterns, cfg.ScopePatterns, "readiness.criteria.scope.patterns"},
+		{&r.scopeIgnorePatterns, cfg.ScopeIgnorePatterns, "readiness.criteria.scope.ignore_patterns"},
+		{&r.andAlsoPatterns, effectiveList(cfg.AndAlsoPatternsOverride, defaultAndAlsoPatterns), "readiness.criteria.scope.and_also_patterns_override"},
+		{&r.epicPatterns, effectiveList(cfg.EpicPatternsOverride, defaultEpicPatterns), "readiness.criteria.scope.epic_patterns_override"},
+		{&r.questionPatterns, cfg.QuestionPatterns, "readiness.criteria.questions.patterns"},
+		{&r.designUnsettledPatterns, effectiveList(cfg.DesignUnsettledPatternsOverride, defaultUnsettledPatterns), "readiness.criteria.questions.unsettled_patterns_override"},
+		{&r.designSettledInlinePatterns, effectiveList(cfg.DesignSettledInlinePatternsOverride, defaultSettledInlinePatterns), "readiness.criteria.questions.settled_inline_patterns_override"},
+		{&r.designNegatedBeforePatterns, effectiveList(cfg.DesignNegatedBeforePatternsOverride, defaultNegatedBeforePatterns), "readiness.criteria.questions.negated_before_patterns_override"},
+	}
+	for _, g := range groups {
+		compiled, err := compileGroup(g.patterns, g.field)
+		if err != nil {
+			return resolvedSettings{}, err
+		}
+		*g.dst = compiled
+	}
+	return r, nil
 }
 
-func verdictOf(score float64, cfg Settings) Verdict {
-	if score >= cfg.ReadyAt {
+func verdictOf(score float64, cfg resolvedSettings) Verdict {
+	if score >= cfg.readyAt {
 		return VerdictReady
 	}
-	if score >= cfg.BorderlineAt {
+	if score >= cfg.borderlineAt {
 		return VerdictBorderline
 	}
 	return VerdictNotReady
@@ -267,17 +389,21 @@ var (
 	atxHeading = regexp.MustCompile(`(?m)^(#{1,6})[ \t]+(.+?)\s*$`)
 	checkbox   = regexp.MustCompile(`(?m)^\s*[-*+][ \t]+\[[ xX]\][ \t]+\S`)
 
-	pathLike  = regexp.MustCompile(`(?:^|[\s` + "`" + `:'"(])([\w.@+-]+(?:/[\w.@+-]+)+)`)
-	fileExt   = regexp.MustCompile(`(?i)\b[\w.-]+\.(?:go|ts|tsx|js|jsx|py|rb|java|kt|rs|md|sql|yml|yaml|json|toml|mod)\b`)
-	namedArea = regexp.MustCompile(`(?i)\b(?:package|module|component|directory|folder|service)[ \t]+[\w./-]+`)
-	vagueArea = regexp.MustCompile(`(?i)\b(?:backend|frontend|api|server|dashboard|orchestrator|database|cli|ui|web)\b`)
+	pathLike = regexp.MustCompile(`(?:^|[\s` + "`" + `:'"(])([\w.@+-]+(?:/[\w.@+-]+)+)`)
 
-	verifyCommand = regexp.MustCompile(`(?i)\b(?:go[ \t]+test|make[ \t]+\w+|npm[ \t]+test|npm[ \t]+run[ \t]+test|pnpm[ \t]+test|yarn[ \t]+test|pytest|cargo[ \t]+test|mvn[ \t]+test|gradle[ \t]+test)\b`)
-	testWord      = regexp.MustCompile(`(?i)\b(?:tests?|verify|verification)\b`)
-
-	andAlso      = regexp.MustCompile(`(?i)\band also\b`)
-	epic         = regexp.MustCompile(`(?i)\bepic\b`)
 	questionMark = regexp.MustCompile(`\?`)
+)
+
+// Built-in classifier patterns. These remain the defaults when no
+// override is configured; an override replaces the whole group.
+var (
+	defaultFileExtPatterns       = []string{`(?i)\b[\w.-]+\.(?:go|ts|tsx|js|jsx|py|rb|java|kt|rs|md|sql|yml|yaml|json|toml|mod)\b`}
+	defaultNamedAreaPatterns     = []string{`(?i)\b(?:package|module|component|directory|folder|service)[ \t]+[\w./-]+`}
+	defaultVagueAreaPatterns     = []string{`(?i)\b(?:backend|frontend|api|server|dashboard|orchestrator|database|cli|ui|web)\b`}
+	defaultVerifyCommandPatterns = []string{`(?i)\b(?:go[ \t]+test|make[ \t]+\w+|npm[ \t]+test|npm[ \t]+run[ \t]+test|pnpm[ \t]+test|yarn[ \t]+test|pytest|cargo[ \t]+test|mvn[ \t]+test|gradle[ \t]+test)\b`}
+	defaultTestWordPatterns      = []string{`(?i)\b(?:tests?|verify|verification)\b`}
+	defaultAndAlsoPatterns       = []string{`(?i)\band also\b`}
+	defaultEpicPatterns          = []string{`(?i)\bepic\b`}
 )
 
 var defaultAcceptanceHeadings = []string{
@@ -365,12 +491,8 @@ func contentLen(s string) int {
 	return utf8.RuneCountInString(strings.TrimSpace(s))
 }
 
-func anyPattern(text string, patterns []string) bool {
-	for _, p := range patterns {
-		re, err := regexp.Compile(p)
-		if err != nil {
-			continue
-		}
+func anyPattern(text string, patterns []*regexp.Regexp) bool {
+	for _, re := range patterns {
 		if re.MatchString(text) {
 			return true
 		}
@@ -378,10 +500,27 @@ func anyPattern(text string, patterns []string) bool {
 	return false
 }
 
-func scoreAcceptance(text string, cfg Settings) Criterion {
+func countPatterns(text string, patterns []*regexp.Regexp) int {
+	n := 0
+	for _, re := range patterns {
+		n += len(re.FindAllString(text, -1))
+	}
+	return n
+}
+
+func firstPatternMatch(text string, patterns []*regexp.Regexp) string {
+	for _, re := range patterns {
+		if m := re.FindString(text); m != "" {
+			return m
+		}
+	}
+	return ""
+}
+
+func scoreAcceptance(text string, cfg resolvedSettings) Criterion {
 	c := Criterion{ID: CriterionAcceptance, Name: "Acceptance criteria"}
-	names := append(append([]string{}, defaultAcceptanceHeadings...), cfg.AcceptanceHeadings...)
-	if anyPattern(text, cfg.AcceptancePatterns) {
+	names := cfg.acceptanceHeadings
+	if anyPattern(text, cfg.acceptancePatterns) {
 		c.Grade = GradePass
 		c.Reason = "Matches a configured acceptance pattern."
 		return c
@@ -411,19 +550,19 @@ func scoreAcceptance(text string, cfg Settings) Criterion {
 	return c
 }
 
-func scoreFiles(text string, cfg Settings) Criterion {
+func scoreFiles(text string, cfg resolvedSettings) Criterion {
 	c := Criterion{ID: CriterionFiles, Name: "Files or areas"}
-	if anyPattern(text, cfg.FilePatterns) {
+	if anyPattern(text, cfg.filePatterns) {
 		c.Grade = GradePass
 		c.Reason = "Matches a configured file or area pattern."
 		return c
 	}
-	if name, ok := firstNamed(text); ok {
+	if name, ok := firstNamed(text, cfg); ok {
 		c.Grade = GradePass
 		c.Reason = "Names " + name + "."
 		return c
 	}
-	if vagueArea.MatchString(text) {
+	if anyPattern(text, cfg.vagueAreaPatterns) {
 		c.Grade = GradePartial
 		c.Reason = "Names a general area and no specific path, package, or component."
 		c.Gap = "Name a specific path, package, or component instead of only a general area."
@@ -435,14 +574,14 @@ func scoreFiles(text string, cfg Settings) Criterion {
 	return c
 }
 
-func firstNamed(text string) (string, bool) {
+func firstNamed(text string, cfg resolvedSettings) (string, bool) {
 	if m := pathLike.FindStringSubmatch(text); len(m) > 1 {
 		return trimTrail(m[1]), true
 	}
-	if m := namedArea.FindString(text); m != "" {
+	if m := firstPatternMatch(text, cfg.namedAreaPatterns); m != "" {
 		return strings.Join(strings.Fields(m), " "), true
 	}
-	if m := fileExt.FindString(text); m != "" {
+	if m := firstPatternMatch(text, cfg.fileExtPatterns); m != "" {
 		return m, true
 	}
 	return "", false
@@ -463,16 +602,16 @@ func distinctPaths(text string) int {
 	return len(seen)
 }
 
-func scoreTestPlan(text string, cfg Settings) Criterion {
+func scoreTestPlan(text string, cfg resolvedSettings) Criterion {
 	c := Criterion{ID: CriterionTestPlan, Name: "Test plan"}
-	if anyPattern(text, cfg.TestPlanPatterns) {
+	if anyPattern(text, cfg.testPlanPatterns) {
 		c.Grade = GradePass
 		c.Reason = "Matches a configured test-plan pattern."
 		return c
 	}
-	names := append(append([]string{}, defaultTestHeadings...), cfg.TestPlanHeadings...)
+	names := cfg.testPlanHeadings
 	sec, ok := sectionByNames(text, names)
-	command := verifyCommand.MatchString(text)
+	command := anyPattern(text, cfg.verifyCommandPatterns)
 	switch {
 	case command && ok:
 		c.Grade = GradePass
@@ -483,7 +622,7 @@ func scoreTestPlan(text string, cfg Settings) Criterion {
 	case ok && contentLen(sec.body) >= 8:
 		c.Grade = GradePass
 		c.Reason = `Heading "` + strings.TrimSpace(sec.title) + `" describes how to verify.`
-	case ok || testWord.MatchString(text):
+	case ok || anyPattern(text, cfg.testWordPatterns):
 		c.Grade = GradePartial
 		c.Reason = "Mentions testing and names no command to run."
 		c.Gap = "Name the command or test that verifies the change."
@@ -495,15 +634,19 @@ func scoreTestPlan(text string, cfg Settings) Criterion {
 	return c
 }
 
-func scoreScope(in Input, text string, cfg Settings) Criterion {
+func scoreScope(in Input, text string, cfg resolvedSettings) Criterion {
 	c := Criterion{ID: CriterionScope, Name: "Scope size"}
-	limits := cfg.Scope
+	limits := cfg.scope
 	bodyLen := utf8.RuneCountInString(in.Body)
 	items := len(checkbox.FindAllString(in.Body, -1))
 	areas := distinctPaths(text)
-	also := len(andAlso.FindAllString(in.Title+"\n"+in.Body, -1))
-	hasEpic := epic.MatchString(in.Title + "\n" + in.Body)
-	patternHit := anyPattern(in.Title+"\n"+in.Body, cfg.ScopePatterns)
+	classifierText := in.Title + "\n" + in.Body
+	for _, re := range cfg.scopeIgnorePatterns {
+		classifierText = re.ReplaceAllString(classifierText, " ")
+	}
+	also := countPatterns(classifierText, cfg.andAlsoPatterns)
+	hasEpic := anyPattern(classifierText, cfg.epicPatterns)
+	patternHit := anyPattern(classifierText, cfg.scopePatterns)
 
 	hard := bodyLen > limits.MaxBodyChars ||
 		items > limits.MaxChecklistItems ||
@@ -558,20 +701,15 @@ func oversizedReason(bodyLen int, limits ScopeLimits, items, areas, also int, ha
 	return "Oversized: " + strings.Join(parts, " and ") + "."
 }
 
-func scoreQuestions(text string, cfg Settings) Criterion {
+func scoreQuestions(text string, cfg resolvedSettings) Criterion {
 	c := Criterion{ID: CriterionQuestions, Name: "No open questions"}
 	var hits []string
-	for _, marker := range defaultQuestionMarkers {
+	for _, marker := range cfg.questionMarkers {
 		if markerPresent(text, marker) {
 			hits = append(hits, marker)
 		}
 	}
-	for _, marker := range cfg.QuestionMarkers {
-		if markerPresent(text, marker) && !containsFold(hits, marker) {
-			hits = append(hits, marker)
-		}
-	}
-	if anyPattern(text, cfg.QuestionPatterns) {
+	if anyPattern(text, cfg.questionPatterns) {
 		hits = append(hits, "a configured pattern")
 	}
 	questions := len(questionMark.FindAllString(text, -1))

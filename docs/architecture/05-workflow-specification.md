@@ -920,34 +920,51 @@ readiness:
   thresholds:
     ready: 4             # score at or above this is ready; default 4
     borderline: 2.5      # score at or above this, and below ready, is borderline; default 2.5
-  criteria:              # optional additions to the built-in checks
+  criteria:              # optional additions to, and overrides of, the built-in checks
     acceptance:
       headings: []
       patterns: []
+      headings_override: []        # replaces built-in acceptance headings; [] disables them
     files:
       patterns: []
+      file_ext_patterns_override: []
+      named_area_patterns_override: []
+      vague_area_patterns_override: []
     test_plan:
       headings: []
       patterns: []
+      headings_override: []
+      verify_command_patterns_override: []
+      test_word_patterns_override: []
     scope:
       max_body_chars: 8000
       max_checklist_items: 15
       max_areas: 6
       patterns: []
+      ignore_patterns: []          # removed before the scope classifiers run
+      and_also_patterns_override: []
+      epic_patterns_override: []
     questions:
       markers: []
       patterns: []
+      markers_override: []
+      unsettled_patterns_override: []
+      settled_headings_override: []
+      settled_inline_patterns_override: []
+      negated_before_patterns_override: []
 ```
 
 The check reads the issue title and body, the labels, and the comments when a dispatch already loaded them. It does not fetch comments in order to score. It ignores a comment that carries the readiness marker or the refinement park marker. A refined-spec comment is part of the score. Each of five criteria is pass (1), partial (0.5), or fail (0): acceptance criteria, files or areas named, a test plan, scope size, and no open questions. The score is the sum, out of 5. A score at or above `thresholds.ready` is `ready`. A score at or above `thresholds.borderline` and below ready is `borderline`. Anything lower is `not_ready`.
 
-The scorer is a fixed set of text checks. It calls no model and no network. Extra headings and patterns are added to those checks and do not replace them. A pattern under acceptance, files, or test plan is another way to pass. A pattern under scope or questions is another way to fail. A marker under questions is another unresolved-question phrase. Built-in and configured question markers match as a whole word or phrase, ignoring case, so `decided` and `decision` are not the marker `decide`.
+The scorer is a fixed set of text checks. It calls no model and no network. Extra headings and patterns are added to those checks. A pattern under acceptance, files, or test plan is another way to pass. A pattern under scope or questions is another way to fail. A marker under questions is another unresolved-question phrase. Built-in and configured question markers match as a whole word or phrase, ignoring case, so `decided` and `decision` are not the marker `decide`.
+
+Each built-in word list and classifier pattern group (acceptance and test-plan headings; file-extension, named-area, and vague-area patterns; verification-command and test-word patterns; `and also` and `epic` patterns; question markers; and the design classifiers for unsettled phrases, settled headings, settled inline lines, and the negation prefix) can be replaced by its `*_override` key under `readiness.criteria`. An override replaces the whole built-in list; an explicit empty override disables it; omitting the key keeps the built-in default, so scores are unchanged when no override is set. Additive keys keep adding on top of the effective list. `scope.ignore_patterns` matches are removed from the title and body before the scope classifiers run (for example `epic/\S+` so a branch reference does not count as the word "epic", while a plain "epic" elsewhere still does); with no ignore pattern configured the default behaviour is unchanged. Structural parsing, grade rules, and score arithmetic stay in the binary. Every configured pattern, including overrides and ignore patterns, is compiled on load and reload; an invalid pattern fails the load naming its field, and a failed reload keeps the configuration in effect.
 
 When `comment` is true, Sortie posts one comment on the issue through the tracker adapter. The comment feed drops that comment, so it never enters a prompt. The comment starts with the hidden marker `<!-- sortie:readiness -->` and shows the score, the verdict, a table of the five criteria, and a short list of what would make the issue ready. On a lane the gate does not hold, it says that the score does not affect dispatch. On a gated lane it says the lane is gated. A later dispatch edits that comment in place when the adapter can edit comments. An unchanged comment skips the tracker call. An adapter that cannot edit keeps the first comment and posts no second one. The comment call runs apart from the dispatch, with a three-second deadline. `comment: false` still scores, logs, and counts the verdict, and posts nothing.
 
 A scoring error, a comment error (a rate limit included), and a panic are logged at Warn. On a lane the gate does not hold, the dispatch continues unchanged. On a lane the gate holds, a scoring error or a panic holds the issue and starts no session. The score is one `Info` record, message `"issue readiness"`, through the issue-scoped logger, carrying `score`, `verdict`, and each criterion's grade and reason. Each successful score increments `sortie_issue_readiness_total{verdict}` (Section 13.7.3). The score itself writes nothing to the database. The refinement gate writes the one pass, and that store is described with the gate. When the gate parks an issue it emits `escalation.refinement_park`.
 
-**Validation.** The block is validated whether or not the check is enabled. A value that is not a map, an `enabled` or `comment` that is not a boolean, an unknown key anywhere under `readiness`, a threshold that is not a finite number from 0 to 5, a ready threshold below the borderline threshold, a scope limit that is not an integer greater than 0, a list that is not a list or holds a blank or non-string entry, and a pattern that does not compile each abort config construction with an error on that key. `readiness.gate.base_branch`, when set, must be a branch name without spaces. `readiness.gate.refine_agent.kind`, when non-empty, must be a registered agent kind on a load that has an agent-kind probe. `readiness.gate.refine_agent.args` must be a list of non-empty strings. `readiness.gate.refine_agent.prompt`, when set, must be non-empty template text or a readable template file under the workflow directory, without front matter, and it must parse. An absent, null, or empty block takes every default.
+**Validation.** The block is validated whether or not the check is enabled. A value that is not a map, an `enabled` or `comment` that is not a boolean, an unknown key anywhere under `readiness`, a threshold that is not a finite number from 0 to 5, a ready threshold below the borderline threshold, a scope limit that is not an integer greater than 0, a list that is not a list or holds a blank or non-string entry, and a pattern that does not compile (every configured pattern, including additive patterns, every `*_override` list, and `scope.ignore_patterns`) each abort config construction with an error on that key, on load and on reload; a failed reload retains the configuration already in effect. `readiness.gate.base_branch`, when set, must be a branch name without spaces. `readiness.gate.refine_agent.kind`, when non-empty, must be a registered agent kind on a load that has an agent-kind probe. `readiness.gate.refine_agent.args` must be a list of non-empty strings. `readiness.gate.refine_agent.prompt`, when set, must be non-empty template text or a readable template file under the workflow directory, without front matter, and it must parse. An absent, null, or empty block takes every default.
 
 **Reload.** The next dispatch reads the block from the configuration in force then. A reload never changes a dispatch that has already started.
 
