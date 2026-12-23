@@ -274,10 +274,17 @@ This section is intentionally redundant so a coding agent can implement the conf
 - `readiness.thresholds.ready`: number, default `4`, from 0 to 5 and at least `borderline`; a score at or above it is ready
 - `readiness.thresholds.borderline`: number, default `2.5`, from 0 to 5; a score at or above it and below ready is borderline
 - `readiness.criteria.acceptance.headings`, `readiness.criteria.acceptance.patterns`, `readiness.criteria.files.patterns`, `readiness.criteria.test_plan.headings`, `readiness.criteria.test_plan.patterns`: lists of non-empty strings, default empty; extra ways for that criterion to pass; each pattern must compile
+- `readiness.criteria.acceptance.headings_override`, `readiness.criteria.test_plan.headings_override`: lists of non-empty strings, optional; replace the built-in headings for that criterion; an explicit empty list disables them; absent keeps the defaults
+- `readiness.criteria.files.file_ext_patterns_override`, `readiness.criteria.files.named_area_patterns_override`, `readiness.criteria.files.vague_area_patterns_override`, `readiness.criteria.test_plan.verify_command_patterns_override`, `readiness.criteria.test_plan.test_word_patterns_override`: lists of patterns, optional; each replaces the corresponding built-in classifier pattern group; an explicit empty list disables that group; every pattern must compile on load and reload
 - `readiness.criteria.scope.max_body_chars`: integer, default `8000`, greater than 0
 - `readiness.criteria.scope.max_checklist_items`: integer, default `15`, greater than 0
 - `readiness.criteria.scope.max_areas`: integer, default `6`, greater than 0
 - `readiness.criteria.scope.patterns`, `readiness.criteria.questions.markers`, `readiness.criteria.questions.patterns`: lists of non-empty strings, default empty; extra ways for that criterion to fail; each pattern must compile
+- `readiness.criteria.scope.ignore_patterns`: list of patterns, default empty; matches are removed from the title and body before the scope classifiers run; every pattern must compile on load and reload
+- `readiness.criteria.scope.and_also_patterns_override`, `readiness.criteria.scope.epic_patterns_override`: lists of patterns, optional; replace the built-in `and also` / `epic` classifier patterns; an explicit empty list disables them
+- `readiness.criteria.questions.markers_override`: list of non-empty strings, optional; replaces the built-in question markers; an explicit empty list disables them
+- `readiness.criteria.questions.unsettled_patterns_override`, `readiness.criteria.questions.settled_inline_patterns_override`, `readiness.criteria.questions.negated_before_patterns_override`: lists of patterns, optional; replace the corresponding built-in design classifier patterns; every pattern must compile on load and reload
+- `readiness.criteria.questions.settled_headings_override`: list of non-empty strings, optional; replaces the built-in settled-fix headings; an explicit empty list disables them
 - `readiness.gate`: map, optional; absent leaves the gate off; unknown keys are errors
 - `readiness.gate.enabled`: boolean, default `false`; `false` or an empty `lanes` list leaves every lane report-only
 - `readiness.gate.lanes`: list of strings, default empty; a lane matches a dispatch rule's name or a label in that rule's `match.labels`

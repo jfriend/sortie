@@ -156,6 +156,18 @@ func TestBuildReadinessConfigErrors(t *testing.T) {
 		{name: "ready below borderline", raw: map[string]any{"readiness": map[string]any{"thresholds": map[string]any{"ready": 1, "borderline": 2}}}, wantField: "readiness.thresholds.ready"},
 		{name: "ready above 5", raw: map[string]any{"readiness": map[string]any{"thresholds": map[string]any{"ready": 6}}}, wantField: "readiness.thresholds.ready"},
 		{name: "bad pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"files": map[string]any{"patterns": []any{"("}}}}}, wantField: "readiness.criteria.files.patterns[0]"},
+		{name: "bad scope ignore pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"scope": map[string]any{"ignore_patterns": []any{"("}}}}}, wantField: "readiness.criteria.scope.ignore_patterns[0]"},
+		{name: "bad epic override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"scope": map[string]any{"epic_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.scope.epic_patterns_override[0]"},
+		{name: "bad and also override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"scope": map[string]any{"and_also_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.scope.and_also_patterns_override[0]"},
+		{name: "bad file ext override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"files": map[string]any{"file_ext_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.files.file_ext_patterns_override[0]"},
+		{name: "bad named area override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"files": map[string]any{"named_area_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.files.named_area_patterns_override[0]"},
+		{name: "bad vague area override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"files": map[string]any{"vague_area_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.files.vague_area_patterns_override[0]"},
+		{name: "bad verify command override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"test_plan": map[string]any{"verify_command_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.test_plan.verify_command_patterns_override[0]"},
+		{name: "bad test word override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"test_plan": map[string]any{"test_word_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.test_plan.test_word_patterns_override[0]"},
+		{name: "bad unsettled override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"questions": map[string]any{"unsettled_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.questions.unsettled_patterns_override[0]"},
+		{name: "bad settled inline override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"questions": map[string]any{"settled_inline_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.questions.settled_inline_patterns_override[0]"},
+		{name: "bad negated before override pattern", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"questions": map[string]any{"negated_before_patterns_override": []any{"("}}}}}, wantField: "readiness.criteria.questions.negated_before_patterns_override[0]"},
+		{name: "unknown scope override key", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"scope": map[string]any{"epic_override": []any{"x"}}}}}, wantField: "readiness.criteria.scope.epic_override"},
 		{name: "blank marker", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"questions": map[string]any{"markers": []any{"  "}}}}}, wantField: "readiness.criteria.questions.markers[0]"},
 		{name: "marker not a string", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"questions": map[string]any{"markers": []any{1}}}}}, wantField: "readiness.criteria.questions.markers[0]"},
 		{name: "files headings rejected", raw: map[string]any{"readiness": map[string]any{"criteria": map[string]any{"files": map[string]any{"headings": []any{"Files"}}}}}, wantField: "readiness.criteria.files.headings"},
@@ -325,4 +337,97 @@ func TestRefineAgentPromptAndKindErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadinessOverridesConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("absent overrides stay nil", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := NewServiceConfig(map[string]any{})
+		if err != nil {
+			t.Fatalf("NewServiceConfig: %v", err)
+		}
+		c := cfg.Readiness.Criteria
+		if c.Acceptance.HeadingsOverride != nil || c.Files.FileExtPatternsOverride != nil ||
+			c.Files.NamedAreaPatternsOverride != nil || c.Files.VagueAreaPatternsOverride != nil ||
+			c.TestPlan.HeadingsOverride != nil || c.TestPlan.VerifyCommandPatternsOverride != nil ||
+			c.TestPlan.TestWordPatternsOverride != nil || c.Scope.EpicPatternsOverride != nil ||
+			c.Scope.AndAlsoPatternsOverride != nil || c.Questions.MarkersOverride != nil ||
+			c.Questions.UnsettledPatternsOverride != nil || c.Questions.SettledHeadingsOverride != nil ||
+			c.Questions.SettledInlinePatternsOverride != nil || c.Questions.NegatedBeforePatternsOverride != nil {
+			t.Errorf("absent overrides = %+v, want all nil so defaults apply", c)
+		}
+		if len(c.Scope.IgnorePatterns) != 0 {
+			t.Errorf("ignore patterns = %v, want empty", c.Scope.IgnorePatterns)
+		}
+	})
+
+	t.Run("overrides and explicit empty overrides", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := NewServiceConfig(map[string]any{
+			"readiness": map[string]any{
+				"criteria": map[string]any{
+					"acceptance": map[string]any{
+						"headings":          []any{"Extra heading"},
+						"headings_override": []any{},
+					},
+					"files": map[string]any{
+						"patterns":                   []any{"WORKFLOW"},
+						"file_ext_patterns_override": []any{`\.txt$`},
+					},
+					"test_plan": map[string]any{
+						"headings_override":                []any{"Manual check"},
+						"verify_command_patterns_override": []any{`runme`},
+						"test_word_patterns_override":      []any{},
+					},
+					"scope": map[string]any{
+						"ignore_patterns":            []any{`epic/\S+`},
+						"epic_patterns_override":     []any{`(?i)\bmega\b`},
+						"and_also_patterns_override": []any{},
+					},
+					"questions": map[string]any{
+						"markers":                          []any{"WIP"},
+						"markers_override":                 []any{"UNKNOWN"},
+						"unsettled_patterns_override":      []any{`probe`},
+						"settled_headings_override":        []any{"Plan"},
+						"settled_inline_patterns_override": []any{`(?im)^Plan:[ \t]*(\S.*)$`},
+						"negated_before_patterns_override": []any{`(?i)\bskip\b`},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServiceConfig: %v", err)
+		}
+		c := cfg.Readiness.Criteria
+		if c.Acceptance.HeadingsOverride == nil || len(*c.Acceptance.HeadingsOverride) != 0 {
+			t.Errorf("acceptance headings_override = %v, want non-nil empty", c.Acceptance.HeadingsOverride)
+		}
+		if len(c.Acceptance.Headings) != 1 || c.Acceptance.Headings[0] != "Extra heading" {
+			t.Errorf("acceptance additive headings = %v, want [Extra heading]", c.Acceptance.Headings)
+		}
+		if c.Files.FileExtPatternsOverride == nil || len(*c.Files.FileExtPatternsOverride) != 1 {
+			t.Errorf("file_ext override = %v, want one pattern", c.Files.FileExtPatternsOverride)
+		}
+		if c.TestPlan.TestWordPatternsOverride == nil || len(*c.TestPlan.TestWordPatternsOverride) != 0 {
+			t.Errorf("test_word override = %v, want non-nil empty", c.TestPlan.TestWordPatternsOverride)
+		}
+		if len(c.Scope.IgnorePatterns) != 1 || c.Scope.IgnorePatterns[0] != `epic/\S+` {
+			t.Errorf("scope ignore_patterns = %v, want [epic/\\S+]", c.Scope.IgnorePatterns)
+		}
+		if c.Scope.AndAlsoPatternsOverride == nil || len(*c.Scope.AndAlsoPatternsOverride) != 0 {
+			t.Errorf("and_also override = %v, want non-nil empty", c.Scope.AndAlsoPatternsOverride)
+		}
+		if c.Questions.MarkersOverride == nil || len(*c.Questions.MarkersOverride) != 1 || (*c.Questions.MarkersOverride)[0] != "UNKNOWN" {
+			t.Errorf("markers_override = %v, want [UNKNOWN]", c.Questions.MarkersOverride)
+		}
+		if len(c.Questions.Markers) != 1 || c.Questions.Markers[0] != "WIP" {
+			t.Errorf("additive markers = %v, want [WIP]", c.Questions.Markers)
+		}
+		if c.Questions.UnsettledPatternsOverride == nil || c.Questions.SettledHeadingsOverride == nil ||
+			c.Questions.SettledInlinePatternsOverride == nil || c.Questions.NegatedBeforePatternsOverride == nil {
+			t.Errorf("design overrides = %+v, want all set", c.Questions)
+		}
+	})
 }
