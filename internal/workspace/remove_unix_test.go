@@ -36,7 +36,7 @@ func restoreWritableTree(rootPath string) {
 
 // writeReadOnlyModuleCache builds a module-cache-like tree inside
 // wsPath: a 0444 file inside 0555 directories.
-func writeReadOnlyModuleCache(t *testing.T, wsPath string) string {
+func writeReadOnlyModuleCache(t *testing.T, wsPath string) {
 	t.Helper()
 	modDir := filepath.Join(wsPath, ".gomodcache", "example.com", "mod@v1.0.0", "sub")
 	if err := os.MkdirAll(modDir, 0o755); err != nil {
@@ -62,7 +62,6 @@ func writeReadOnlyModuleCache(t *testing.T, wsPath string) string {
 		}
 	}
 	t.Cleanup(func() { restoreWritableTree(wsPath) })
-	return file
 }
 
 func permOf(t *testing.T, path string) os.FileMode {
