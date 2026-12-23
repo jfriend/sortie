@@ -2817,16 +2817,20 @@ func TestHandleWorkerExit_CleanupFailureNonFatal(t *testing.T) {
 	state.Running["CFAIL-1"].PendingCleanup = true
 	state.Running["CFAIL-1"].Identifier = "CFAIL-1-ident"
 
-	// Create a workspace directory where os.RemoveAll will fail:
-	// a child directory inside a non-writable parent prevents unlinking.
-	wsDir := filepath.Join(t.TempDir(), "ws")
+	// Create a workspace directory where removal will still fail after
+	// the read-only retry: the workspace's parent is read-only, so the
+	// workspace entry itself cannot be unlinked from it. The retry
+	// makes the workspace tree writable but never chmods outside the
+	// tree being removed.
+	parentDir := t.TempDir()
+	wsDir := filepath.Join(parentDir, "ws")
 	if err := os.MkdirAll(filepath.Join(wsDir, "locked"), 0o755); err != nil {
 		t.Fatalf("failed to create dir: %v", err)
 	}
-	if err := os.Chmod(wsDir, 0o555); err != nil {
+	if err := os.Chmod(parentDir, 0o555); err != nil {
 		t.Fatalf("chmod: %v", err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(wsDir, 0o755) })
+	t.Cleanup(func() { _ = os.Chmod(parentDir, 0o755) })
 
 	params := defaultExitParams(t, store)
 
@@ -2840,6 +2844,9 @@ func TestHandleWorkerExit_CleanupFailureNonFatal(t *testing.T) {
 
 	if _, ok := state.Running["CFAIL-1"]; ok {
 		t.Error("Running entry not removed despite cleanup failure")
+	}
+	if _, err := os.Stat(wsDir); err != nil {
+		t.Errorf("workspace directory removed despite cleanup failure: %v", err)
 	}
 }
 

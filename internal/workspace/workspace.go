@@ -301,7 +301,7 @@ func RemoveRefineScratch(root, path string) error {
 			Err:  err,
 		}
 	}
-	if err := os.RemoveAll(cleaned); err != nil {
+	if err := removeWorkspaceTree(cleaned); err != nil {
 		return &PathError{
 			Op:   "remove",
 			Root: root,
