@@ -104,18 +104,29 @@ func (c *Client) Get(ctx context.Context, path string, params url.Values) ([]byt
 }
 
 // GetURL issues a GET request against a fully qualified URL and returns the body and headers on HTTP 200.
+//
+// The URL is first rebased onto the configured BaseURL by
+// [Client.ResolveLinkURL]: its scheme and authority are discarded, so
+// no caller can send the authorization applied here to a host the URL
+// merely names. A URL the resolver rejects fails before any request is
+// made.
 func (c *Client) GetURL(ctx context.Context, fullURL string) ([]byte, http.Header, error) {
-	resp, err := c.do(ctx, http.MethodGet, fullURL, fullURL, nil, "", "")
+	resolvedURL, err := c.ResolveLinkURL(fullURL)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	resp, err := c.do(ctx, http.MethodGet, resolvedURL, resolvedURL, nil, "", "")
 	if err != nil {
 		return nil, nil, err
 	}
 	defer resp.Body.Close() //nolint:errcheck // best-effort cleanup on response body
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, c.classifyResponse(resp, http.MethodGet, fullURL)
+		return nil, nil, c.classifyResponse(resp, http.MethodGet, resolvedURL)
 	}
 
-	body, err := c.readBody(ctx, resp.Body, http.MethodGet, fullURL)
+	body, err := c.readBody(ctx, resp.Body, http.MethodGet, resolvedURL)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -212,8 +212,8 @@ func (p *Paginator[T]) allLinks(ctx context.Context) ([]T, error) {
 		items = append(items, pageItems...)
 
 		stopped := p.stopAfter(pageItems)
-		nextURL = parseLinkNext(headers.Get("Link"))
-		if nextURL == "" || stopped {
+		rawNextURL, hasNext := ParseLinkRelPresent(headers.Get("Link"), "next")
+		if !hasNext || stopped {
 			return items, nil
 		}
 
@@ -223,6 +223,16 @@ func (p *Paginator[T]) allLinks(ctx context.Context) ([]T, error) {
 			}
 			return items, nil
 		}
+
+		// The next page is about to be requested, so its Link target
+		// must resolve onto the configured endpoint first. A target
+		// the resolver rejects fails the whole read rather than
+		// returning the partial list gathered so far.
+		resolvedNextURL, err := p.client.ResolveLinkURL(rawNextURL)
+		if err != nil {
+			return nil, err
+		}
+		nextURL = resolvedNextURL
 
 		useFullURL = true
 	}
@@ -286,10 +296,6 @@ func cloneValues(values url.Values) url.Values {
 	return clone
 }
 
-func parseLinkNext(header string) string {
-	return ParseLinkRel(header, "next")
-}
-
 // ParseLinkRel returns the URL carried by the given rel token (for
 // example "next", "prev", or "last") in an RFC 8288 Link header, or the
 // empty string when the header is empty or carries no matching relation.
@@ -298,8 +304,20 @@ func parseLinkNext(header string) string {
 // space-separated relation types (RFC 8288 permits rel="next prev"); the
 // match against rel is case-insensitive on each token.
 func ParseLinkRel(header, rel string) string {
+	target, _ := ParseLinkRelPresent(header, rel)
+	return target
+}
+
+// ParseLinkRelPresent is [ParseLinkRel] plus a report of whether the
+// relation was present at all. The two results differ exactly when the
+// header carries the relation with an empty target: ParseLinkRel then
+// returns "" indistinguishable from an absent relation, while the
+// present report stays true so a caller walking the relation can pass
+// the empty target to [Client.ResolveLinkURL] and fail the read instead
+// of silently stopping the walk.
+func ParseLinkRelPresent(header, rel string) (string, bool) {
 	if header == "" {
-		return ""
+		return "", false
 	}
 
 	for segment := range strings.SplitSeq(header, ",") {
@@ -337,8 +355,8 @@ func ParseLinkRel(header, rel string) string {
 		if end == -1 {
 			continue
 		}
-		return urlPart[start+1 : start+end]
+		return urlPart[start+1 : start+end], true
 	}
 
-	return ""
+	return "", false
 }
