@@ -537,8 +537,12 @@ func TestPumpAgentMessageChunksAreCoalesced(t *testing.T) {
 	sendLine(t, inPw, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-test","update":{"sessionUpdate":"plan","entries":[]}}}`)
 	respondLine(t, inPw, promptID, promptResponse{StopReason: stopReasonEndTurn})
 
-	if outcome := waittest.Receive(t, outcomeCh, "turn outcome"); outcome.err != nil {
+	outcome := waittest.Receive(t, outcomeCh, "turn outcome")
+	if outcome.err != nil {
 		t.Fatalf("RunTurn() error = %v, want nil", outcome.err)
+	}
+	if want := "hello world\nNext"; outcome.result.Output != want {
+		t.Errorf("TurnResult.Output = %q, want %q", outcome.result.Output, want)
 	}
 
 	var chunkNotifications []string
