@@ -296,10 +296,6 @@ func cloneValues(values url.Values) url.Values {
 	return clone
 }
 
-func parseLinkNext(header string) string {
-	return ParseLinkRel(header, "next")
-}
-
 // ParseLinkRel returns the URL carried by the given rel token (for
 // example "next", "prev", or "last") in an RFC 8288 Link header, or the
 // empty string when the header is empty or carries no matching relation.
