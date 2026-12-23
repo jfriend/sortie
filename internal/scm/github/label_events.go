@@ -58,9 +58,13 @@ func (a *GitHubSCMAdapter) ListLabelEvents(ctx context.Context, prNumber int, ow
 		return nil, scmcore.ToSCMError(err)
 	}
 
-	lastURL := httpkit.ParseLinkRel(headers.Get("Link"), "last")
-	if lastURL == "" {
+	rawLastURL, hasLast := httpkit.ParseLinkRelPresent(headers.Get("Link"), "last")
+	if !hasLast {
 		return decodeLabelEvents(body)
+	}
+	lastURL, resolveErr := a.client.ResolveLinkURL(rawLastURL)
+	if resolveErr != nil {
+		return nil, scmcore.ToSCMError(resolveErr)
 	}
 
 	// Multi-page journal: walk from the newest page backward, retaining at
@@ -81,15 +85,19 @@ func (a *GitHubSCMAdapter) ListLabelEvents(ctx context.Context, prNumber int, ow
 		pagesReversed = append(pagesReversed, pageEvents)
 		pageCount++
 
-		prevURL := httpkit.ParseLinkRel(pageHeaders.Get("Link"), "prev")
-		if prevURL == "" {
+		rawPrevURL, hasPrev := httpkit.ParseLinkRelPresent(pageHeaders.Get("Link"), "prev")
+		if !hasPrev {
 			break
 		}
 		if pageCount >= maxLabelEventPages {
 			truncated = true
 			break
 		}
-		nextURL = prevURL
+		resolvedPrevURL, resolveErr := a.client.ResolveLinkURL(rawPrevURL)
+		if resolveErr != nil {
+			return nil, scmcore.ToSCMError(resolveErr)
+		}
+		nextURL = resolvedPrevURL
 	}
 
 	if truncated {
