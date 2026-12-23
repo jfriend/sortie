@@ -244,6 +244,13 @@ type pumpState struct {
 	agentMessageID        *messageId
 	agentMessageRunes     int
 	agentMessageTruncated bool
+
+	// turnOutput accumulates the active turn's full assistant text for
+	// TurnResult.Output. Unlike agentMessageText it is untruncated, is not
+	// reset by notification flushes, and is discarded when a turn starts.
+	turnOutput            strings.Builder
+	turnOutputMessageID   *messageId
+	turnOutputEndsNewline bool
 	// agentMessageAt is when the message's last text chunk was observed. The
 	// completed message carries it, so history a load replays before a turn
 	// is not dated into that turn.
@@ -1249,6 +1256,7 @@ func (p *pumpState) handleAgentMessageChunk(id *messageId, text string, at time.
 	if text == "" {
 		return
 	}
+	p.appendTurnOutput(id, text)
 	if p.agentMessageRunes == 0 {
 		p.agentMessageID = id
 	}
@@ -1261,6 +1269,28 @@ func (p *pumpState) handleAgentMessageChunk(id *messageId, text string, at time.
 		p.agentMessageText.WriteRune(r)
 		p.agentMessageRunes++
 	}
+}
+
+// appendTurnOutput adds text to the active turn's accumulated output, in
+// arrival order and untruncated. A chunk from a different message than the
+// last appended one is separated by one newline when the accumulated text
+// does not already end with one.
+func (p *pumpState) appendTurnOutput(id *messageId, text string) {
+	if p.activeTurn == nil || text == "" {
+		return
+	}
+	if p.turnOutput.Len() > 0 && !sameMessageID(p.turnOutputMessageID, id) && !p.turnOutputEndsNewline {
+		p.turnOutput.WriteByte('\n')
+	}
+	p.turnOutput.WriteString(text)
+	p.turnOutputMessageID = id
+	p.turnOutputEndsNewline = strings.HasSuffix(text, "\n")
+}
+
+func (p *pumpState) resetTurnOutput() {
+	p.turnOutput.Reset()
+	p.turnOutputMessageID = nil
+	p.turnOutputEndsNewline = false
 }
 
 func (p *pumpState) flushAgentMessage() {
@@ -1389,6 +1419,7 @@ func (p *pumpState) handleStartTurn(ts *turnStart) {
 	}
 
 	p.flushAgentMessage()
+	p.resetTurnOutput()
 	turn := &activeTurn{sink: ts.sink, resultCh: ts.resultCh, done: ts.done, cancelCh: ts.cancelCh}
 	p.activeTurn = turn
 	ts.reply <- turnVerdict{accepted: true}
@@ -1459,6 +1490,7 @@ func (p *pumpState) finalizeTurnWithUsage(ev agentcore.TurnEvidence, observed *u
 
 	emit := p.publish(turn)
 	result, agentErr := p.state.usage.Finalize(emit, p.state.logger, ev, p.sessionID, 0, recovered, turn.spend)
+	result.Output = p.turnOutput.String()
 
 	select {
 	case turn.resultCh <- turnEnd{result: result, err: agentErr}:
