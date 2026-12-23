@@ -24,6 +24,8 @@ Workspace cleanup runs through the following mechanisms, ordered and non-overlap
 
 The age bound never fires on a workspace the terminal gate would have removed on the same pass, because the terminal check runs first. It applies only to the periodic sweep, not to startup cleanup or active-run reconciliation; see the polling and reconciliation material for why.
 
+Every workspace removal — terminal gate, age bound, deferred cleanup at worker exit, the `after_create` rollback, incomplete-workspace clearing, and refinement scratch removal — routes through one shared removal helper. It first tries a plain removal; when that fails with a permission error, as it does for a read-only tree such as a Go module cache (unlinking needs write and execute permission on each parent directory), it adds owner write permission, plus owner execute on directories, to the entries inside the tree that lack it and retries once. The permission pass never follows a symlink, never descends into a symlinked directory, and never chmods a symlink's target, so a workspace left read-only by an earlier failed removal is deleted by the next startup cleanup or sweep with no manual intervention. A writable tree is removed exactly as before, with no permission changes.
+
 ### 9.2 Workspace Creation and Reuse
 
 Input: `issue.identifier`

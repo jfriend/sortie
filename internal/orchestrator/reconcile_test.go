@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -3268,3 +3269,73 @@ func (m *mockReconcileStore) ListReactionHandedOffComments(_ context.Context, _,
 }
 
 func (m *mockReconcileStore) DeleteStageHop(context.Context, string) error { return nil }
+
+// TestSweepWorkspaces_RemovesReadOnlyWorkspace covers a workspace left
+// on disk by an earlier failed removal: a read-only module-cache-like
+// tree (0444 file inside 0555 directories) from a terminal issue must
+// be removed by the sweep's terminal pass and counted as removed, not
+// failed.
+func TestSweepWorkspaces_RemovesReadOnlyWorkspace(t *testing.T) {
+	t.Parallel()
+
+	if os.Getuid() == 0 {
+		t.Skip("skipping: test requires non-root to enforce directory permissions")
+	}
+
+	tmpDir := t.TempDir()
+	wsDir := filepath.Join(tmpDir, "PROJ-RO")
+	modDir := filepath.Join(wsDir, ".gomodcache", "example.com", "mod@v1.0.0", "sub")
+	if err := os.MkdirAll(modDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", modDir, err)
+	}
+	cacheFile := filepath.Join(modDir, "file.go")
+	if err := os.WriteFile(cacheFile, []byte("package sub\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(%q): %v", cacheFile, err)
+	}
+	for _, path := range []string{
+		cacheFile,
+		modDir,
+		filepath.Join(wsDir, ".gomodcache", "example.com", "mod@v1.0.0"),
+		filepath.Join(wsDir, ".gomodcache", "example.com"),
+		filepath.Join(wsDir, ".gomodcache"),
+	} {
+		mode := os.FileMode(0o555)
+		if path == cacheFile {
+			mode = 0o444
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatalf("Chmod(%q, %o): %v", path, mode, err)
+		}
+	}
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(wsDir, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && entry.Type()&os.ModeSymlink == 0 {
+				if entry.IsDir() {
+					_ = os.Chmod(path, 0o755)
+				} else {
+					_ = os.Chmod(path, 0o644)
+				}
+			}
+			return nil
+		})
+	})
+
+	tracker := &sweepTracker{
+		statesByKey: map[string]string{"PROJ-RO": "Done"},
+	}
+	state := NewState(5000, 4, 0, nil, AgentTotals{})
+	var buf bytes.Buffer
+	params := defaultSweepParams(t, tmpDir, tracker)
+	params.Logger = slog.New(slog.NewTextHandler(&buf, nil))
+
+	SweepWorkspaces(state, params)
+
+	assertSweepDirRemoved(t, wsDir)
+	out := buf.String()
+	if !strings.Contains(out, "removed_terminal=1") {
+		t.Errorf("sweep summary = %q, want removed_terminal=1", out)
+	}
+	if !strings.Contains(out, "failed=0") {
+		t.Errorf("sweep summary = %q, want failed=0", out)
+	}
+}

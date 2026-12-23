@@ -175,7 +175,7 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 			if he != nil {
 				logHookLeftovers(ctx, logger, "after_create", wsResult.Path, he.TerminatedLeftovers)
 			}
-			if rmErr := os.RemoveAll(wsResult.Path); rmErr != nil {
+			if rmErr := removeWorkspaceTree(wsResult.Path); rmErr != nil {
 				logger.ErrorContext(ctx, "workspace rollback failed after after_create hook error",
 					slog.String("workspace", wsResult.Path), slog.Any("rollback_error", rmErr))
 			}
@@ -281,12 +281,16 @@ func populationValid(path string) bool {
 // clearIncompleteWorkspace removes every entry in path so after_create
 // runs in an empty directory. The directory itself stays.
 func clearIncompleteWorkspace(path string) error {
+	// A read-only directory cannot be emptied or read for listing
+	// reliably; make the directory itself owner-writable first. This
+	// is a no-op for a directory that already permits it.
+	ensureDirOwnerWritable(path)
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return fmt.Errorf("read incomplete workspace: %w", err)
 	}
 	for _, entry := range entries {
-		if err := os.RemoveAll(filepath.Join(path, entry.Name())); err != nil {
+		if err := removeWorkspaceTree(filepath.Join(path, entry.Name())); err != nil {
 			return fmt.Errorf("clear incomplete workspace: %w", err)
 		}
 	}
@@ -491,7 +495,7 @@ func Cleanup(ctx context.Context, params CleanupParams) error {
 		}
 	}
 
-	return os.RemoveAll(pathResult.Path)
+	return removeWorkspaceTree(pathResult.Path)
 }
 
 // CleanupByPathParams holds the inputs for workspace directory removal
@@ -600,7 +604,7 @@ func CleanupByPath(ctx context.Context, params CleanupByPathParams) error {
 		}
 	}
 
-	return os.RemoveAll(params.Path)
+	return removeWorkspaceTree(params.Path)
 }
 
 // CleanupTerminalParams holds the inputs for batch workspace removal
