@@ -65,9 +65,9 @@ func (c *verificationCache) evict(key verificationKey) {
 	delete(c.proven, key)
 }
 
-// verificationKeyFor leaves the workspace path, the resume fields, and the MCP
-// config path out of the digest because a verification session clears or
-// ignores them. It reports false when the settings cannot be encoded, so such a
+// verificationKeyFor leaves the workspace path, the resume fields, the MCP
+// config path, and the in-memory tool-server launch out of the digest because
+// a verification session clears or ignores them. It reports false when the settings cannot be encoded, so such a
 // run verifies and records nothing.
 func verificationKeyFor(kind string, params domain.StartSessionParams) (verificationKey, bool) {
 	settings, err := json.Marshal(params.Settings)

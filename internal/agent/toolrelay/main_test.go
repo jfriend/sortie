@@ -2,6 +2,7 @@ package toolrelay
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -23,6 +24,8 @@ type childParams struct {
 	Announce   string
 	PIDFile    string
 	BearerFile string
+	EnvFile    string
+	EnvNames   []string
 }
 
 func runChild(args []string, p childParams) int {
@@ -36,6 +39,19 @@ func runChild(args []string, p childParams) int {
 	}
 	if p.BearerFile != "" {
 		if err := os.WriteFile(p.BearerFile, []byte(os.Getenv(mcpconfig.BearerEnv)), 0o600); err != nil {
+			return 2
+		}
+	}
+	if p.EnvFile != "" {
+		recorded := make(map[string]string, len(p.EnvNames))
+		for _, name := range p.EnvNames {
+			recorded[name] = os.Getenv(name)
+		}
+		encoded, err := json.Marshal(recorded)
+		if err != nil {
+			return 2
+		}
+		if err := os.WriteFile(p.EnvFile, encoded, 0o600); err != nil {
 			return 2
 		}
 	}

@@ -964,6 +964,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	var observedIssueState string
 	var session domain.Session
 	var mcpConfigPath string
+	var toolServerLaunch domain.ToolServerLaunch
 	var sessionStartedAt time.Time
 	var handoffEvidenceBaseline *workspace.HandoffEvidenceBaseline
 	var handoffEvidenceBaselineErr error
@@ -1166,7 +1167,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			return
 		}
 
-		generatedPath, genErr := GenerateMCPConfig(MCPConfigParams{
+		mcpParams := MCPConfigParams{
 			BinaryPath:            execPath,
 			WorkflowPath:          deps.WorkflowPath,
 			WorkspacePath:         wsResult.Path,
@@ -1177,8 +1178,9 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			Attempt:               attempt,
 			AgentKind:             agentKind,
 			OperatorMCPConfigPath: deps.AgentSettings.MCPConfigPath,
-			ProcessEnv:            CollectSortieEnv(),
-		})
+			ProcessEnv:            CollectProcessEnv(),
+		}
+		generatedPath, genErr := GenerateMCPConfig(mcpParams)
 		if genErr != nil {
 			mcpErr := fmt.Errorf("mcp config generation: %w", genErr)
 			finishWorkspace(workerRunOutcome(ctx, WorkerExitError, mcpErr, ""))
@@ -1201,6 +1203,12 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		}
 
 		mcpConfigPath = generatedPath
+		launch := BuildToolServerLaunch(mcpParams)
+		toolServerLaunch = domain.ToolServerLaunch{
+			Command: launch.Command,
+			Args:    launch.Args,
+			Env:     launch.Env,
+		}
 		logger.Info("mcp config written",
 			slog.String("mcp_config_path", generatedPath),
 			slog.String("agent_kind", agentKind),
@@ -1252,6 +1260,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		SSHStrictHostKeyChecking: deps.SSHStrictHostKeyChecking,
 		SSHEnvNames:              sshEnvNames,
 		MCPConfigPath:            mcpConfigPath,
+		ToolServerLaunch:         toolServerLaunch,
 		Settings:                 deps.AgentSettings.Passthrough,
 	}
 

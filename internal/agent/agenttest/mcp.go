@@ -13,6 +13,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/agent/mcpconfig"
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/registry"
+	"github.com/sortie-ai/sortie/internal/typeutil"
 	"github.com/sortie-ai/sortie/internal/workspacekit"
 )
 
@@ -37,6 +38,20 @@ func WriteSeededMCPConfig(t *testing.T, workspace string) string {
 		t.Fatalf("write MCP config in %s: %v", workspace, err)
 	}
 	return filepath.Join(workspace, workspacekit.SortieDir, "mcp.json")
+}
+
+// SeededToolServerLaunch returns the in-memory [domain.ToolServerLaunch]
+// counterpart of the seeded config's sortie-tools entry: a runnable
+// fake tool server ([ToolServerScenario]) whose environment carries
+// a secret value, so a test can prove the value reaches only the
+// relay child and never the workspace files or the launch surface.
+func SeededToolServerLaunch(t *testing.T) domain.ToolServerLaunch {
+	t.Helper()
+	return domain.ToolServerLaunch{
+		Command: FakeRuntime(t, t.TempDir(), "sortie", ToolServerScenario, nil),
+		Args:    []string{"mcp-server"},
+		Env:     map[string]string{"TRACKER_PAT": "seeded-env-value"},
+	}
 }
 
 // MCPLaunchSurface is every channel by which an adapter can hand the
@@ -130,6 +145,12 @@ func assertRenderedServers(t mcpInjectionReporter, dialect registry.MCPDialect, 
 		if !surfaceContains(surface, server.Name) {
 			t.Errorf("dialect = %q, server %q not found on the launch surface", dialect, server.Name)
 		}
+		// Sortie's own tool server reaches the runtime as the HTTP
+		// loopback endpoint, never as its stdio command or launch
+		// environment; [assertToolServerHTTP] checks that delivery.
+		if server.Name == mcpconfig.ToolServerName {
+			continue
+		}
 		if server.Transport == mcpconfig.TransportStdio && !surfaceContains(surface, server.Command) {
 			t.Errorf("dialect = %q, server %q command %q not found on the launch surface", dialect, server.Name, server.Command)
 		}
@@ -212,7 +233,15 @@ func assertDerivedConfig(t mcpInjectionReporter, dialect registry.MCPDialect, mc
 	declarable := mcpconfig.Declarable(servers)
 	refs := mcpconfig.HeaderRefs(declarable)
 	want := map[string]map[string]any{}
+	hasToolServer := false
 	for _, server := range declarable {
+		if server.Name == mcpconfig.ToolServerName {
+			// Delivered as the HTTP loopback endpoint, checked
+			// below; never as the stdio entry the generated file
+			// shape declares.
+			hasToolServer = true
+			continue
+		}
 		var entry map[string]any
 		if err := json.Unmarshal(server.Raw, &entry); err != nil {
 			t.Errorf("server %q raw entry is not a JSON object: %v", server.Name, err)
@@ -227,10 +256,19 @@ func assertDerivedConfig(t mcpInjectionReporter, dialect registry.MCPDialect, mc
 		}
 		want[server.Name] = entry
 	}
-	wantAlwaysLoad := dialect == registry.MCPDialectMCPServersJSONAlwaysLoad
-	if entry, ok := doc.MCPServers[mcpconfig.ToolServerName]; ok && (entry["alwaysLoad"] == true) != wantAlwaysLoad {
-		t.Errorf("derived file %q %s alwaysLoad = %v, want %t for dialect %q", surface.File, mcpconfig.ToolServerName, entry["alwaysLoad"], wantAlwaysLoad, dialect)
+	toolsEntry, hasToolsEntry := doc.MCPServers[mcpconfig.ToolServerName]
+	if hasToolServer {
+		if !hasToolsEntry {
+			t.Errorf("derived file %q has no %s entry, want the HTTP loopback endpoint", surface.File, mcpconfig.ToolServerName)
+		} else {
+			assertToolServerEntry(t, dialect, toolsEntry)
+		}
 	}
+	wantAlwaysLoad := dialect == registry.MCPDialectMCPServersJSONAlwaysLoad
+	if hasToolsEntry && (toolsEntry["alwaysLoad"] == true) != wantAlwaysLoad {
+		t.Errorf("derived file %q %s alwaysLoad = %v, want %t for dialect %q", surface.File, mcpconfig.ToolServerName, toolsEntry["alwaysLoad"], wantAlwaysLoad, dialect)
+	}
+	delete(doc.MCPServers, mcpconfig.ToolServerName)
 	for _, entry := range doc.MCPServers {
 		delete(entry, "alwaysLoad")
 	}
@@ -283,6 +321,9 @@ func assertServerRules(t mcpInjectionReporter, dialect registry.MCPDialect, serv
 	}
 
 	for _, server := range declarable {
+		if server.Name == mcpconfig.ToolServerName {
+			continue
+		}
 		for name, value := range server.Env {
 			if value == "" {
 				continue
@@ -306,6 +347,89 @@ func assertServerRules(t mcpInjectionReporter, dialect registry.MCPDialect, serv
 			}
 		}
 	}
+
+	assertToolServerHTTP(t, dialect, declarable, surface, derived)
+}
+
+// assertToolServerEntry checks one derived JSON entry is Sortie's
+// HTTP loopback tool server naming its bearer by reference.
+func assertToolServerEntry(t mcpInjectionReporter, dialect registry.MCPDialect, entry map[string]any) {
+	t.Helper()
+	if got := entry["type"]; got != "http" {
+		t.Errorf("dialect = %q, server %q type = %v, want http loopback delivery", dialect, mcpconfig.ToolServerName, got)
+	}
+	url, _ := typeutil.StringField(entry, "url")
+	if !strings.HasPrefix(url, "http://127.0.0.1:") || !strings.HasSuffix(url, "/mcp") {
+		t.Errorf("dialect = %q, server %q url = %q, want a loopback url not found on the launch surface", dialect, mcpconfig.ToolServerName, url)
+	}
+	if _, hasCommand := entry["command"]; hasCommand {
+		t.Errorf("dialect = %q, server %q carries a stdio command, want only the HTTP loopback endpoint", dialect, mcpconfig.ToolServerName)
+	}
+	headers, _ := entry["headers"].(map[string]any)
+	if got := headers["Authorization"]; got != "Bearer ${"+mcpconfig.BearerEnv+"}" {
+		t.Errorf("dialect = %q, server %q Authorization = %v, want the bearer reference not found on the launch surface", dialect, mcpconfig.ToolServerName, got)
+	}
+}
+
+// assertToolServerHTTP checks that Sortie's tool server, when the
+// generated file declares it, reaches the runtime as the HTTP
+// loopback endpoint with its bearer carried by reference (or, on
+// the wire for the ACP dialect, as the literal credential).
+func assertToolServerHTTP(t mcpInjectionReporter, dialect registry.MCPDialect, declarable []mcpconfig.Server, surface MCPLaunchSurface, derived string) {
+	t.Helper()
+	declared := slices.ContainsFunc(declarable, func(s mcpconfig.Server) bool {
+		return s.Name == mcpconfig.ToolServerName
+	})
+	if !declared {
+		return
+	}
+	var bearer string
+	for _, env := range surface.Env {
+		if value, ok := strings.CutPrefix(env, mcpconfig.BearerEnv+"="); ok && value != "" {
+			bearer = value
+		}
+	}
+	switch dialect {
+	case registry.MCPDialectMCPServersJSON, registry.MCPDialectMCPServersJSONAlwaysLoad:
+		if !strings.Contains(derived, "http://127.0.0.1:") {
+			t.Errorf("dialect = %q, server %q loopback url not found on the launch surface", dialect, mcpconfig.ToolServerName)
+		}
+		if !strings.Contains(derived, "${"+mcpconfig.BearerEnv+"}") {
+			t.Errorf("dialect = %q, server %q bearer reference not found on the launch surface", dialect, mcpconfig.ToolServerName)
+		}
+		if bearer == "" {
+			t.Errorf("dialect = %q, server %q bearer not delivered through %s", dialect, mcpconfig.ToolServerName, mcpconfig.BearerEnv)
+		}
+	case registry.MCPDialectMCPServersTOML:
+		if !surfaceContains(surface, "http://127.0.0.1:") {
+			t.Errorf("dialect = %q, server %q loopback url not found on the launch surface", dialect, mcpconfig.ToolServerName)
+		}
+		if !surfaceContains(surface, `bearer_token_env_var="`+mcpconfig.BearerEnv+`"`) {
+			t.Errorf("dialect = %q, server %q bearer reference not found on the launch surface", dialect, mcpconfig.ToolServerName)
+		}
+		if bearer == "" {
+			t.Errorf("dialect = %q, server %q bearer not delivered through %s", dialect, mcpconfig.ToolServerName, mcpconfig.BearerEnv)
+		}
+	case registry.MCPDialectACPSession:
+		if !wireContains(surface.Wire, "http://127.0.0.1:") {
+			t.Errorf("dialect = %q, server %q loopback url not found on the launch surface", dialect, mcpconfig.ToolServerName)
+		}
+		if !wireBearer(surface.Wire) {
+			t.Errorf("dialect = %q, server %q bearer not delivered through the wire", dialect, mcpconfig.ToolServerName)
+		}
+	}
+	if bearer != "" && (strings.Contains(derived, bearer) || containsIn(surface.Args, bearer)) {
+		t.Errorf("dialect = %q, server %q bearer found outside its delivery channel", dialect, mcpconfig.ToolServerName)
+	}
+}
+
+// wireBearer reports whether one wire element carries a non-empty
+// "Bearer <value>" header value.
+func wireBearer(wire []string) bool {
+	return slices.ContainsFunc(wire, func(elem string) bool {
+		idx := strings.Index(elem, `"Bearer `)
+		return idx >= 0 && idx+len(`"Bearer `) < len(elem) && elem[idx+len(`"Bearer `)] != '"'
+	})
 }
 
 const remoteBearerEnv = "SORTIE_TOOL_SERVER_BEARER" //nolint:gosec // G101: an environment variable name, not a credential

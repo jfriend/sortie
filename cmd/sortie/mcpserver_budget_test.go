@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -348,29 +349,30 @@ func TestMCPServerBudget(t *testing.T) {
 		t.Fatalf("ReadFile(%q): %v", startParams.MCPConfigPath, err)
 	}
 	var mcpConfig struct {
-		McpServers map[string]struct {
-			Args []string          `json:"args"`
-			Env  map[string]string `json:"env"`
-		} `json:"mcpServers"`
+		McpServers map[string]json.RawMessage `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(rawMCP, &mcpConfig); err != nil {
 		t.Fatalf("unmarshal %q: %v", startParams.MCPConfigPath, err)
 	}
-	entry, ok := mcpConfig.McpServers["sortie-tools"]
-	if !ok {
-		t.Fatalf("mcp.json %q has no sortie-tools entry", startParams.MCPConfigPath)
-	}
-	if len(entry.Args) == 0 {
-		t.Fatal("sortie-tools entry has no args, want the --workflow argument the worker wrote")
-	}
-	if entry.Env["SORTIE_DISPATCH_ID"] == "" {
-		t.Fatal("SORTIE_DISPATCH_ID recorded in mcp.json is empty, want non-empty")
+	if _, present := mcpConfig.McpServers["sortie-tools"]; present {
+		t.Fatalf("mcp.json %q carries a sortie-tools entry, want the tool server launch passed in memory only", startParams.MCPConfigPath)
 	}
 
-	getenv := func(key string) string { return entry.Env[key] }
+	launch := startParams.ToolServerLaunch
+	if launch.Command == "" {
+		t.Fatal("StartSessionParams.ToolServerLaunch.Command is empty, want the in-memory tool server launch")
+	}
+	if !slices.Contains(launch.Args, "--workflow") {
+		t.Fatalf("tool server launch args %v carry no --workflow argument", launch.Args)
+	}
+	if launch.Env["SORTIE_DISPATCH_ID"] == "" {
+		t.Fatal("SORTIE_DISPATCH_ID in the tool server launch env is empty, want non-empty")
+	}
+
+	getenv := func(key string) string { return launch.Env[key] }
 	params := sessionToolParamsFromEnv(getenv, cfg, tracker)
 	if params.DispatchID == "" {
-		t.Fatal("sessionToolParamsFromEnv().DispatchID is empty, want the dispatch ID recorded in mcp.json")
+		t.Fatal("sessionToolParamsFromEnv().DispatchID is empty, want the dispatch ID recorded in the tool server launch")
 	}
 	if params.IssueID != issueID {
 		t.Fatalf("sessionToolParamsFromEnv().IssueID = %q, want %q", params.IssueID, issueID)
@@ -531,24 +533,7 @@ func TestMCPServerBudget_WarningThreshold(t *testing.T) {
 
 	startParams := waittest.Receive(t, agent.started, "StartSession call")
 
-	rawMCP, err := os.ReadFile(startParams.MCPConfigPath)
-	if err != nil {
-		t.Fatalf("ReadFile(%q): %v", startParams.MCPConfigPath, err)
-	}
-	var mcpConfig struct {
-		McpServers map[string]struct {
-			Env map[string]string `json:"env"`
-		} `json:"mcpServers"`
-	}
-	if err := json.Unmarshal(rawMCP, &mcpConfig); err != nil {
-		t.Fatalf("unmarshal %q: %v", startParams.MCPConfigPath, err)
-	}
-	mcpEntry, ok := mcpConfig.McpServers["sortie-tools"]
-	if !ok {
-		t.Fatalf("mcp.json %q has no sortie-tools entry", startParams.MCPConfigPath)
-	}
-
-	getenv := func(key string) string { return mcpEntry.Env[key] }
+	getenv := func(key string) string { return startParams.ToolServerLaunch.Env[key] }
 	params := sessionToolParamsFromEnv(getenv, cfg, tracker)
 	if params.TokenWarningThreshold != 1000 {
 		t.Fatalf("sessionToolParamsFromEnv().TokenWarningThreshold = %d, want 1000", params.TokenWarningThreshold)

@@ -3,14 +3,16 @@ package orchestrator
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/sortie-ai/sortie/internal/agent/mcpconfig"
+	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/redact"
+	"github.com/sortie-ai/sortie/internal/workflow"
 	"github.com/sortie-ai/sortie/internal/workspacekit"
 )
 
@@ -42,7 +44,8 @@ func resolveToolServerBinary(explicit string) (string, error) {
 	return resolved, nil
 }
 
-// MCPConfigParams holds the inputs for [GenerateMCPConfig].
+// MCPConfigParams holds the inputs for [GenerateMCPConfig] and
+// [BuildToolServerLaunch].
 type MCPConfigParams struct {
 	// BinaryPath is the absolute path to the sortie binary.
 	BinaryPath string
@@ -68,45 +71,111 @@ type MCPConfigParams struct {
 
 	// Attempt is the retry attempt number for this worker session.
 	// Nil on the first run; non-nil on retries and continuations.
-	// When non-nil, written to the env block as SORTIE_ATTEMPT.
+	// When non-nil, written to the tool server environment as
+	// SORTIE_ATTEMPT.
 	Attempt *int
 
 	// AgentKind is the dispatch-frozen agent kind for this session.
-	// Written to the env block as SORTIE_SESSION_AGENT_KIND so the
-	// notify_operator envelope can record the agent that actually ran
-	// the session. Empty when no agent kind is resolved.
+	// Written to the tool server environment as
+	// SORTIE_SESSION_AGENT_KIND so the notify_operator envelope can
+	// record the agent that actually ran the session. Empty when no
+	// agent kind is resolved.
 	AgentKind string
 
 	// OperatorMCPConfigPath is the path to the operator-provided MCP
 	// config file. Empty when no operator config is specified.
 	OperatorMCPConfigPath string
 
-	// ProcessEnv carries SORTIE_*-prefixed environment variables from
-	// the orchestrator's process environment. These are merged into the
-	// MCP config env block so the MCP server can resolve $VAR
-	// indirection in the workflow file (e.g., tracker credentials).
-	//
-	// Per-session variables (IssueID, Identifier, WorkspacePath,
-	// DBPath, DispatchID) take precedence over same-named keys in
-	// ProcessEnv.
+	// ProcessEnv is the pool of environment values the tool server may
+	// draw from: the orchestrator's process environment plus any .env
+	// entries. Only the per-session variables,
+	// [toolServerEnvOverrides], the runtime variables in
+	// [toolServerRuntimeEnv], and the $VAR references the workflow
+	// sections the tool server reads actually make are copied out of
+	// it; every other entry stays in the orchestrator. Per-session
+	// variables take precedence over same-named pool entries.
 	ProcessEnv map[string]string
 }
 
-// GenerateMCPConfig creates the merged MCP config file for the workspace
-// and returns the absolute path to the written file.
-//
-// If OperatorMCPConfigPath is non-empty, the operator's config is
-// read, parsed, and merged with the sortie-tools entry. Returns an
-// error if the operator's config is unreadable, contains invalid
-// JSON, or contains a server named "sortie-tools" (name collision).
-func GenerateMCPConfig(params MCPConfigParams) (string, error) {
-	// Build the env block with a two-layer merge: process-level SORTIE_*
-	// variables first (lower precedence), then per-session variables
-	// (higher precedence, always win).
-	env := make(map[string]string, len(params.ProcessEnv)+6)
-	maps.Copy(env, params.ProcessEnv)
+// toolServerWorkflowSections are the WORKFLOW.md front-matter sections
+// the mcp-server process reads. A $VAR reference inside one of
+// them names a pool entry the tool server needs in order to resolve
+// the same value the orchestrator resolved.
+var toolServerWorkflowSections = []string{"tracker", "notifications", "questions"}
 
+// toolServerEnvOverrides are the SORTIE_* environment overrides (see
+// the config package's override registry) that set fields the
+// mcp-server reads: the tracker connection and the agent budget
+// ceilings cost_budget reports. The mcp-server applies the same
+// overrides from its own environment, so it must receive the same
+// values the orchestrator applied. SORTIE_ENV_FILE travels with them
+// so the .env file the overrides came from resolves identically.
+var toolServerEnvOverrides = []string{
+	"SORTIE_TRACKER_KIND",
+	"SORTIE_TRACKER_ENDPOINT",
+	"SORTIE_TRACKER_API_KEY",
+	"SORTIE_TRACKER_PROJECT",
+	"SORTIE_TRACKER_ACTIVE_STATES",
+	"SORTIE_TRACKER_TERMINAL_STATES",
+	"SORTIE_TRACKER_QUERY_FILTER",
+	"SORTIE_TRACKER_HANDOFF_STATE",
+	"SORTIE_TRACKER_NO_CHANGE_STATE",
+	"SORTIE_TRACKER_IN_PROGRESS_STATE",
+	"SORTIE_TRACKER_COMMENTS_ON_DISPATCH",
+	"SORTIE_TRACKER_COMMENTS_ON_COMPLETION",
+	"SORTIE_TRACKER_COMMENTS_ON_FAILURE",
+	"SORTIE_AGENT_MAX_TOKENS",
+	"SORTIE_AGENT_MAX_COST_USD",
+	"SORTIE_AGENT_MAX_SESSIONS",
+	"SORTIE_AGENT_TOKEN_WARNING_PERCENT",
+	"SORTIE_ENV_FILE",
+}
+
+// toolServerRuntimeEnv are the non-secret variables a child process
+// needs to exec and to reach its files: the executable search path,
+// the home and temporary directories, locale, and the CA bundle
+// locations its TLS client consults. Nothing credential-bearing is
+// on the list, and no other inherited variable reaches the tool
+// server through it.
+var toolServerRuntimeEnv = []string{
+	"PATH", "HOME", "TMPDIR", "TEMP", "TMP",
+	"LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ",
+	"SSL_CERT_FILE", "SSL_CERT_DIR",
+	"SystemRoot", "PATHEXT", "USERPROFILE", "COMSPEC",
+}
+
+// BuildToolServerLaunch builds Sortie's own tool-server launch spec
+// in memory: the binary, the mcp-server arguments naming the
+// workflow, and the least-privilege environment described on
+// [MCPConfigParams.ProcessEnv]. The spec is never serialized into the
+// workspace; the shared tool delivery starts it over loopback HTTP
+// and hands the runtime that endpoint. Every credential the
+// environment carries is registered with [internal/redact] under its
+// variable name, as the values in the written operator config are.
+func BuildToolServerLaunch(params MCPConfigParams) mcpconfig.StdioLaunch {
+	env := make(map[string]string)
+
+	for _, name := range toolServerRuntimeEnv {
+		if value, ok := params.ProcessEnv[name]; ok {
+			env[name] = value
+		}
+	}
+	for _, name := range toolServerEnvOverrides {
+		if value, ok := params.ProcessEnv[name]; ok {
+			env[name] = value
+		}
+	}
+	for _, name := range referencedEnvNames(params.WorkflowPath) {
+		if value, ok := params.ProcessEnv[name]; ok {
+			env[name] = value
+		}
+	}
+
+	// Per-session variables always win over the pool, and a stale
+	// session identity from the pool never passes: the tool server
+	// reads the live session identity the workspace records.
 	delete(env, "SORTIE_SESSION_ID")
+	delete(env, mcpconfig.BearerEnv)
 	env["SORTIE_ISSUE_ID"] = params.IssueID
 	env["SORTIE_ISSUE_IDENTIFIER"] = params.Identifier
 	env["SORTIE_WORKSPACE"] = params.WorkspacePath
@@ -117,20 +186,119 @@ func GenerateMCPConfig(params MCPConfigParams) (string, error) {
 		env["SORTIE_ATTEMPT"] = strconv.Itoa(*params.Attempt)
 	}
 
-	entry := map[string]any{
-		"type":    "stdio",
-		"command": params.BinaryPath,
-		"args":    []string{"mcp-server", "--workflow", params.WorkflowPath},
-		"env":     env,
-	}
+	registerToolServerNamedStrings("mcpServers."+mcpconfig.ToolServerName+".env", env)
 
+	return mcpconfig.StdioLaunch{
+		Command: params.BinaryPath,
+		Args:    []string{"mcp-server", "--workflow", params.WorkflowPath},
+		Env:     env,
+	}
+}
+
+// referencedEnvNames returns the environment variable names the
+// workflow sections the tool server reads reference with $VAR or
+// ${VAR}, plus the tracker adapter's own top-level extension section
+// when the tracker kind is a literal. An unreadable or unparseable
+// workflow yields no names: the launch then carries only the
+// per-session, override, and runtime variables, and the tool server
+// reports its own load failure as before.
+func referencedEnvNames(workflowPath string) []string {
+	if workflowPath == "" {
+		return nil
+	}
+	wf, err := workflow.Load(workflowPath)
+	if err != nil {
+		return nil
+	}
+	sections := slices.Clone(toolServerWorkflowSections)
+	if kind := trackerKindLiteral(wf.Config); kind != "" && !slices.Contains(sections, kind) {
+		sections = append(sections, kind)
+	}
+	var names []string
+	seen := make(map[string]bool)
+	for _, section := range sections {
+		value, ok := wf.Config[section]
+		if !ok {
+			continue
+		}
+		collectEnvRefs(value, seen, &names)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// trackerKindLiteral returns the tracker section's kind when it is a
+// plain string without a $ reference, and "" otherwise.
+func trackerKindLiteral(raw map[string]any) string {
+	tracker, ok := raw["tracker"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	kind, ok := tracker["kind"].(string)
+	if !ok || strings.Contains(kind, "$") {
+		return ""
+	}
+	return kind
+}
+
+// collectEnvRefs walks value at any depth, recording every variable
+// name a string leaf references, following the substitution rules
+// os.Expand applies.
+func collectEnvRefs(value any, seen map[string]bool, names *[]string) {
+	switch typed := value.(type) {
+	case string:
+		_ = os.Expand(typed, func(name string) string {
+			if isEnvVarName(name) && !seen[name] {
+				seen[name] = true
+				*names = append(*names, name)
+			}
+			return ""
+		})
+	case map[string]any:
+		for _, child := range typed {
+			collectEnvRefs(child, seen, names)
+		}
+	case []any:
+		for _, child := range typed {
+			collectEnvRefs(child, seen, names)
+		}
+	}
+}
+
+// isEnvVarName reports whether name is a variable name os.Getenv
+// could read back: a letter or underscore followed by letters,
+// digits, or underscores.
+func isEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z'):
+		case i > 0 && r >= '0' && r <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// GenerateMCPConfig creates the merged operator MCP config file for
+// the workspace and returns the absolute path to the written file.
+// Sortie's own tool server is deliberately not an entry in it: its
+// launch spec travels in memory ([BuildToolServerLaunch]) so no
+// credential the tool server needs ever lands in the workspace.
+//
+// If OperatorMCPConfigPath is non-empty, the operator's config is
+// read, parsed, and merged as written. Returns an error if the
+// operator's config is unreadable, contains invalid JSON, or
+// contains a server named "sortie-tools" (name collision).
+func GenerateMCPConfig(params MCPConfigParams) (string, error) {
 	var merged map[string]any
 
 	if params.OperatorMCPConfigPath == "" {
 		merged = map[string]any{
-			"mcpServers": map[string]any{
-				mcpconfig.ToolServerName: entry,
-			},
+			"mcpServers": map[string]any{},
 		}
 	} else {
 		configRaw, err := os.ReadFile(params.OperatorMCPConfigPath)
@@ -159,7 +327,6 @@ func GenerateMCPConfig(params MCPConfigParams) (string, error) {
 			return "", fmt.Errorf("operator MCP config contains reserved server name %q", mcpconfig.ToolServerName)
 		}
 
-		servers[mcpconfig.ToolServerName] = entry
 		parsed["mcpServers"] = servers
 		merged = parsed
 	}
@@ -229,14 +396,36 @@ func registerToolServerNamedStrings(source string, raw any) {
 }
 
 // CollectSortieEnv scans the process environment and returns all
-// variables with the "SORTIE_" prefix as a key-value map. Used to
-// populate [MCPConfigParams].ProcessEnv so the MCP server receives
-// credential and configuration variables needed for $VAR resolution.
+// variables with the "SORTIE_" prefix as a key-value map.
 func CollectSortieEnv() map[string]string {
 	env := make(map[string]string)
 	for _, entry := range os.Environ() {
 		key, value, ok := strings.Cut(entry, "=")
 		if ok && strings.HasPrefix(key, "SORTIE_") {
+			env[key] = value
+		}
+	}
+	return env
+}
+
+// CollectProcessEnv returns the pool [MCPConfigParams.ProcessEnv]
+// draws the tool server's environment from: every variable in the
+// process environment, with the .env file's entries overlaid so a
+// credential the operator keeps there resolves the same $VAR
+// reference it resolves for the orchestrator itself. The pool never
+// reaches a process whole; [BuildToolServerLaunch] copies only the
+// names the tool server needs out of it.
+func CollectProcessEnv() map[string]string {
+	env := make(map[string]string)
+	for _, entry := range os.Environ() {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			env[key] = value
+		}
+	}
+	for _, entry := range config.DotEnvEntries() {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
 			env[key] = value
 		}
 	}

@@ -26,6 +26,27 @@ type Scenario func(args []string, params json.RawMessage) int
 // registering it. Its parameters are an [Output].
 const OutputScenario = "agenttest.output"
 
+// ToolServerScenario names the built-in [Scenario] that stands in for
+// Sortie's HTTP tool server: it announces a loopback listener and
+// then discards its standard input until the relay closes it. It
+// binds nothing: the relay reads only the announcement, and a test
+// that connects to the announced address needs its own server.
+const ToolServerScenario = "agenttest.toolserver"
+
+// ToolServerPort is the loopback port [ToolServerScenario] announces.
+const ToolServerPort = 45678
+
+// ToolServerURL is the endpoint [ToolServerScenario] announces.
+const ToolServerURL = "http://127.0.0.1:45678/mcp"
+
+// runToolServer announces the listener and consumes standard input
+// until it closes.
+func runToolServer(args []string, _ struct{}) int {
+	fmt.Printf("{\"listening\":\"127.0.0.1:%d\"}\n", ToolServerPort)
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	return 0
+}
+
 // Output parameterizes [OutputScenario]: the runtime writes Stdout, then
 // Stderr, and exits with ExitCode, or stays alive until killed when Hang is set.
 // When ReadyFile is non-empty, the runtime creates it before writing anything,
@@ -216,6 +237,9 @@ func runScenario(config []byte, scenarios map[string]Scenario) int {
 	}
 	if cfg.Scenario == MCPRelayScenario {
 		run = Typed(runMCPRelay)
+	}
+	if cfg.Scenario == ToolServerScenario {
+		run = Typed(runToolServer)
 	}
 	if cfg.Scenario == SSHStandInScenario {
 		run = Typed(runSSHStandIn)

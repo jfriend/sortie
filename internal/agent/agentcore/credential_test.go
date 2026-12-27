@@ -402,8 +402,9 @@ func TestVerifyCredential_ForcesVerificationSessionFields(t *testing.T) {
 
 	_, err := VerifyCredential(context.Background(), adapter, CredentialVerification{
 		Session: domain.StartSessionParams{
-			ResumeSessionID: "resume-123",
-			MCPConfigPath:   "/ws/.sortie/mcp.json",
+			ResumeSessionID:  "resume-123",
+			MCPConfigPath:    "/ws/.sortie/mcp.json",
+			ToolServerLaunch: domain.ToolServerLaunch{Command: "/usr/bin/sortie", Env: map[string]string{"SORTIE_TRACKER_API_KEY": "secret"}},
 		},
 	})
 	if err != nil {
@@ -413,6 +414,9 @@ func TestVerifyCredential_ForcesVerificationSessionFields(t *testing.T) {
 	if !got.CredentialVerification || got.ResumeSessionID != "" || got.MCPConfigPath != "" {
 		t.Errorf("StartSessionParams = {CredentialVerification: %v, ResumeSessionID: %q, MCPConfigPath: %q}, want {true, \"\", \"\"}",
 			got.CredentialVerification, got.ResumeSessionID, got.MCPConfigPath)
+	}
+	if got.ToolServerLaunch.Command != "" || len(got.ToolServerLaunch.Env) != 0 {
+		t.Errorf("StartSessionParams.ToolServerLaunch = %+v, want cleared so a verification session starts no tool server", got.ToolServerLaunch)
 	}
 	if stopCtxErr != nil {
 		t.Errorf("StopSession context.Err() = %v, want nil with no StopBound", stopCtxErr)

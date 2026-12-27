@@ -26,23 +26,24 @@ func (f *mcpFakeReporter) Errorf(format string, args ...any) {
 }
 
 const (
-	derivedConfig        = `{"mcpServers":{"sortie-tools":{"alwaysLoad":true,"command":"/usr/bin/sortie","args":["mcp-server"]},"operator-http":{"type":"http","url":"https://ops.example/mcp","headers":{"Authorization":"${SORTIE_MCP_HEADER_1}"}},"operator-stdio":{"command":"/usr/bin/ops","env":{"OPS_TOKEN":"seeded-env-value"}}}}`
-	derivedLiteralHeader = `{"mcpServers":{"sortie-tools":{"command":"/usr/bin/sortie","args":["mcp-server"]},"operator-http":{"type":"http","url":"https://ops.example/mcp","headers":{"Authorization":"Bearer seeded-header-value"}},"operator-stdio":{"command":"/usr/bin/ops","env":{"OPS_TOKEN":"seeded-env-value"}}}}`
-	derivedWithDisabled  = `{"mcpServers":{"sortie-tools":{"command":"/usr/bin/sortie","args":["mcp-server"]},"operator-http":{"type":"http","url":"https://ops.example/mcp","headers":{"Authorization":"${SORTIE_MCP_HEADER_1}"}},"operator-stdio":{"command":"/usr/bin/ops","env":{"OPS_TOKEN":"seeded-env-value"}},"disabled-server":{"command":"/usr/bin/off","enabled":false}}}`
+	derivedConfig        = `{"mcpServers":{"sortie-tools":{"alwaysLoad":true,"type":"http","url":"http://127.0.0.1:45678/mcp","headers":{"Authorization":"Bearer ${SORTIE_TOOL_SERVER_BEARER}"}},"operator-http":{"type":"http","url":"https://ops.example/mcp","headers":{"Authorization":"${SORTIE_MCP_HEADER_1}"}},"operator-stdio":{"command":"/usr/bin/ops","env":{"OPS_TOKEN":"seeded-env-value"}}}}`
+	derivedLiteralHeader = `{"mcpServers":{"sortie-tools":{"type":"http","url":"http://127.0.0.1:45678/mcp","headers":{"Authorization":"Bearer ${SORTIE_TOOL_SERVER_BEARER}"}},"operator-http":{"type":"http","url":"https://ops.example/mcp","headers":{"Authorization":"Bearer seeded-header-value"}},"operator-stdio":{"command":"/usr/bin/ops","env":{"OPS_TOKEN":"seeded-env-value"}}}}`
+	derivedWithDisabled  = `{"mcpServers":{"sortie-tools":{"type":"http","url":"http://127.0.0.1:45678/mcp","headers":{"Authorization":"Bearer ${SORTIE_TOOL_SERVER_BEARER}"}},"operator-http":{"type":"http","url":"https://ops.example/mcp","headers":{"Authorization":"${SORTIE_MCP_HEADER_1}"}},"operator-stdio":{"command":"/usr/bin/ops","env":{"OPS_TOKEN":"seeded-env-value"}},"disabled-server":{"command":"/usr/bin/off","enabled":false}}}`
 
 	headerCarrier = "SORTIE_MCP_HEADER_1=Bearer seeded-header-value"
 	envCarrier    = "OPS_TOKEN=seeded-env-value"
-	acpBody       = `{"servers":[{"name":"sortie-tools","command":"/usr/bin/sortie"},{"name":"operator-http","url":"https://ops.example/mcp","headers":[{"name":"Authorization","value":"Bearer seeded-header-value"}]},{"name":"operator-stdio","command":"/usr/bin/ops","env":[{"name":"OPS_TOKEN","value":"seeded-env-value"}]}]}`
+	bearerCarrier = "SORTIE_TOOL_SERVER_BEARER=seeded-bearer-value"
+	acpBody       = `{"servers":[{"name":"sortie-tools","url":"http://127.0.0.1:45678/mcp","headers":[{"name":"Authorization","value":"Bearer seeded-bearer-value"}]},{"name":"operator-http","url":"https://ops.example/mcp","headers":[{"name":"Authorization","value":"Bearer seeded-header-value"}]},{"name":"operator-stdio","command":"/usr/bin/ops","env":[{"name":"OPS_TOKEN","value":"seeded-env-value"}]}]}`
 )
 
 func codexSurface() MCPLaunchSurface {
 	return MCPLaunchSurface{
 		Args: []string{
-			"-c", `mcp_servers.sortie-tools={command="/usr/bin/sortie", args=["mcp-server"]}`,
+			"-c", `mcp_servers.sortie-tools={url="http://127.0.0.1:45678/mcp", bearer_token_env_var="SORTIE_TOOL_SERVER_BEARER", default_tools_approval_mode="approve"}`,
 			"-c", `mcp_servers.operator-http={url="https://ops.example/mcp", env_http_headers={"Authorization"="SORTIE_MCP_HEADER_1"}}`,
 			"-c", `mcp_servers.operator-stdio={command="/usr/bin/ops", env_vars=["OPS_TOKEN"]}`,
 		},
-		Env: []string{headerCarrier, envCarrier},
+		Env: []string{headerCarrier, envCarrier, bearerCarrier},
 	}
 }
 
@@ -59,7 +60,7 @@ func TestAssertMCPInjection_ServerRules(t *testing.T) {
 	}
 	derived := sibling("derived.json", derivedConfig)
 	derivedArgs := func(file string) MCPLaunchSurface {
-		return MCPLaunchSurface{Args: []string{"--mcp-config", file}, Env: []string{headerCarrier}, File: file}
+		return MCPLaunchSurface{Args: []string{"--mcp-config", file}, Env: []string{headerCarrier, bearerCarrier}, File: file}
 	}
 
 	withCodex := func(edit func(*MCPLaunchSurface)) MCPLaunchSurface {

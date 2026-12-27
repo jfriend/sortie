@@ -361,31 +361,13 @@ func sendEventAndWait(t *testing.T, tc *turnController, event domain.AgentEvent)
 	waittest.Receive(t, tc.reported, "event reported as relayed")
 }
 
-func readMCPEnv(t *testing.T, mcpConfigPath string) map[string]string {
+func sessionParamsFromMCPConfig(t *testing.T, cfg config.ServiceConfig, startParams domain.StartSessionParams) SessionToolParams {
 	t.Helper()
-	raw, err := os.ReadFile(mcpConfigPath)
-	if err != nil {
-		t.Fatalf("ReadFile(%q): %v", mcpConfigPath, err)
+	launch := startParams.ToolServerLaunch
+	if launch.Command == "" {
+		t.Fatal("StartSessionParams carries no in-memory tool server launch")
 	}
-	var parsed struct {
-		McpServers map[string]struct {
-			Env map[string]string `json:"env"`
-		} `json:"mcpServers"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		t.Fatalf("unmarshal %q: %v", mcpConfigPath, err)
-	}
-	entry, ok := parsed.McpServers["sortie-tools"]
-	if !ok {
-		t.Fatalf("mcp.json %q has no sortie-tools entry", mcpConfigPath)
-	}
-	return entry.Env
-}
-
-func sessionParamsFromMCPConfig(t *testing.T, cfg config.ServiceConfig, mcpConfigPath string) SessionToolParams {
-	t.Helper()
-	env := readMCPEnv(t, mcpConfigPath)
-	getenv := func(key string) string { return env[key] }
+	getenv := func(key string) string { return launch.Env[key] }
 	return sessionToolParamsFromEnv(getenv, cfg, nil)
 }
 
@@ -530,7 +512,7 @@ func TestMCPServerNotify_EndToEnd(t *testing.T) {
 	tc := waittest.Receive(t, agent.handles, "StartSession call")
 	waittest.Receive(t, tc.entered, "RunTurn start")
 
-	params := sessionParamsFromMCPConfig(t, cfg, tc.startParams.MCPConfigPath)
+	params := sessionParamsFromMCPConfig(t, cfg, tc.startParams)
 	dispatchID := params.DispatchID
 	if dispatchID == "" {
 		t.Fatal("SORTIE_DISPATCH_ID recorded in mcp.json is empty, want non-empty")
@@ -603,7 +585,7 @@ func TestMCPServerNotify_Continuation(t *testing.T) {
 		t.Fatalf("first dispatch StartSession returned %q, want %q", tc1.sessionID, "S0")
 	}
 
-	params1 := sessionParamsFromMCPConfig(t, cfg, tc1.startParams.MCPConfigPath)
+	params1 := sessionParamsFromMCPConfig(t, cfg, tc1.startParams)
 	dispatch1 := params1.DispatchID
 	if dispatch1 == "" {
 		t.Fatal("first dispatch DispatchID empty, want non-empty")
@@ -628,7 +610,7 @@ func TestMCPServerNotify_Continuation(t *testing.T) {
 		t.Fatalf("continuation StartSession returned %q, want %q (adopts the resume id)", tc2.sessionID, "S0")
 	}
 
-	params2 := sessionParamsFromMCPConfig(t, cfg, tc2.startParams.MCPConfigPath)
+	params2 := sessionParamsFromMCPConfig(t, cfg, tc2.startParams)
 	dispatch2 := params2.DispatchID
 	if dispatch2 == "" {
 		t.Fatal("continuation DispatchID empty, want non-empty")
@@ -668,7 +650,7 @@ func TestMCPServerNotify_NoSessionID(t *testing.T) {
 	tc := waittest.Receive(t, agent.handles, "StartSession call")
 	waittest.Receive(t, tc.entered, "RunTurn start")
 
-	params := sessionParamsFromMCPConfig(t, cfg, tc.startParams.MCPConfigPath)
+	params := sessionParamsFromMCPConfig(t, cfg, tc.startParams)
 	dispatchID := params.DispatchID
 	if dispatchID == "" {
 		t.Fatal("DispatchID empty, want non-empty")
@@ -718,8 +700,8 @@ func TestMCPServerNotify_Concurrent(t *testing.T) {
 	waittest.Receive(t, tcA.entered, "RunTurn start")
 	waittest.Receive(t, tcB.entered, "RunTurn start")
 
-	paramsA := sessionParamsFromMCPConfig(t, cfg, tcA.startParams.MCPConfigPath)
-	paramsB := sessionParamsFromMCPConfig(t, cfg, tcB.startParams.MCPConfigPath)
+	paramsA := sessionParamsFromMCPConfig(t, cfg, tcA.startParams)
+	paramsB := sessionParamsFromMCPConfig(t, cfg, tcB.startParams)
 	if paramsA.DispatchID == "" || paramsB.DispatchID == "" {
 		t.Fatalf("dispatch id empty: A=%q B=%q", paramsA.DispatchID, paramsB.DispatchID)
 	}
@@ -757,25 +739,12 @@ type mcpServerLaunch struct {
 	Env  map[string]string
 }
 
-func parseMCPServerLaunch(mcpConfigPath string) (mcpServerLaunch, error) {
-	raw, err := os.ReadFile(mcpConfigPath)
-	if err != nil {
-		return mcpServerLaunch{}, err
+func parseMCPServerLaunch(params domain.StartSessionParams) (mcpServerLaunch, error) {
+	launch := params.ToolServerLaunch
+	if launch.Command == "" {
+		return mcpServerLaunch{}, fmt.Errorf("StartSessionParams carries no in-memory tool server launch")
 	}
-	var parsed struct {
-		McpServers map[string]struct {
-			Args []string          `json:"args"`
-			Env  map[string]string `json:"env"`
-		} `json:"mcpServers"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return mcpServerLaunch{}, err
-	}
-	entry, ok := parsed.McpServers["sortie-tools"]
-	if !ok {
-		return mcpServerLaunch{}, fmt.Errorf("mcp.json %q has no sortie-tools entry", mcpConfigPath)
-	}
-	return mcpServerLaunch{Args: entry.Args, Env: entry.Env}, nil
+	return mcpServerLaunch{Args: launch.Args, Env: launch.Env}, nil
 }
 
 func workflowPathFromArgs(args []string) (string, error) {
@@ -831,8 +800,8 @@ func parseNotifyToolCallLine(line []byte) (notifyExecResult, error) {
 // the test's, so it reports failure through its error return rather than
 // any *testing.T method; the caller relays that error from the test's own
 // goroutine.
-func runNotifyTurnAsSubprocess(mcpConfigPath string) (pid int, res notifyExecResult, err error) {
-	launch, err := parseMCPServerLaunch(mcpConfigPath)
+func runNotifyTurnAsSubprocess(startParams domain.StartSessionParams) (pid int, res notifyExecResult, err error) {
+	launch, err := parseMCPServerLaunch(startParams)
 	if err != nil {
 		return 0, notifyExecResult{}, err
 	}
@@ -923,7 +892,7 @@ type multiProcessTurnOutcome struct {
 type multiProcessSessionMeta struct {
 	credentialVerification bool
 	capped                 bool
-	mcpConfigPath          string
+	startParams            domain.StartSessionParams
 }
 
 type processPerTurnAgent struct {
@@ -957,7 +926,7 @@ func (a *processPerTurnAgent) StartSession(_ context.Context, params domain.Star
 		return domain.Session{ID: "verify", Internal: &multiProcessSessionMeta{credentialVerification: true}}, nil
 	}
 
-	launch, err := parseMCPServerLaunch(params.MCPConfigPath)
+	launch, err := parseMCPServerLaunch(params)
 	if err != nil {
 		return domain.Session{}, err
 	}
@@ -975,8 +944,8 @@ func (a *processPerTurnAgent) StartSession(_ context.Context, params domain.Star
 	return domain.Session{
 		ID: fmt.Sprintf("multiprocess-session-%d", call),
 		Internal: &multiProcessSessionMeta{
-			capped:        capped,
-			mcpConfigPath: params.MCPConfigPath,
+			capped:      capped,
+			startParams: params,
 		},
 	}, nil
 }
@@ -987,7 +956,7 @@ func (a *processPerTurnAgent) RunTurn(_ context.Context, session domain.Session,
 		return domain.TurnResult{SessionID: session.ID, ExitReason: domain.EventTurnCompleted}, nil
 	}
 
-	pid, res, err := runNotifyTurnAsSubprocess(meta.mcpConfigPath)
+	pid, res, err := runNotifyTurnAsSubprocess(meta.startParams)
 	a.turns <- multiProcessTurnOutcome{pid: pid, res: res, err: err}
 	if err != nil {
 		return domain.TurnResult{SessionID: session.ID, ExitReason: domain.EventTurnFailed}, err

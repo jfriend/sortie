@@ -2485,9 +2485,11 @@ func TestMakeWorkerFn(t *testing.T) {
 		tmpl := mustParseTemplate(t, "do {{ .issue.identifier }}")
 
 		var capturedMCPConfigPath atomic.Value
+		var capturedLaunch atomic.Value
 		agent := &mockAgentAdapter{
 			startSessionFn: func(_ context.Context, params domain.StartSessionParams) (domain.Session, error) {
 				capturedMCPConfigPath.Store(params.MCPConfigPath)
+				capturedLaunch.Store(params.ToolServerLaunch)
 				return domain.Session{ID: "sess-1"}, nil
 			},
 		}
@@ -2525,14 +2527,10 @@ func TestMakeWorkerFn(t *testing.T) {
 		}
 
 		workspacePath := filepath.Dir(filepath.Dir(mcpConfigPath))
-		entry := sortieEntry(t, readMCPConfig(t, workspacePath))
-		env, ok := entry["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-		got, _ := env["SORTIE_DISPATCH_ID"].(string)
-		if got != "dispatch-mkw-123" {
-			t.Errorf("env[%q] = %q, want %q (WorkerDeps.DispatchID from dispatchIDFromContext)", "SORTIE_DISPATCH_ID", got, "dispatch-mkw-123")
+		assertNoToolServerEntry(t, workspacePath)
+		launch, _ := capturedLaunch.Load().(domain.ToolServerLaunch)
+		if got := launch.Env["SORTIE_DISPATCH_ID"]; got != "dispatch-mkw-123" {
+			t.Errorf("launch env[%q] = %q, want %q (WorkerDeps.DispatchID from dispatchIDFromContext)", "SORTIE_DISPATCH_ID", got, "dispatch-mkw-123")
 		}
 	})
 }

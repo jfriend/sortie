@@ -84,7 +84,8 @@ func startSessionRecordingLaunch(t *testing.T) (mcpConfigPath string, launch rec
 		AgentConfig: domain.AgentConfig{
 			Command: agenttest.FakeRuntime(t, dir, "codex", scenarioRecordLaunch, recordLaunchParams{LaunchPath: launchPath, FramesPath: filepath.Join(dir, "frames.jsonl")}),
 		},
-		MCPConfigPath: mcpConfigPath,
+		MCPConfigPath:    mcpConfigPath,
+		ToolServerLaunch: agenttest.SeededToolServerLaunch(t),
 	})
 	if err != nil {
 		t.Fatalf("StartSession() error = %v, want nil", err)

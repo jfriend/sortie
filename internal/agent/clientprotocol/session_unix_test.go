@@ -195,7 +195,7 @@ func TestStartSessionLocalRelayDelivery(t *testing.T) {
 		wantHTTP      bool
 	}{
 		{name: "runtime advertising http gets the loopback relay", advertiseHTTP: true, wantHTTP: true},
-		{name: "runtime without http gets the stdio entry", advertiseHTTP: false, wantHTTP: false},
+		{name: "runtime without http gets no sortie-tools entry", advertiseHTTP: false, wantHTTP: false},
 	}
 
 	for _, tt := range tests {
@@ -227,16 +227,20 @@ func TestStartSessionLocalRelayDelivery(t *testing.T) {
 
 			entries := sortieToolsEntries(t, capturePath)
 
+			if !tt.wantHTTP {
+				// The tool server is delivered over loopback HTTP
+				// only: a runtime that advertises no HTTP support
+				// receives no sortie-tools entry at all, never the
+				// stdio launch.
+				if len(entries) != 0 {
+					t.Fatalf("session/new carries %d sortie-tools entries, want none without HTTP support", len(entries))
+				}
+				return
+			}
 			if len(entries) != 1 {
 				t.Fatalf("session/new carries %d sortie-tools entries, want 1", len(entries))
 			}
 			entry := entries[0]
-			if !tt.wantHTTP {
-				if entry.Stdio == nil {
-					t.Errorf("sortie-tools entry = %+v, want the stdio entry", entry)
-				}
-				return
-			}
 			if entry.Stdio != nil {
 				t.Fatalf("session/new carries the stdio sortie-tools entry %+v, want only the http entry", entry.Stdio)
 			}

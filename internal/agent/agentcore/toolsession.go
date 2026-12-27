@@ -73,7 +73,7 @@ func ResolveToolDelivery(ctx context.Context, params domain.StartSessionParams, 
 		logger:      logger,
 		dialect:     dialect,
 		remote:      target.RemoteCommand != "",
-		configured:  params.MCPConfigPath != "",
+		configured:  params.MCPConfigPath != "" || params.ToolServerLaunch.Command != "",
 		stopGrace:   procutil.StopGrace(params.AgentConfig.StopGraceMS),
 		readTimeout: ReadTimeout(params.AgentConfig),
 	}
@@ -81,22 +81,44 @@ func ResolveToolDelivery(ctx context.Context, params domain.StartSessionParams, 
 		return session, nil
 	}
 
-	loaded, err := mcpconfig.Load(params.MCPConfigPath)
-	if err != nil {
-		return nil, &domain.AgentError{
-			Kind:    domain.ErrResponseError,
-			Message: fmt.Sprintf("parse MCP config: %v", err),
-			Err:     err,
+	var loaded mcpconfig.Config
+	if params.MCPConfigPath != "" {
+		var err error
+		loaded, err = mcpconfig.Load(params.MCPConfigPath)
+		if err != nil {
+			return nil, &domain.AgentError{
+				Kind:    domain.ErrResponseError,
+				Message: fmt.Sprintf("parse MCP config: %v", err),
+				Err:     err,
+			}
 		}
 	}
 	if !params.CredentialVerification {
-		session.launch, session.hasLaunch = loaded.ToolServer()
+		// The in-memory launch wins: the generated file carries no
+		// sortie-tools entry, so a launch found there is only the
+		// legacy shape hand-seeded configurations still declare.
+		if params.ToolServerLaunch.Command != "" {
+			session.launch = mcpconfig.StdioLaunch{
+				Command: params.ToolServerLaunch.Command,
+				Args:    params.ToolServerLaunch.Args,
+				Env:     params.ToolServerLaunch.Env,
+			}
+			session.hasLaunch = true
+		} else {
+			session.launch, session.hasLaunch = loaded.ToolServer()
+		}
 	}
 
+	// A credential-verification session carries no tool server: the
+	// launch above was not taken and no relay starts.
+	session.config = loaded
 	switch {
-	case !session.remote:
-		session.config = loaded
-	case session.hasLaunch:
+	case !session.remote && session.hasLaunch:
+		// A local session reaches the tool server over loopback HTTP
+		// exactly as a remote one reaches it through the forward, so
+		// its stdio entry is never delivered to the runtime.
+		session.startLocal(ctx)
+	case session.remote && session.hasLaunch:
 		session.startRemote(ctx, loaded)
 	}
 
@@ -113,13 +135,21 @@ func ResolveToolDelivery(ctx context.Context, params domain.StartSessionParams, 
 		}
 	}
 
-	if relay := session.currentRelay(); relay != nil && relay.HostPort() != 0 {
+	if relay := session.currentRelay(); session.remote && relay != nil && relay.HostPort() != 0 {
 		if agentErr := session.probe(ctx, target); agentErr != nil {
 			session.Close() //nolint:errcheck,gosec // best-effort; the session start fails anyway
 			return nil, agentErr
 		}
 	}
 	return session, nil
+}
+
+// startLocal starts the loopback relay a local session's runtime
+// reaches Sortie's tool server through, and drops the session's own
+// stdio entry from what renders: the runtime receives the HTTP
+// endpoint, never the launch.
+func (s *ToolSession) startLocal(ctx context.Context) {
+	s.ServeLocal(ctx)
 }
 
 // startRemote delivers operator HTTP servers only when the relay announced
@@ -259,10 +289,17 @@ func (s *ToolSession) Delivery(o sshutil.ForwardOutcome) mcpconfig.Delivery {
 	return delivery
 }
 
-// LocalEnv returns the header-value environment entries for a locally
-// launched runtime.
+// LocalEnv returns the environment entries a locally launched
+// runtime needs beyond its own: one entry per operator header value,
+// and the tool-server bearer under [mcpconfig.BearerEnv] while the
+// local relay's endpoint is usable, so a rendered declaration can
+// name the bearer by reference instead of holding it.
 func (s *ToolSession) LocalEnv() []string {
-	return s.currentConfig().HeaderEnv()
+	env := s.currentConfig().HeaderEnv()
+	if endpoint := s.usableEndpoint(sshutil.ForwardOutcome{}); endpoint != nil {
+		env = append(env, mcpconfig.BearerEnv+"="+endpoint.Bearer)
+	}
+	return env
 }
 
 // Forward returns the reverse forward a remote launch requests, or nil on a
@@ -309,9 +346,12 @@ func (s *ToolSession) renderLate(place PlaceFunc, outcome sshutil.ForwardOutcome
 	return late
 }
 
-// ServeLocal starts the relay for a local session whose runtime advertised
-// HTTP tool-server support and reports whether its loopback endpoint is
-// usable. From the first call on, the session's own stdio entry is no longer
+// ServeLocal starts the relay for a local session and reports whether
+// its loopback endpoint is usable. [ResolveToolDelivery] calls it for
+// every local launch, so by the time an adapter sees the session the
+// relay is already started; a kind that learns HTTP support late
+// (agent-client-protocol) calls it again to read the verdict. From
+// the first call on, the session's own stdio entry is no longer
 // delivered.
 func (s *ToolSession) ServeLocal(ctx context.Context) bool {
 	if s.remote || !s.hasLaunch {
