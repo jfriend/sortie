@@ -42,18 +42,32 @@ func readMCPConfig(t *testing.T, workspacePath string) map[string]any {
 	return m
 }
 
-// sortieEntry extracts the "sortie-tools" entry from a parsed mcp.json.
-func sortieEntry(t *testing.T, m map[string]any) map[string]any {
+// mcpServers extracts the mcpServers object from a parsed mcp.json.
+func mcpServers(t *testing.T, m map[string]any) map[string]any {
 	t.Helper()
 	servers, ok := m["mcpServers"].(map[string]any)
 	if !ok {
 		t.Fatalf("mcpServers is not an object: %v", m["mcpServers"])
 	}
-	entry, ok := servers["sortie-tools"].(map[string]any)
-	if !ok {
-		t.Fatalf("sortie-tools entry is not an object: %v", servers["sortie-tools"])
+	return servers
+}
+
+// assertNoToolServerEntry fails t when the workspace file holds a
+// sortie-tools entry or any of the given secret values.
+func assertNoToolServerEntry(t *testing.T, workspacePath string, secrets ...string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(workspacePath, ".sortie", "mcp.json"))
+	if err != nil {
+		t.Fatalf("ReadFile(mcp.json): %v", err)
 	}
-	return entry
+	if strings.Contains(string(data), "sortie-tools") {
+		t.Errorf("mcp.json holds a sortie-tools entry: %s", data)
+	}
+	for _, secret := range secrets {
+		if secret != "" && strings.Contains(string(data), secret) {
+			t.Errorf("mcp.json leaks a secret value %q: %s", secret, data)
+		}
+	}
 }
 
 func TestGenerateMCPConfig(t *testing.T) {
@@ -72,80 +86,33 @@ func TestGenerateMCPConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("sortie_tools_entry_type_and_command", func(t *testing.T) {
+	t.Run("no_sortie_tools_entry_without_operator_config", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		_, err := GenerateMCPConfig(mcpParams(dir))
-		if err != nil {
+		if _, err := GenerateMCPConfig(mcpParams(dir)); err != nil {
 			t.Fatalf("GenerateMCPConfig: %v", err)
 		}
-
-		entry := sortieEntry(t, readMCPConfig(t, dir))
-
-		if entry["type"] != "stdio" {
-			t.Errorf("type = %q, want %q", entry["type"], "stdio")
-		}
-		if entry["command"] != "/usr/local/bin/sortie" {
-			t.Errorf("command = %q, want %q", entry["command"], "/usr/local/bin/sortie")
+		if got := mcpServers(t, readMCPConfig(t, dir)); len(got) != 0 {
+			t.Errorf("mcpServers = %v, want empty: the tool server launch travels in memory, never in the file", got)
 		}
 	})
 
-	t.Run("sortie_tools_entry_args", func(t *testing.T) {
+	t.Run("no_orchestrator_secrets_in_written_file", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		p := mcpParams(dir)
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
+		secrets := []string{"admin-grant-secret", "webhook-hmac-secret", "tracker-key-secret"}
+		p.ProcessEnv = map[string]string{
+			"SORTIE_ADMIN_GRANT_TOKENS": secrets[0],
+			"SORTIE_WEBHOOK_SECRET":     secrets[1],
+			"SORTIE_TRACKER_API_KEY":    secrets[2],
+			"SORTIE_ISSUE_ID":           "stale-id",
+		}
+		if _, err := GenerateMCPConfig(p); err != nil {
 			t.Fatalf("GenerateMCPConfig: %v", err)
 		}
-
-		entry := sortieEntry(t, readMCPConfig(t, dir))
-		rawArgs, ok := entry["args"].([]any)
-		if !ok {
-			t.Fatalf("args is not an array: %v", entry["args"])
-		}
-		wantArgs := []string{"mcp-server", "--workflow", p.WorkflowPath}
-		if len(rawArgs) != len(wantArgs) {
-			t.Fatalf("args length = %d, want %d: %v", len(rawArgs), len(wantArgs), rawArgs)
-		}
-		for i, w := range wantArgs {
-			if rawArgs[i] != w {
-				t.Errorf("args[%d] = %q, want %q", i, rawArgs[i], w)
-			}
-		}
-	})
-
-	t.Run("sortie_tools_entry_env_vars", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		entry := sortieEntry(t, readMCPConfig(t, dir))
-		env, ok := entry["env"].(map[string]any)
-		if !ok {
-			t.Fatalf("env is not an object: %v", entry["env"])
-		}
-
-		checks := map[string]string{
-			"SORTIE_ISSUE_ID":           p.IssueID,
-			"SORTIE_ISSUE_IDENTIFIER":   p.Identifier,
-			"SORTIE_WORKSPACE":          p.WorkspacePath,
-			"SORTIE_DB_PATH":            p.DBPath,
-			"SORTIE_DISPATCH_ID":        p.DispatchID,
-			"SORTIE_SESSION_AGENT_KIND": p.AgentKind,
-		}
-		for k, want := range checks {
-			if got, ok := env[k].(string); !ok || got != want {
-				t.Errorf("env[%q] = %q, want %q", k, env[k], want)
-			}
-		}
-		if len(env) != 6 {
-			t.Errorf("env key count = %d, want 6: %v", len(env), env)
-		}
+		assertNoToolServerEntry(t, dir, secrets...)
+		assertNoToolServerEntry(t, dir, "stale-id")
 	})
 
 	t.Run("file_created_at_expected_path", func(t *testing.T) {
@@ -178,7 +145,6 @@ func TestGenerateMCPConfig(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 
-		// Write operator config with a separate server entry.
 		operatorConfig := map[string]any{
 			"mcpServers": map[string]any{
 				"operator-service": map[string]any{
@@ -201,18 +167,12 @@ func TestGenerateMCPConfig(t *testing.T) {
 			t.Fatalf("GenerateMCPConfig: %v", err)
 		}
 
-		merged := readMCPConfig(t, dir)
-		servers, ok := merged["mcpServers"].(map[string]any)
-		if !ok {
-			t.Fatalf("mcpServers is not an object: %v", merged["mcpServers"])
-		}
-
-		// Both entries must be present.
-		if _, ok := servers["sortie-tools"]; !ok {
-			t.Error("sortie-tools missing from merged config")
-		}
+		servers := mcpServers(t, readMCPConfig(t, dir))
 		if _, ok := servers["operator-service"]; !ok {
 			t.Error("operator-service missing from merged config")
+		}
+		if _, ok := servers["sortie-tools"]; ok {
+			t.Error("sortie-tools present in merged config, want it only in the in-memory launch")
 		}
 	})
 
@@ -220,7 +180,6 @@ func TestGenerateMCPConfig(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 
-		// Operator config has no mcpServers key.
 		operatorPath := filepath.Join(dir, "op.json")
 		if err := os.WriteFile(operatorPath, []byte(`{"otherKey":"value"}`), 0o644); err != nil {
 			t.Fatalf("WriteFile: %v", err)
@@ -235,9 +194,9 @@ func TestGenerateMCPConfig(t *testing.T) {
 		}
 
 		merged := readMCPConfig(t, dir)
-		// sortie-tools must be present.
-		sortieEntry(t, merged)
-		// Original key preserved.
+		if got := mcpServers(t, merged); len(got) != 0 {
+			t.Errorf("mcpServers = %v, want empty", got)
+		}
 		if merged["otherKey"] != "value" {
 			t.Errorf("otherKey = %q, want %q", merged["otherKey"], "value")
 		}
@@ -255,9 +214,8 @@ func TestGenerateMCPConfig(t *testing.T) {
 		operatorPath := filepath.Join(dir, "op.json")
 		data, _ := json.Marshal(operatorConfig)
 		if err := os.WriteFile(operatorPath, data, 0o644); err != nil {
-			t.Fatalf("WriteFile: %v", err)
+			t.Fatalf("WriteFile(operator config): %v", err)
 		}
-
 		p := mcpParams(dir)
 		p.OperatorMCPConfigPath = operatorPath
 
@@ -276,7 +234,7 @@ func TestGenerateMCPConfig(t *testing.T) {
 
 		_, err := GenerateMCPConfig(p)
 		if err == nil {
-			t.Fatal("GenerateMCPConfig() = nil, want error for unreadable operator config")
+			t.Fatal("GenerateMCPConfig() = nil, want error when operator config is unreadable")
 		}
 	})
 
@@ -288,13 +246,12 @@ func TestGenerateMCPConfig(t *testing.T) {
 		if err := os.WriteFile(operatorPath, []byte(`{invalid`), 0o644); err != nil {
 			t.Fatalf("WriteFile: %v", err)
 		}
-
 		p := mcpParams(dir)
 		p.OperatorMCPConfigPath = operatorPath
 
 		_, err := GenerateMCPConfig(p)
 		if err == nil {
-			t.Fatal("GenerateMCPConfig() = nil, want error for invalid operator JSON")
+			t.Fatal("GenerateMCPConfig() = nil, want error when operator config is invalid JSON")
 		}
 	})
 
@@ -306,134 +263,12 @@ func TestGenerateMCPConfig(t *testing.T) {
 		if err := os.WriteFile(operatorPath, []byte(`{"mcpServers":"not-an-object"}`), 0o644); err != nil {
 			t.Fatalf("WriteFile: %v", err)
 		}
-
 		p := mcpParams(dir)
 		p.OperatorMCPConfigPath = operatorPath
 
 		_, err := GenerateMCPConfig(p)
 		if err == nil {
 			t.Fatal("GenerateMCPConfig() = nil, want error when mcpServers is not an object")
-		}
-	})
-
-	t.Run("process_env_propagated_to_env_block", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.ProcessEnv = map[string]string{
-			"SORTIE_TRACKER_API_KEY": "secret-key",
-			"SORTIE_ENV_FILE":        "/opt/secret.env",
-		}
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-
-		if got, _ := env["SORTIE_TRACKER_API_KEY"].(string); got != "secret-key" {
-			t.Errorf("SORTIE_TRACKER_API_KEY = %q, want %q", got, "secret-key")
-		}
-		if got, _ := env["SORTIE_ENV_FILE"].(string); got != "/opt/secret.env" {
-			t.Errorf("SORTIE_ENV_FILE = %q, want %q", got, "/opt/secret.env")
-		}
-
-		for k, want := range map[string]string{
-			"SORTIE_ISSUE_ID":           p.IssueID,
-			"SORTIE_ISSUE_IDENTIFIER":   p.Identifier,
-			"SORTIE_WORKSPACE":          p.WorkspacePath,
-			"SORTIE_DB_PATH":            p.DBPath,
-			"SORTIE_DISPATCH_ID":        p.DispatchID,
-			"SORTIE_SESSION_AGENT_KIND": p.AgentKind,
-		} {
-			if got, _ := env[k].(string); got != want {
-				t.Errorf("env[%q] = %q, want %q", k, got, want)
-			}
-		}
-
-		if len(env) != 8 {
-			t.Errorf("env key count = %d, want 8: %v", len(env), env)
-		}
-	})
-
-	t.Run("session_vars_override_process_env", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.ProcessEnv = map[string]string{
-			"SORTIE_ISSUE_ID":      "stale-id",
-			"SORTIE_TRACKER_TOKEN": "unrelated-value",
-			"SORTIE_DISPATCH_ID":   "stale-dispatch",
-		}
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-
-		if got, _ := env["SORTIE_ISSUE_ID"].(string); got != p.IssueID {
-			t.Errorf("SORTIE_ISSUE_ID = %q, want %q (per-session wins)", got, p.IssueID)
-		}
-		if got, _ := env["SORTIE_DISPATCH_ID"].(string); got != p.DispatchID {
-			t.Errorf("SORTIE_DISPATCH_ID = %q, want %q (per-session wins, even when empty)", got, p.DispatchID)
-		}
-		if got, _ := env["SORTIE_TRACKER_TOKEN"].(string); got != "unrelated-value" {
-			t.Errorf("SORTIE_TRACKER_TOKEN = %q, want %q (untouched pass-through)", got, "unrelated-value")
-		}
-
-		if len(env) != 7 {
-			t.Errorf("env key count = %d, want 7: %v", len(env), env)
-		}
-	})
-
-	t.Run("no_session_id_key_written", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-
-		_, err := GenerateMCPConfig(mcpParams(dir))
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-		if _, present := env["SORTIE_SESSION_ID"]; present {
-			t.Errorf("env[%q] present = %v, want absent", "SORTIE_SESSION_ID", env["SORTIE_SESSION_ID"])
-		}
-	})
-
-	t.Run("stale_session_id_in_process_env_is_dropped", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.ProcessEnv = map[string]string{
-			"SORTIE_SESSION_ID":      "stale-session-from-process",
-			"SORTIE_TRACKER_API_KEY": "kept",
-		}
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-		if _, present := env["SORTIE_SESSION_ID"]; present {
-			t.Errorf("env[%q] present = %v, want absent; a process-environment value must not be published as this dispatch's session identity", "SORTIE_SESSION_ID", env["SORTIE_SESSION_ID"])
-		}
-		if got, _ := env["SORTIE_TRACKER_API_KEY"].(string); got != "kept" {
-			t.Errorf("env[%q] = %q, want %q; unrelated process variables must still be copied", "SORTIE_TRACKER_API_KEY", got, "kept")
 		}
 	})
 
@@ -452,7 +287,7 @@ func TestGenerateMCPConfig(t *testing.T) {
 			t.Fatalf(".sortie/.gitignore not found: %v", err)
 		}
 		if got := string(data); got != "*\n" {
-			t.Errorf(".sortie/.gitignore content = %q, want %q", got, "*\n")
+			t.Errorf(".gitignore content = %q, want %q", got, "*\n")
 		}
 	})
 
@@ -480,7 +315,6 @@ func TestGenerateMCPConfig(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 
-		// Place a directory at the gitignore path so os.WriteFile fails.
 		blockPath := filepath.Join(dir, ".sortie", ".gitignore")
 		if err := os.MkdirAll(blockPath, 0o750); err != nil {
 			t.Fatalf("MkdirAll (blocker): %v", err)
@@ -496,26 +330,295 @@ func TestGenerateMCPConfig(t *testing.T) {
 	})
 }
 
-func TestGenerateMCPConfig_RegistersToolServerCredentials(t *testing.T) {
+// writeWorkflowFixture writes a WORKFLOW.md whose tracker,
+// notifications, questions, and tracker-kind extension sections
+// reference distinct variables, and whose agent section references
+// one the tool server must not receive.
+func writeWorkflowFixture(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "WORKFLOW.md")
+	content := `---
+tracker:
+  kind: github
+  api_key: $TRACKER_PAT_CUSTOM
+  endpoint: ${TRACKER_ENDPOINT_CUSTOM}
+notifications:
+  - kind: webhook
+    config:
+      url: $HOOK_URL
+questions:
+  enabled: true
+  label: $Q_LABEL
+github:
+  token: $GH_EXTENSION_TOKEN
+agent:
+  kind: $AGENT_ONLY_TOKEN
+  command: $AGENT_COMMAND_TOKEN
+---
+prompt
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile(WORKFLOW.md): %v", err)
+	}
+	return path
+}
+
+// writeWorkflowContent writes a WORKFLOW.md with exactly the given
+// content and returns its path.
+func writeWorkflowContent(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "WORKFLOW.md")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile(WORKFLOW.md): %v", err)
+	}
+	return path
+}
+
+func TestBuildToolServerLaunch(t *testing.T) {
 	t.Parallel()
 
-	t.Run("no operator config: sortie-tools env registered", func(t *testing.T) {
+	t.Run("command_and_args", func(t *testing.T) {
 		t.Parallel()
-		dir := t.TempDir()
-
-		envValue := mcpconfigSecret(t)
-
-		p := mcpParams(dir)
-		p.ProcessEnv = map[string]string{"SORTIE_TEST_TOKEN": envValue}
-
-		if _, err := GenerateMCPConfig(p); err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
+		p := mcpParams(t.TempDir())
+		launch := BuildToolServerLaunch(p)
+		if launch.Command != p.BinaryPath {
+			t.Errorf("Command = %q, want %q", launch.Command, p.BinaryPath)
 		}
-
-		if got := redact.Mask(envValue); got == envValue {
-			t.Errorf("env value under a secret-named key stayed unmasked: %q", got)
+		want := []string{"mcp-server", "--workflow", p.WorkflowPath}
+		if len(launch.Args) != len(want) {
+			t.Fatalf("Args = %v, want %v", launch.Args, want)
+		}
+		for i := range want {
+			if launch.Args[i] != want[i] {
+				t.Errorf("Args[%d] = %q, want %q", i, launch.Args[i], want[i])
+			}
 		}
 	})
+
+	t.Run("session_variables", func(t *testing.T) {
+		t.Parallel()
+		p := mcpParams(t.TempDir())
+		p.DispatchID = "dispatch-abc"
+		p.AgentKind = "codex"
+		attempt := 2
+		p.Attempt = &attempt
+		launch := BuildToolServerLaunch(p)
+
+		checks := map[string]string{
+			"SORTIE_ISSUE_ID":           p.IssueID,
+			"SORTIE_ISSUE_IDENTIFIER":   p.Identifier,
+			"SORTIE_WORKSPACE":          p.WorkspacePath,
+			"SORTIE_DB_PATH":            p.DBPath,
+			"SORTIE_DISPATCH_ID":        "dispatch-abc",
+			"SORTIE_SESSION_AGENT_KIND": "codex",
+			"SORTIE_ATTEMPT":            "2",
+		}
+		for name, want := range checks {
+			if got := launch.Env[name]; got != want {
+				t.Errorf("Env[%q] = %q, want %q", name, got, want)
+			}
+		}
+	})
+
+	t.Run("attempt_absent_when_nil", func(t *testing.T) {
+		t.Parallel()
+		launch := BuildToolServerLaunch(mcpParams(t.TempDir()))
+		if _, present := launch.Env["SORTIE_ATTEMPT"]; present {
+			t.Errorf("Env holds SORTIE_ATTEMPT = %q, want absent when Attempt is nil", launch.Env["SORTIE_ATTEMPT"])
+		}
+	})
+
+	t.Run("least_privilege_environment", func(t *testing.T) {
+		t.Parallel()
+		p := mcpParams(t.TempDir())
+		p.WorkflowPath = writeWorkflowFixture(t)
+		p.ProcessEnv = map[string]string{
+			// Referenced by the sections the tool server reads.
+			"TRACKER_PAT_CUSTOM":      "tracker-pat",
+			"TRACKER_ENDPOINT_CUSTOM": "https://tracker.example",
+			"HOOK_URL":                "https://hook.example/secret-path",
+			"Q_LABEL":                 "needs-answer",
+			"GH_EXTENSION_TOKEN":      "extension-token",
+			// Referenced only by the agent section, which the tool
+			// server does not read.
+			"AGENT_ONLY_TOKEN":    "agent-token",
+			"AGENT_COMMAND_TOKEN": "agent-command",
+			// Curated env overrides for the sections it does read.
+			"SORTIE_TRACKER_API_KEY":  "override-key",
+			"SORTIE_AGENT_MAX_TOKENS": "12345",
+			// Unrelated orchestrator secrets: never copied.
+			"SORTIE_ADMIN_GRANT_TOKENS": "admin-secret",
+			"SORTIE_WEBHOOK_SECRET":     "hmac-secret",
+			"SORTIE_TRACKER_TOKEN":      "unreferenced-token",
+			"SORTIE_SESSION_ID":         "stale-session",
+			"SORTIE_TOOL_SERVER_BEARER": "stale-bearer",
+			"UNRELATED_SECRET":          "unrelated",
+			// Runtime variables.
+			"PATH":   "/usr/bin:/bin",
+			"HOME":   "/home/op",
+			"TMPDIR": "/tmp",
+		}
+		launch := BuildToolServerLaunch(p)
+
+		included := map[string]string{
+			"TRACKER_PAT_CUSTOM":      "tracker-pat",
+			"TRACKER_ENDPOINT_CUSTOM": "https://tracker.example",
+			"HOOK_URL":                "https://hook.example/secret-path",
+			"Q_LABEL":                 "needs-answer",
+			"GH_EXTENSION_TOKEN":      "extension-token",
+			"SORTIE_TRACKER_API_KEY":  "override-key",
+			"SORTIE_AGENT_MAX_TOKENS": "12345",
+			"PATH":                    "/usr/bin:/bin",
+			"HOME":                    "/home/op",
+			"TMPDIR":                  "/tmp",
+		}
+		for name, want := range included {
+			if got := launch.Env[name]; got != want {
+				t.Errorf("Env[%q] = %q, want %q", name, got, want)
+			}
+		}
+
+		excluded := []string{
+			"AGENT_ONLY_TOKEN", "AGENT_COMMAND_TOKEN",
+			"SORTIE_ADMIN_GRANT_TOKENS", "SORTIE_WEBHOOK_SECRET",
+			"SORTIE_TRACKER_TOKEN", "SORTIE_SESSION_ID",
+			"SORTIE_TOOL_SERVER_BEARER", "UNRELATED_SECRET",
+		}
+		for _, name := range excluded {
+			if _, present := launch.Env[name]; present {
+				t.Errorf("Env[%q] = %q, want absent (least privilege)", name, launch.Env[name])
+			}
+		}
+	})
+
+	t.Run("tracker_kind_override_selects_extension_section", func(t *testing.T) {
+		t.Parallel()
+		// SORTIE_TRACKER_KIND replaces tracker.kind before the tool
+		// server merges adapter extensions, so the referenced-$VAR
+		// scan must follow the override, not the literal in the file.
+		p := mcpParams(t.TempDir())
+		p.WorkflowPath = writeWorkflowContent(t, `---
+tracker:
+  kind: file
+file:
+  token: $FILE_TOKEN
+github:
+  token: $EXT_TOKEN
+---
+prompt
+`)
+		p.ProcessEnv = map[string]string{
+			"SORTIE_TRACKER_KIND": "github",
+			"EXT_TOKEN":           "extension-secret",
+			"FILE_TOKEN":          "file-secret",
+		}
+		launch := BuildToolServerLaunch(p)
+		if got := launch.Env["EXT_TOKEN"]; got != "extension-secret" {
+			t.Errorf("Env[EXT_TOKEN] = %q, want the github extension section's token (SORTIE_TRACKER_KIND=github)", got)
+		}
+		if got := launch.Env["SORTIE_TRACKER_KIND"]; got != "github" {
+			t.Errorf("Env[SORTIE_TRACKER_KIND] = %q, want %q", got, "github")
+		}
+		if _, present := launch.Env["FILE_TOKEN"]; present {
+			t.Errorf("Env[FILE_TOKEN] = %q, want absent: the override names github, so the file section is never read", launch.Env["FILE_TOKEN"])
+		}
+	})
+
+	t.Run("tracker_kind_var_reference_selects_extension_section", func(t *testing.T) {
+		t.Parallel()
+		p := mcpParams(t.TempDir())
+		p.WorkflowPath = writeWorkflowContent(t, `---
+tracker:
+  kind: $TRACKER_KIND_VAR
+jira:
+  api_token: $JIRA_EXT_TOKEN
+---
+prompt
+`)
+		p.ProcessEnv = map[string]string{
+			"TRACKER_KIND_VAR": "jira",
+			"JIRA_EXT_TOKEN":   "jira-secret",
+		}
+		launch := BuildToolServerLaunch(p)
+		if got := launch.Env["JIRA_EXT_TOKEN"]; got != "jira-secret" {
+			t.Errorf("Env[JIRA_EXT_TOKEN] = %q, want the jira extension section's token (tracker.kind=$TRACKER_KIND_VAR=jira)", got)
+		}
+		if got := launch.Env["TRACKER_KIND_VAR"]; got != "jira" {
+			t.Errorf("Env[TRACKER_KIND_VAR] = %q, want %q: the tracker section itself is scanned", got, "jira")
+		}
+	})
+
+	t.Run("tracker_kind_override_naming_core_section_pulls_no_secrets", func(t *testing.T) {
+		t.Parallel()
+		for _, hostile := range []string{"agent", "hooks"} {
+			p := mcpParams(t.TempDir())
+			p.WorkflowPath = writeWorkflowContent(t, `---
+tracker:
+  kind: file
+agent:
+  command: $AGENT_SECRET
+hooks:
+  url: $HOOK_SECRET
+---
+prompt
+`)
+			p.ProcessEnv = map[string]string{
+				"SORTIE_TRACKER_KIND": hostile,
+				"AGENT_SECRET":        "agent-secret",
+				"HOOK_SECRET":         "hook-secret",
+			}
+			launch := BuildToolServerLaunch(p)
+			for _, name := range []string{"AGENT_SECRET", "HOOK_SECRET"} {
+				if _, present := launch.Env[name]; present {
+					t.Errorf("SORTIE_TRACKER_KIND=%s: Env[%q] = %q, want absent: a core section is never scanned as a tracker extension", hostile, name, launch.Env[name])
+				}
+			}
+		}
+	})
+
+	t.Run("session_variables_override_pool", func(t *testing.T) {
+		t.Parallel()
+		p := mcpParams(t.TempDir())
+		p.ProcessEnv = map[string]string{
+			"SORTIE_ISSUE_ID":    "stale-id",
+			"SORTIE_DISPATCH_ID": "stale-dispatch",
+		}
+		launch := BuildToolServerLaunch(p)
+		if got := launch.Env["SORTIE_ISSUE_ID"]; got != p.IssueID {
+			t.Errorf("Env[SORTIE_ISSUE_ID] = %q, want %q (per-session wins)", got, p.IssueID)
+		}
+		if got := launch.Env["SORTIE_DISPATCH_ID"]; got != p.DispatchID {
+			t.Errorf("Env[SORTIE_DISPATCH_ID] = %q, want %q (per-session wins, even when empty)", got, p.DispatchID)
+		}
+	})
+
+	t.Run("unreadable_workflow_still_builds_session_environment", func(t *testing.T) {
+		t.Parallel()
+		p := mcpParams(t.TempDir())
+		p.ProcessEnv = map[string]string{"SORTIE_ADMIN_GRANT_TOKENS": "admin-secret"}
+		launch := BuildToolServerLaunch(p)
+		if launch.Env["SORTIE_ISSUE_ID"] != p.IssueID {
+			t.Errorf("Env[SORTIE_ISSUE_ID] = %q, want %q", launch.Env["SORTIE_ISSUE_ID"], p.IssueID)
+		}
+		if _, present := launch.Env["SORTIE_ADMIN_GRANT_TOKENS"]; present {
+			t.Error("Env holds SORTIE_ADMIN_GRANT_TOKENS, want absent")
+		}
+	})
+
+	t.Run("launch_credentials_registered_for_redaction", func(t *testing.T) {
+		t.Parallel()
+		p := mcpParams(t.TempDir())
+		secret := mcpconfigSecret(t)
+		p.ProcessEnv = map[string]string{"SORTIE_TRACKER_API_KEY": secret}
+		_ = BuildToolServerLaunch(p)
+		if got := redact.Mask(secret); got == secret {
+			t.Errorf("launch credential stayed unmasked: %q", got)
+		}
+	})
+}
+
+func TestGenerateMCPConfig_RegistersToolServerCredentials(t *testing.T) {
+	t.Parallel()
 
 	t.Run("operator config: env, headers, and url userinfo registered from every server", func(t *testing.T) {
 		t.Parallel()
@@ -546,7 +649,7 @@ func TestGenerateMCPConfig_RegistersToolServerCredentials(t *testing.T) {
 		operatorPath := filepath.Join(dir, "operator-mcp.json")
 		data, _ := json.Marshal(operatorConfig)
 		if err := os.WriteFile(operatorPath, data, 0o644); err != nil {
-			t.Fatalf("WriteFile operator config: %v", err)
+			t.Fatalf("WriteFile(operator config): %v", err)
 		}
 
 		p := mcpParams(dir)
@@ -580,252 +683,13 @@ func mcpconfigSecret(t *testing.T) string {
 	return "mcpconfig-secret-" + hex.EncodeToString(buf)
 }
 
-func TestGenerateMCPConfig_Attempt(t *testing.T) {
-	t.Parallel()
-
-	t.Run("attempt_written_to_env_when_non_nil", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.Attempt = new(2)
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		entry := sortieEntry(t, readMCPConfig(t, dir))
-		env, ok := entry["env"].(map[string]any)
-		if !ok {
-			t.Fatalf("env is not an object: %v", entry["env"])
-		}
-
-		if got, ok := env["SORTIE_ATTEMPT"].(string); !ok || got != "2" {
-			t.Errorf("env[%q] = %q, want %q", "SORTIE_ATTEMPT", env["SORTIE_ATTEMPT"], "2")
-		}
-		if len(env) != 7 {
-			t.Errorf("env key count = %d, want 7: %v", len(env), env)
-		}
-	})
-
-	t.Run("attempt_absent_from_env_when_nil", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.Attempt = nil
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		entry := sortieEntry(t, readMCPConfig(t, dir))
-		env, ok := entry["env"].(map[string]any)
-		if !ok {
-			t.Fatalf("env is not an object: %v", entry["env"])
-		}
-
-		if _, present := env["SORTIE_ATTEMPT"]; present {
-			t.Errorf("env[%q] = %v, want key absent when Attempt is nil", "SORTIE_ATTEMPT", env["SORTIE_ATTEMPT"])
-		}
-	})
-}
-
-// TestGenerateMCPConfig_DispatchID covers SORTIE_DISPATCH_ID delivery:
-// the generated env holds params.DispatchID, a per-session write
-// overwrites a different value already present in ProcessEnv, and an
-// empty params.DispatchID still overwrites a stale ProcessEnv value
-// rather than leaving it in place.
-func TestGenerateMCPConfig_DispatchID(t *testing.T) {
-	t.Parallel()
-
-	t.Run("written_from_params", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.DispatchID = "dispatch-abc123"
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-		got, ok := env["SORTIE_DISPATCH_ID"].(string)
-		if !ok || got != "dispatch-abc123" {
-			t.Errorf("env[%q] = %v, want %q", "SORTIE_DISPATCH_ID", env["SORTIE_DISPATCH_ID"], "dispatch-abc123")
-		}
-	})
-
-	t.Run("overwrites_process_env", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.DispatchID = "dispatch-fresh"
-		p.ProcessEnv = map[string]string{
-			"SORTIE_DISPATCH_ID": "stale-dispatch-from-process",
-		}
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-		got, _ := env["SORTIE_DISPATCH_ID"].(string)
-		if got != "dispatch-fresh" {
-			t.Errorf("env[%q] = %q (per-session), want %q; per-session write must win over ProcessEnv", "SORTIE_DISPATCH_ID", got, "dispatch-fresh")
-		}
-	})
-
-	t.Run("empty_dispatch_id_overwrites_process_env_with_empty_string", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.DispatchID = ""
-		p.ProcessEnv = map[string]string{
-			"SORTIE_DISPATCH_ID": "stale-dispatch-from-process",
-		}
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-		got, present := env["SORTIE_DISPATCH_ID"]
-		if !present {
-			t.Fatal("env[\"SORTIE_DISPATCH_ID\"] absent, want present with an empty value")
-		}
-		if got != "" {
-			t.Errorf("env[%q] = %v, want empty string (params.DispatchID empty overwrites ProcessEnv unconditionally)", "SORTIE_DISPATCH_ID", got)
-		}
-	})
-}
-
-func TestGenerateMCPConfig_AgentKind(t *testing.T) {
-	t.Parallel()
-
-	t.Run("SORTIE_SESSION_AGENT_KIND_written_with_AgentKind_value", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.AgentKind = "claude-code"
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-
-		got, ok := env["SORTIE_SESSION_AGENT_KIND"].(string)
-		if !ok {
-			t.Fatalf("env[%q] missing or wrong type: %v", "SORTIE_SESSION_AGENT_KIND", env["SORTIE_SESSION_AGENT_KIND"])
-		}
-		if got != "claude-code" {
-			t.Errorf("env[%q] = %q, want %q", "SORTIE_SESSION_AGENT_KIND", got, "claude-code")
-		}
-	})
-
-	t.Run("per_session_AgentKind_overrides_ProcessEnv", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.AgentKind = "codex"
-		p.ProcessEnv = map[string]string{
-			"SORTIE_SESSION_AGENT_KIND": "stale-kind-from-process",
-		}
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-
-		got, ok := env["SORTIE_SESSION_AGENT_KIND"].(string)
-		if !ok {
-			t.Fatalf("env[%q] missing or wrong type", "SORTIE_SESSION_AGENT_KIND")
-		}
-		if got != "codex" {
-			t.Errorf("env[%q] = %q (per-session), want %q; per-session write must win over ProcessEnv", "SORTIE_SESSION_AGENT_KIND", got, "codex")
-		}
-	})
-
-	t.Run("SORTIE_SESSION_AGENT_KIND_distinct_from_SORTIE_AGENT_KIND", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.AgentKind = "mock-agent"
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-
-		if _, present := env["SORTIE_SESSION_AGENT_KIND"]; !present {
-			t.Error("env[\"SORTIE_SESSION_AGENT_KIND\"] absent; per-session agent kind not written")
-		}
-		// SORTIE_AGENT_KIND overrides workflow configuration; do not emit it here.
-		if _, present := env["SORTIE_AGENT_KIND"]; present {
-			t.Error("env[\"SORTIE_AGENT_KIND\"] present; GenerateMCPConfig must not write the override variable")
-		}
-	})
-
-	t.Run("empty_AgentKind_writes_empty_string", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		p := mcpParams(dir)
-		p.AgentKind = ""
-
-		_, err := GenerateMCPConfig(p)
-		if err != nil {
-			t.Fatalf("GenerateMCPConfig: %v", err)
-		}
-
-		env, ok := sortieEntry(t, readMCPConfig(t, dir))["env"].(map[string]any)
-		if !ok {
-			t.Fatal("env is not an object")
-		}
-
-		got, ok := env["SORTIE_SESSION_AGENT_KIND"].(string)
-		if !ok {
-			t.Fatalf("env[%q] missing or wrong type: %v", "SORTIE_SESSION_AGENT_KIND", env["SORTIE_SESSION_AGENT_KIND"])
-		}
-		if got != "" {
-			t.Errorf("env[%q] = %q, want empty string when AgentKind is empty", "SORTIE_SESSION_AGENT_KIND", got)
-		}
-	})
-}
-
 func mustSymlink(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
 		if runtime.GOOS == "windows" {
 			t.Skip("symlink creation requires elevated privileges on Windows")
 		}
-		t.Fatalf("Symlink(%q, %q): %v", target, link, err)
+		t.Fatalf("symlink(%q, %q): %v", target, link, err)
 	}
 }
 
@@ -863,7 +727,6 @@ func TestGenerateMCPConfig_SymlinkContainment(t *testing.T) {
 				t.Errorf("symlink target for %q content = %q, want unchanged %q", name, targetData, "outside-content")
 			}
 
-			// WriteSortieFile uses randomized temporary names, so this unused link remains.
 			if name == "mcp.json.tmp" {
 				fi, err := os.Lstat(linkPath)
 				if err != nil {
@@ -878,9 +741,6 @@ func TestGenerateMCPConfig_SymlinkContainment(t *testing.T) {
 			fi, err := os.Lstat(linkPath)
 			if err != nil {
 				t.Fatalf("Lstat(%q): %v", name, err)
-			}
-			if fi.Mode()&os.ModeSymlink != 0 {
-				t.Errorf("%q is still a symlink, want a regular file (link replaced, not followed)", name)
 			}
 			if !fi.Mode().IsRegular() {
 				t.Errorf("%q mode = %v, want a regular file", name, fi.Mode())
@@ -899,7 +759,9 @@ func TestGenerateMCPConfig_SymlinkContainment(t *testing.T) {
 				if err := json.Unmarshal(destData, &m); err != nil {
 					t.Fatalf("Unmarshal(mcp.json) after replacing symlink: %v", err)
 				}
-				sortieEntry(t, m)
+				if _, present := mcpServers(t, m)["sortie-tools"]; present {
+					t.Error("mcp.json after replacing symlink holds a sortie-tools entry, want none")
+				}
 			}
 		})
 	}
@@ -960,6 +822,20 @@ func TestCollectSortieEnv(t *testing.T) {
 	})
 }
 
+func TestCollectProcessEnv(t *testing.T) {
+	// t.Setenv cannot be used with t.Parallel.
+	t.Setenv("SORTIE_POOL_PROBE", "pool-val")
+	t.Setenv("OTHER_POOL_PROBE", "other-pool-val")
+
+	got := CollectProcessEnv()
+	if got["SORTIE_POOL_PROBE"] != "pool-val" {
+		t.Errorf("CollectProcessEnv()[SORTIE_POOL_PROBE] = %q, want %q", got["SORTIE_POOL_PROBE"], "pool-val")
+	}
+	if got["OTHER_POOL_PROBE"] != "other-pool-val" {
+		t.Errorf("CollectProcessEnv()[OTHER_POOL_PROBE] = %q, want %q", got["OTHER_POOL_PROBE"], "other-pool-val")
+	}
+}
+
 func TestResolveToolServerBinary(t *testing.T) {
 	t.Parallel()
 
@@ -1003,7 +879,7 @@ func TestResolveToolServerBinary(t *testing.T) {
 			t.Fatalf("resolve the target path: %v", err)
 		}
 		if got != want {
-			t.Errorf("resolveToolServerBinary() = %q, want the symlink target %q", got, want)
+			t.Errorf("resolveToolServerBinary() = %q, want %q", got, want)
 		}
 	})
 
@@ -1022,7 +898,7 @@ func TestResolveToolServerBinary(t *testing.T) {
 			t.Fatalf("resolveToolServerBinary(\"\"): %v", err)
 		}
 		if got != want {
-			t.Errorf("resolveToolServerBinary(\"\") = %q, want %q", got, want)
+			t.Errorf("resolveToolServerBinary() = %q, want %q", got, want)
 		}
 	})
 
@@ -1045,7 +921,7 @@ func TestResolveToolServerBinary(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "not-here")
 		got, err := resolveToolServerBinary(missing)
 		if err == nil {
-			t.Fatalf("resolveToolServerBinary(%q) = %q, nil error, want an error", missing, got)
+			t.Fatal("resolveToolServerBinary(missing) = nil error, want an error")
 		}
 		if got != "" {
 			t.Errorf("resolveToolServerBinary() = %q, want an empty path alongside the error", got)

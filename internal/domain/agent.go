@@ -394,6 +394,14 @@ type StartSessionParams struct {
 	// use the operator-configured mcp_config passthrough.
 	MCPConfigPath string
 
+	// ToolServerLaunch, when its Command is non-empty, is Sortie's own
+	// tool-server launch spec, carried in memory only: the orchestrator
+	// never serializes it (or the credentials in its Env) into a
+	// workspace file. The shared tool delivery starts it as a loopback
+	// HTTP server and hands the runtime the HTTP endpoint instead. The
+	// zero value means no launch was supplied.
+	ToolServerLaunch ToolServerLaunch
+
 	// Settings is the resolved settings block of the session's agent
 	// kind. It is read-only, and nil reads as an empty block.
 	Settings map[string]any
@@ -408,6 +416,16 @@ type StartSessionParams struct {
 	// CredentialVerification. It asks for a verification session
 	// without the switches that drop agent context.
 	VerificationFullContext bool
+}
+
+// ToolServerLaunch is Sortie's own tool-server launch spec: the
+// executable, its arguments, and the exact environment its process
+// runs with. Env values may carry credentials, so a launch travels in
+// memory only and is never written into the workspace.
+type ToolServerLaunch struct {
+	Command string
+	Args    []string
+	Env     map[string]string
 }
 
 // ReducedVerificationContext reports whether the session is a

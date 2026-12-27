@@ -3,6 +3,7 @@ package toolrelay
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -205,6 +206,44 @@ func TestStartBearer(t *testing.T) {
 	}
 	if masked := redact.Mask(ep.Bearer); masked == ep.Bearer {
 		t.Errorf("redact.Mask(bearer) = %q, want the bearer masked", masked)
+	}
+}
+
+// TestStartEnvFiltering proves the relay child inherits only the
+// runtime allowlist from the orchestrator's environment, plus the
+// launch's own overlay and the ephemeral bearer: an unrelated
+// SORTIE_* secret in the parent environment never reaches it.
+func TestStartEnvFiltering(t *testing.T) {
+	// t.Setenv cannot be used with t.Parallel.
+	t.Setenv("SORTIE_ADMIN_GRANT_TOKENS", "admin-secret-value")
+	t.Setenv("SORTIE_WEBHOOK_SECRET", "hmac-secret-value")
+	t.Setenv("PATH", "/usr/bin:/bin")
+
+	envFile := filepath.Join(t.TempDir(), "env.json")
+	names := []string{"SORTIE_ADMIN_GRANT_TOKENS", "SORTIE_WEBHOOK_SECRET", "PATH", "TRACKER_PAT", mcpconfig.BearerEnv}
+	r := startChildRelay(t, childParams{Announce: announcedAddr, EnvFile: envFile, EnvNames: names}, map[string]string{
+		"TRACKER_PAT": "launch-only-value",
+	})
+
+	var recorded map[string]string
+	if err := json.Unmarshal([]byte(readFile(t, envFile)), &recorded); err != nil {
+		t.Fatalf("Unmarshal recorded env: %v", err)
+	}
+	if got := recorded["SORTIE_ADMIN_GRANT_TOKENS"]; got != "" {
+		t.Errorf("child SORTIE_ADMIN_GRANT_TOKENS = %q, want empty", got)
+	}
+	if got := recorded["SORTIE_WEBHOOK_SECRET"]; got != "" {
+		t.Errorf("child SORTIE_WEBHOOK_SECRET = %q, want empty", got)
+	}
+	if got := recorded["PATH"]; got != "/usr/bin:/bin" {
+		t.Errorf("child PATH = %q, want %q", got, "/usr/bin:/bin")
+	}
+	if got := recorded["TRACKER_PAT"]; got != "launch-only-value" {
+		t.Errorf("child TRACKER_PAT = %q, want the launch overlay value", got)
+	}
+	ep, ok := r.LocalEndpoint()
+	if !ok || recorded[mcpconfig.BearerEnv] != ep.Bearer {
+		t.Errorf("child %s = %q, want the relay bearer %q", mcpconfig.BearerEnv, recorded[mcpconfig.BearerEnv], ep.Bearer)
 	}
 }
 

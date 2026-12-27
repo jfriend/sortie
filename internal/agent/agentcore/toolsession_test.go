@@ -123,10 +123,10 @@ func recordSSH(t *testing.T, standIn string) (command string, wire func() (argv,
 	}
 }
 
-func startSession(t *testing.T, params domain.StartSessionParams, target LaunchTarget, dialect registry.MCPDialect) *ToolSession {
+func startSession(t *testing.T, params domain.StartSessionParams, target LaunchTarget) *ToolSession {
 	t.Helper()
 
-	session, agentErr := ResolveToolDelivery(waittest.Context(t), params, target, dialect, discardLogger)
+	session, agentErr := ResolveToolDelivery(waittest.Context(t), params, target, testDialect, discardLogger)
 	if agentErr != nil {
 		t.Fatalf("ResolveToolDelivery() = %v, want nil", agentErr)
 	}
@@ -149,7 +149,7 @@ func resolveRemote(t *testing.T, forward agenttest.SSHForward, configPath string
 
 	command, wire := recordSSH(t, newStandIn(t, true, forward))
 	target := LaunchTarget{Command: command, SSHHost: "user@stand-in-host", WorkspacePath: t.TempDir(), RemoteCommand: "true"}
-	session := startSession(t, domain.StartSessionParams{MCPConfigPath: configPath}, target, testDialect)
+	session := startSession(t, domain.StartSessionParams{MCPConfigPath: configPath}, target)
 	return remoteSession{ToolSession: session, target: target, wire: wire}
 }
 
@@ -335,13 +335,111 @@ func TestToolSession_ServeLocal_SilentRelayServesNothingUsable(t *testing.T) {
 	t.Parallel()
 
 	params := domain.StartSessionParams{MCPConfigPath: writeConfig(t, toolsEntry(t, toolChildParams{Silent: true}))}
-	session := startSession(t, params, LaunchTarget{}, testDialect)
+	session := startSession(t, params, LaunchTarget{})
 
 	serving := session.ServeLocal(waittest.Context(t))
 
 	tools := declaredServers(t, session.Delivery(sshutil.ForwardOutcome{}).Document)["sortie-tools"]
 	if serving || tools.URL != "" || tools.Command != "" {
 		t.Errorf("ServeLocal() = %v with sortie-tools %+v, want false and no url or command", serving, tools)
+	}
+}
+
+// TestToolSession_LocalLaunch_DeliversHTTPWithBearerByReference
+// proves a local session whose launch arrives in memory receives
+// Sortie's tool server as the loopback HTTP endpoint: the rendered
+// declaration names the bearer by reference, the bearer travels in
+// the runtime's environment entries, and neither the launch secret
+// nor the bearer lands in the workspace file.
+func TestToolSession_LocalLaunch_DeliversHTTPWithBearerByReference(t *testing.T) {
+	t.Parallel()
+
+	pidFile := filepath.Join(t.TempDir(), "toolserver.pid")
+	command := agenttest.FakeRuntime(t, t.TempDir(), "sortie", toolChildScenario, toolChildParams{PIDFile: pidFile})
+	configPath := writeConfig(t, operatorHTTP, operatorStdio)
+	params := domain.StartSessionParams{
+		MCPConfigPath: configPath,
+		ToolServerLaunch: domain.ToolServerLaunch{
+			Command: command,
+			Args:    []string{"mcp-server"},
+			Env:     map[string]string{"TRACKER_PAT": envBlockSecret},
+		},
+	}
+	session := startSession(t, params, LaunchTarget{})
+	pid := waittest.PIDFile(t, pidFile)
+
+	doc := session.Delivery(sshutil.ForwardOutcome{}).Document
+	servers := declaredServers(t, doc)
+	tools, ok := servers["sortie-tools"]
+	if !ok {
+		t.Fatalf("Delivery() servers = %v, want a sortie-tools entry", servers)
+	}
+	if tools.Command != "" {
+		t.Errorf("sortie-tools command = %q, want empty: the launch is never delivered to the runtime", tools.Command)
+	}
+	if want := "http://127.0.0.1:45678/mcp"; tools.URL != want {
+		t.Errorf("sortie-tools url = %q, want %q", tools.URL, want)
+	}
+	if !strings.Contains(string(doc), "${"+mcpconfig.BearerEnv+"}") {
+		t.Errorf("Delivery() document = %s, want the bearer named by reference", doc)
+	}
+	if strings.Contains(string(doc), envBlockSecret) {
+		t.Errorf("Delivery() document leaks the launch secret: %s", doc)
+	}
+
+	env := make(map[string]string)
+	for _, entry := range session.LocalEnv() {
+		name, value, _ := strings.Cut(entry, "=")
+		env[name] = value
+	}
+	bearer := env[mcpconfig.BearerEnv]
+	if bearer == "" {
+		t.Fatalf("LocalEnv() = %v, want a %s entry", session.LocalEnv(), mcpconfig.BearerEnv)
+	}
+	if strings.Contains(string(doc), bearer) {
+		t.Error("Delivery() document holds the bearer value, want it only by reference")
+	}
+	fileBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", configPath, err)
+	}
+	if strings.Contains(string(fileBytes), bearer) || strings.Contains(string(fileBytes), envBlockSecret) {
+		t.Errorf("workspace MCP config holds a secret: %s", fileBytes)
+	}
+
+	if err := session.Close(); err != nil {
+		t.Fatalf("Close() = %v, want nil", err)
+	}
+	waittest.ProcessGone(t, pid)
+}
+
+// TestToolSession_CredentialVerificationStartsNoRelay proves a
+// verification session ignores the in-memory launch: no relay
+// starts, no bearer is carried, and nothing is delivered.
+func TestToolSession_CredentialVerificationStartsNoRelay(t *testing.T) {
+	t.Parallel()
+
+	params := domain.StartSessionParams{
+		MCPConfigPath:          writeConfig(t, operatorHTTP),
+		CredentialVerification: true,
+		ToolServerLaunch: domain.ToolServerLaunch{
+			Command: agenttest.FakeRuntime(t, t.TempDir(), "sortie", toolChildScenario, toolChildParams{}),
+			Args:    []string{"mcp-server"},
+			Env:     map[string]string{"TRACKER_PAT": envBlockSecret},
+		},
+	}
+	session := startSession(t, params, LaunchTarget{})
+
+	if session.ServeLocal(waittest.Context(t)) {
+		t.Error("ServeLocal() = true, want false for a verification session")
+	}
+	if _, hasTools := declaredServers(t, session.Delivery(sshutil.ForwardOutcome{}).Document)["sortie-tools"]; hasTools {
+		t.Error("Delivery() declares sortie-tools, want none for a verification session")
+	}
+	for _, entry := range session.LocalEnv() {
+		if strings.HasPrefix(entry, mcpconfig.BearerEnv+"=") {
+			t.Errorf("LocalEnv() = %v, want no bearer entry for a verification session", session.LocalEnv())
+		}
 	}
 }
 

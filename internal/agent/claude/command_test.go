@@ -83,9 +83,10 @@ func TestMCPInjectionConformance(t *testing.T) {
 	}
 	workspace := t.TempDir()
 	params := domain.StartSessionParams{
-		WorkspacePath: workspace,
-		AgentConfig:   domain.AgentConfig{Command: agenttest.FakeRuntime(t, t.TempDir(), "fake-claude", agenttest.OutputScenario, agenttest.Output{})},
-		MCPConfigPath: agenttest.WriteSeededMCPConfig(t, workspace),
+		WorkspacePath:    workspace,
+		AgentConfig:      domain.AgentConfig{Command: agenttest.FakeRuntime(t, t.TempDir(), "fake-claude", agenttest.OutputScenario, agenttest.Output{})},
+		MCPConfigPath:    agenttest.WriteSeededMCPConfig(t, workspace),
+		ToolServerLaunch: agenttest.SeededToolServerLaunch(t),
 	}
 	adapter, _ := NewClaudeCodeAdapter()
 	session, err := adapter.StartSession(t.Context(), params)
@@ -98,6 +99,7 @@ func TestMCPInjectionConformance(t *testing.T) {
 	if agentErr != nil {
 		t.Fatalf("ResolveToolDelivery() error = %v", agentErr)
 	}
+	t.Cleanup(func() { _ = tools.Close() })
 
 	args := buildArgs(state, 1, "do work", state.passthrough)
 

@@ -3848,8 +3848,8 @@ func TestRunWorkerAttempt_MCPConfig(t *testing.T) {
 		if !ok {
 			t.Fatalf("mcpServers is not an object: %v", merged["mcpServers"])
 		}
-		if _, ok := servers["sortie-tools"]; !ok {
-			t.Error("sortie-tools missing from merged config")
+		if _, ok := servers["sortie-tools"]; ok {
+			t.Error("sortie-tools present in merged config, want it only in the in-memory launch")
 		}
 		if _, ok := servers["my-custom-tool"]; !ok {
 			t.Error("my-custom-tool missing from merged config (operator entry was not preserved)")
@@ -3895,6 +3895,7 @@ func TestRunWorkerAttempt_MCPConfig(t *testing.T) {
 		cfg.SetExtensionSection("codex", map[string]any{"mcp_config": routedPath})
 
 		var capturedMCPConfigPath atomic.Value
+		var capturedLaunch atomic.Value
 		ec := newExitCapture()
 
 		deps := WorkerDeps{
@@ -3902,6 +3903,7 @@ func TestRunWorkerAttempt_MCPConfig(t *testing.T) {
 			AgentAdapter: &mockAgentAdapter{
 				startSessionFn: func(_ context.Context, params domain.StartSessionParams) (domain.Session, error) {
 					capturedMCPConfigPath.Store(params.MCPConfigPath)
+					capturedLaunch.Store(params.ToolServerLaunch)
 					return domain.Session{ID: "sess-1"}, nil
 				},
 			},
@@ -3948,16 +3950,12 @@ func TestRunWorkerAttempt_MCPConfig(t *testing.T) {
 			t.Error("default-marker present in mcpServers, want absent (default kind's block must not leak into a routed session)")
 		}
 
-		sortieTools, ok := servers["sortie-tools"].(map[string]any)
-		if !ok {
-			t.Fatalf("sortie-tools is not an object: %v", servers["sortie-tools"])
+		if _, ok := servers["sortie-tools"]; ok {
+			t.Error("sortie-tools present in merged config, want it only in the in-memory launch")
 		}
-		env, ok := sortieTools["env"].(map[string]any)
-		if !ok {
-			t.Fatalf("sortie-tools.env is not an object: %v", sortieTools["env"])
-		}
-		if got, want := env["SORTIE_SESSION_AGENT_KIND"], "codex"; got != want {
-			t.Errorf("SORTIE_SESSION_AGENT_KIND = %v, want %q", got, want)
+		launch, _ := capturedLaunch.Load().(domain.ToolServerLaunch)
+		if got, want := launch.Env["SORTIE_SESSION_AGENT_KIND"], "codex"; got != want {
+			t.Errorf("launch env SORTIE_SESSION_AGENT_KIND = %v, want %q", got, want)
 		}
 	})
 
@@ -4026,7 +4024,8 @@ func TestRunWorkerAttempt_MCPConfig(t *testing.T) {
 	})
 
 	// Env forwarding: deps.DBPath must appear as SORTIE_DB_PATH in the
-	// generated config's env block.
+	// in-memory tool server launch environment, never in the written
+	// config file.
 	t.Run("dbpath_forwarded_to_mcp_config_env", func(t *testing.T) {
 		t.Parallel()
 
@@ -4037,6 +4036,7 @@ func TestRunWorkerAttempt_MCPConfig(t *testing.T) {
 		const testDBPath = "/var/sortie/test.sqlite"
 
 		var capturedMCPConfigPath atomic.Value
+		var capturedLaunch atomic.Value
 		ec := newExitCapture()
 
 		deps := WorkerDeps{
@@ -4044,6 +4044,7 @@ func TestRunWorkerAttempt_MCPConfig(t *testing.T) {
 			AgentAdapter: &mockAgentAdapter{
 				startSessionFn: func(_ context.Context, params domain.StartSessionParams) (domain.Session, error) {
 					capturedMCPConfigPath.Store(params.MCPConfigPath)
+					capturedLaunch.Store(params.ToolServerLaunch)
 					return domain.Session{ID: "sess-1"}, nil
 				},
 			},
@@ -4068,16 +4069,12 @@ func TestRunWorkerAttempt_MCPConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadFile(%q): %v", mcpPath, err)
 		}
-		var mcpCfg map[string]any
-		if err := json.Unmarshal(rawData, &mcpCfg); err != nil {
-			t.Fatalf("Unmarshal mcp.json: %v", err)
+		if strings.Contains(string(rawData), testDBPath) {
+			t.Errorf("mcp.json content = %s, want no SORTIE_DB_PATH value: the launch travels in memory", rawData)
 		}
-		servers, _ := mcpCfg["mcpServers"].(map[string]any)
-		sortieEntry, _ := servers["sortie-tools"].(map[string]any)
-		env, _ := sortieEntry["env"].(map[string]any)
-
-		if got := env["SORTIE_DB_PATH"]; got != testDBPath {
-			t.Errorf("env[SORTIE_DB_PATH] = %q, want %q", got, testDBPath)
+		launch, _ := capturedLaunch.Load().(domain.ToolServerLaunch)
+		if got := launch.Env["SORTIE_DB_PATH"]; got != testDBPath {
+			t.Errorf("launch env[SORTIE_DB_PATH] = %q, want %q", got, testDBPath)
 		}
 	})
 }

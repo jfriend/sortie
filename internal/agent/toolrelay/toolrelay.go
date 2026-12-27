@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -174,7 +175,7 @@ func Start(ctx context.Context, p StartParams) *Relay {
 	args := append(slices.Clone(p.ToolServer.Args), httpFlag)
 	cmd := exec.CommandContext(ctx, p.ToolServer.Command, args...) //nolint:gosec // G204: the command is the generated tool-server entry, built by the orchestrator
 	procutil.SetGroupCancel(cmd, grace)
-	cmd.Env = childEnv(os.Environ(), p.ToolServer.Env, bearer)
+	cmd.Env = childEnv(runtimeEnv(os.Environ()), p.ToolServer.Env, bearer)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -505,6 +506,30 @@ func newBearer() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+// runtimeEnvNames are the inherited variables a tool-server child
+// legitimately needs to exec and to reach its files. No other
+// inherited variable reaches the child: in particular no SORTIE_*
+// credential the orchestrator holds passes through the base, only
+// the names the launch itself carries in its overlay.
+var runtimeEnvNames = map[string]bool{
+	"PATH": true, "HOME": true, "TMPDIR": true, "TEMP": true, "TMP": true,
+	"LANG": true, "LC_ALL": true, "LC_CTYPE": true, "LC_MESSAGES": true,
+	"TZ": true, "SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+	"SystemRoot": true, "PATHEXT": true, "USERPROFILE": true, "COMSPEC": true,
+}
+
+// runtimeEnv keeps only the [runtimeEnvNames] entries of base.
+func runtimeEnv(base []string) []string {
+	env := make([]string, 0, len(base))
+	for _, entry := range base {
+		name, _, _ := strings.Cut(entry, "=")
+		if runtimeEnvNames[name] {
+			env = append(env, entry)
+		}
+	}
+	return env
 }
 
 // childEnv overlays the entry's environment on base and appends the
