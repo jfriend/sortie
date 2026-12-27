@@ -10,6 +10,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/logging"
 	"github.com/sortie-ai/sortie/internal/notify/route"
+	"github.com/sortie-ai/sortie/internal/scm/scmcore"
 	"github.com/sortie-ai/sortie/internal/storage"
 	"github.com/sortie-ai/sortie/internal/workspace"
 )
@@ -212,6 +213,16 @@ type ReconcileParams struct {
 	// and pauses stall detection while a question is still waiting. Nil
 	// leaves both behaviors unchanged.
 	Questions *QuestionWatch
+
+	// ReactionTickBudget bounds the wall clock one tick spends
+	// reconciling due reaction entries, always allowing at least one.
+	// Zero derives the bound from State.PollIntervalMS, and a zero poll
+	// interval leaves the tick unbounded.
+	ReactionTickBudget time.Duration
+
+	// tickBudget is the per-tick budget [ReconcileRunningIssues] installs;
+	// nil outside a tick allows every entry.
+	tickBudget *reactionTickBudget
 }
 
 // ReconcileRunningIssues detects stalled workers and refreshes tracker
@@ -246,6 +257,27 @@ func ReconcileRunningIssues(state *State, params ReconcileParams) {
 	if params.NowFunc != nil {
 		now = params.NowFunc().UTC()
 	}
+
+	// One memoization scope for the whole tick: the wrappers below share
+	// successful read-only SCM and CI results across passes, and the
+	// context carries the same scope to adapters that fetch raw
+	// paginated data. The budget bounds due-reaction work per tick.
+	ctx = scmcore.WithTickMemo(ctx)
+	if params.SCMAdapter != nil {
+		params.SCMAdapter = memoizeSCM(params.SCMAdapter)
+	}
+	if params.CIProvider != nil {
+		params.CIProvider = memoizeCI(params.CIProvider)
+	}
+	budgetLimit := params.ReactionTickBudget
+	if budgetLimit <= 0 {
+		budgetLimit = time.Duration(state.PollIntervalMS) * time.Millisecond
+	}
+	clock := params.NowFunc
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
+	params.tickBudget = &reactionTickBudget{start: now, limit: budgetLimit, nowFn: clock}
 
 	// Re-arm retry entries whose timer event was dropped by the retry
 	// timer channel's non-blocking send, so an undeliverable incumbent

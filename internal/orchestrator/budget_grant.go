@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,8 +24,8 @@ const (
 	GrantNotFound                         // the issue or the grant does not exist; nothing changed
 	GrantRevoked                          // the grant was already revoked; nothing changed
 	GrantFailed                           // the store did not write; nothing changed
-	GrantDraining                         // shutdown began before the loop took the request
-	GrantWithdrawn                        // the caller's context ended before the loop took the request
+	GrantDraining                         // shutdown began before the request wrote
+	GrantWithdrawn                        // the caller's context ended first; kept for the wire mapping
 )
 
 // GrantRequest is one operator request to add a session grant. Actor is the
@@ -59,64 +60,81 @@ type GrantResult struct {
 	View    storage.IssueGrantView
 }
 
-// GrantFunc returns a function that records a budget grant on the event
-// loop. It is safe for concurrent use.
+// GrantFunc returns a function that records a budget grant without
+// waiting for the event loop. Validation, issue resolution, the bound
+// check, and the ledger write run on the caller's goroutine under
+// grantMu; the loop learns of the write through a coalesced refresh
+// signal. It is safe for concurrent use.
 func (o *Orchestrator) GrantFunc() func(ctx context.Context, req GrantRequest) GrantResult {
 	return func(ctx context.Context, req GrantRequest) GrantResult {
-		var result GrantResult
-		switch o.runOnLoop(ctx, func(loopCtx context.Context) {
-			result = o.grantOnLoop(loopCtx, req)
-		}) {
-		case loopRan:
-			return result
-		case loopDraining:
-			return GrantResult{Status: GrantDraining}
-		default:
-			return GrantResult{Status: GrantWithdrawn}
-		}
+		return o.recordGrant(ctx, req)
 	}
 }
 
-// RevokeGrantFunc returns a function that soft-revokes a budget grant on
-// the event loop. It is safe for concurrent use.
+// RevokeGrantFunc returns a function that soft-revokes a budget grant
+// without waiting for the event loop, under the same grantMu that
+// serializes grant bound checks. It is safe for concurrent use.
 func (o *Orchestrator) RevokeGrantFunc() func(ctx context.Context, req RevokeRequest) GrantResult {
 	return func(ctx context.Context, req RevokeRequest) GrantResult {
-		var result GrantResult
-		switch o.runOnLoop(ctx, func(loopCtx context.Context) {
-			result = o.revokeGrantOnLoop(loopCtx, req)
-		}) {
-		case loopRan:
-			return result
-		case loopDraining:
-			return GrantResult{Status: GrantDraining}
-		default:
-			return GrantResult{Status: GrantWithdrawn}
-		}
+		return o.revokeGrant(ctx, req)
 	}
 }
 
-// ListGrantsFunc returns a function that reads the grant history on the
-// event loop. issue empty returns every row. It is safe for concurrent use.
+// ListGrantsFunc returns a function that reads the grant history directly
+// from the store on the caller's goroutine. issue empty returns every
+// row. It is safe for concurrent use.
 func (o *Orchestrator) ListGrantsFunc() func(ctx context.Context, issue string) ([]storage.BudgetGrant, error) {
 	return func(ctx context.Context, issue string) ([]storage.BudgetGrant, error) {
-		var (
-			grants []storage.BudgetGrant
-			err    error
-		)
-		switch o.runOnLoop(ctx, func(loopCtx context.Context) {
-			grants, err = o.store.ListBudgetGrants(loopCtx, strings.TrimSpace(issue))
-		}) {
-		case loopRan:
-			return grants, err
-		case loopDraining:
+		if o.draining.Load() {
 			return nil, errors.New("sortie is shutting down")
-		default:
-			return nil, errors.New("the request ended before sortie took it")
 		}
+		return o.store.ListBudgetGrants(ctx, strings.TrimSpace(issue))
 	}
 }
 
-func (o *Orchestrator) grantOnLoop(ctx context.Context, req GrantRequest) GrantResult {
+// signalGrantRefresh queues issueID for the loop's next grant refresh and
+// wakes the loop without blocking. Ids queued while a signal is already
+// buffered ride that signal: the loop drains the whole pending set, so
+// no refresh is lost when the send coalesces.
+func (o *Orchestrator) signalGrantRefresh(issueID string) {
+	if issueID == "" {
+		return
+	}
+	o.grantPendingMu.Lock()
+	if o.grantPending == nil {
+		o.grantPending = map[string]struct{}{}
+	}
+	o.grantPending[issueID] = struct{}{}
+	o.grantPendingMu.Unlock()
+	select {
+	case o.grantRefreshCh <- struct{}{}:
+	default:
+	}
+}
+
+// applyPendingGrantRefreshes runs on the event loop: it folds every
+// queued off-loop grant write into state, then republishes the snapshot.
+func (o *Orchestrator) applyPendingGrantRefreshes(ctx context.Context) {
+	for {
+		o.grantPendingMu.Lock()
+		ids := make([]string, 0, len(o.grantPending))
+		for id := range o.grantPending {
+			ids = append(ids, id)
+		}
+		clear(o.grantPending)
+		o.grantPendingMu.Unlock()
+		if len(ids) == 0 {
+			return
+		}
+		slices.Sort(ids)
+		for _, issueID := range ids {
+			o.refreshIssueGrants(ctx, issueID)
+		}
+		o.notifyObservers()
+	}
+}
+
+func (o *Orchestrator) recordGrant(ctx context.Context, req GrantRequest) GrantResult {
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
 		return GrantResult{Status: GrantRejected, Code: "reason_required", Message: "a reason is required"}
@@ -153,6 +171,17 @@ func (o *Orchestrator) grantOnLoop(ctx context.Context, req GrantRequest) GrantR
 		return GrantResult{Status: GrantNotFound, Code: "issue_not_found", Message: "no known issue has that id or identifier"}
 	}
 
+	// grantMu makes the bound check and the insert atomic against
+	// concurrent grants and revokes: without it two callers could both
+	// read the same active sum, both pass, and overshoot the bound. The
+	// lock covers only these store calls, so a slow write stalls other
+	// grant calls but never the event loop.
+	o.grantMu.Lock()
+	defer o.grantMu.Unlock()
+	if o.draining.Load() {
+		return GrantResult{Status: GrantDraining}
+	}
+
 	active, err := o.store.ActiveIssueGrants(ctx, issueID)
 	if err != nil {
 		o.logger.Error("budget grant read failed", slog.String("issue_id", issueID), slog.Any("error", err))
@@ -179,7 +208,11 @@ func (o *Orchestrator) grantOnLoop(ctx context.Context, req GrantRequest) GrantR
 		return GrantResult{Status: GrantFailed, Code: "grant_not_saved", Message: "Sortie could not save the grant; nothing changed"}
 	}
 
-	view := o.refreshIssueGrants(ctx, issueID)
+	view, viewErr := o.store.ActiveIssueGrants(ctx, issueID)
+	if viewErr != nil {
+		view = storage.IssueGrantView{}
+	}
+	o.signalGrantRefresh(issueID)
 	logging.WithIssue(o.logger, issueID, identifier).Info("budget grant recorded",
 		slog.Int64("grant_id", written.ID),
 		slog.String("kind", written.Kind),
@@ -190,11 +223,10 @@ func (o *Orchestrator) grantOnLoop(ctx context.Context, req GrantRequest) GrantR
 		slog.Time("created_at", written.CreatedAt),
 		slog.String("source", written.Source),
 	)
-	o.notifyObservers()
 	return GrantResult{Status: GrantRecorded, Grant: written, View: view}
 }
 
-func (o *Orchestrator) revokeGrantOnLoop(ctx context.Context, req RevokeRequest) GrantResult {
+func (o *Orchestrator) revokeGrant(ctx context.Context, req RevokeRequest) GrantResult {
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
 		return GrantResult{Status: GrantRejected, Code: "reason_required", Message: "a reason is required"}
@@ -211,6 +243,12 @@ func (o *Orchestrator) revokeGrantOnLoop(ctx context.Context, req RevokeRequest)
 		return GrantResult{Status: GrantNotFound, Code: "grant_not_found", Message: "no budget grant has that id"}
 	}
 
+	o.grantMu.Lock()
+	defer o.grantMu.Unlock()
+	if o.draining.Load() {
+		return GrantResult{Status: GrantDraining}
+	}
+
 	now := time.Now().UTC()
 	written, err := o.store.RevokeBudgetGrant(ctx, req.ID, actor, reason, approvedBy, now)
 	if errors.Is(err, storage.ErrBudgetGrantNotFound) {
@@ -224,7 +262,11 @@ func (o *Orchestrator) revokeGrantOnLoop(ctx context.Context, req RevokeRequest)
 		return GrantResult{Status: GrantFailed, Code: "grant_not_revoked", Message: "Sortie could not revoke the grant; nothing changed"}
 	}
 
-	view := o.refreshIssueGrants(ctx, written.IssueID)
+	view, viewErr := o.store.ActiveIssueGrants(ctx, written.IssueID)
+	if viewErr != nil {
+		view = storage.IssueGrantView{}
+	}
+	o.signalGrantRefresh(written.IssueID)
 	logging.WithIssue(o.logger, written.IssueID, written.Identifier).Info("budget grant revoked",
 		slog.Int64("grant_id", written.ID),
 		slog.String("kind", written.Kind),
@@ -238,7 +280,6 @@ func (o *Orchestrator) revokeGrantOnLoop(ctx context.Context, req RevokeRequest)
 		slog.Time("created_at", written.CreatedAt),
 		slog.Time("revoked_at", now),
 	)
-	o.notifyObservers()
 	return GrantResult{Status: GrantRecorded, Grant: written, View: view}
 }
 
@@ -257,12 +298,16 @@ func (o *Orchestrator) effectiveGrantBounds() storage.GrantBounds {
 	return o.grantBounds
 }
 
+// resolveGrantIssue maps an operator-supplied issue key onto the pair
+// stored in the ledger. It reads only the immutable published snapshot,
+// never loop-owned state, so it is safe off the event loop; a key the
+// snapshot never carried falls back to the persisted run history.
 func (o *Orchestrator) resolveGrantIssue(ctx context.Context, key string) (issueID, identifier string, ok bool, err error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return "", "", false, nil
 	}
-	if id, ident, found := o.issueKeyInState(key); found {
+	if id, ident, found := o.issueKeyInPublished(key); found {
 		if ident == "" {
 			ident = id
 		}
@@ -271,41 +316,36 @@ func (o *Orchestrator) resolveGrantIssue(ctx context.Context, key string) (issue
 	return o.store.ResolveBudgetIssue(ctx, key)
 }
 
-func (o *Orchestrator) issueKeyInState(key string) (issueID, identifier string, ok bool) {
-	if entry, found := o.state.Running[key]; found {
-		return key, firstNonEmpty(entry.Identifier, entry.Issue.Identifier), true
+func (o *Orchestrator) issueKeyInPublished(key string) (issueID, identifier string, ok bool) {
+	capture := o.published.Load()
+	if capture == nil {
+		return "", "", false
 	}
-	for id, entry := range o.state.Running {
-		if entry.Identifier == key || entry.Issue.Identifier == key || entry.Issue.DisplayID == key {
-			return id, firstNonEmpty(entry.Identifier, entry.Issue.Identifier), true
+	snap := capture.result
+	for _, entry := range snap.Running {
+		if entry.IssueID == key || entry.Identifier == key || entry.DisplayID == key {
+			return entry.IssueID, firstNonEmpty(entry.Identifier, entry.DisplayID), true
 		}
 	}
-	if entry, found := o.state.RetryAttempts[key]; found {
-		return key, entry.Identifier, true
-	}
-	for id, entry := range o.state.RetryAttempts {
-		if entry.Identifier == key || entry.DisplayID == key {
-			return id, entry.Identifier, true
+	for _, entry := range snap.Retrying {
+		if entry.IssueID == key || entry.Identifier == key || entry.DisplayID == key {
+			return entry.IssueID, firstNonEmpty(entry.Identifier, entry.DisplayID), true
 		}
 	}
-	if entry, found := o.state.BudgetExhausted[key]; found {
-		return key, entry.Identifier, true
-	}
-	for id, entry := range o.state.BudgetExhausted {
-		if entry.Identifier == key || entry.DisplayID == key {
-			return id, entry.Identifier, true
+	for _, entry := range snap.BudgetExhausted {
+		if entry.IssueID == key || entry.Identifier == key || entry.DisplayID == key {
+			return entry.IssueID, firstNonEmpty(entry.Identifier, entry.DisplayID), true
 		}
 	}
-	if entry, found := o.state.Parked[key]; found {
-		return key, entry.Identifier, true
-	}
-	for id, entry := range o.state.Parked {
-		if entry.Identifier == key || entry.DisplayID == key {
-			return id, entry.Identifier, true
+	for _, entry := range snap.Parked {
+		if entry.IssueID == key || entry.Identifier == key || entry.DisplayID == key {
+			return entry.IssueID, firstNonEmpty(entry.Identifier, entry.DisplayID), true
 		}
 	}
-	if _, found := o.state.Claimed[key]; found {
-		return key, "", true
+	for _, entry := range snap.PendingReactions {
+		if entry.IssueID == key || entry.Identifier == key || entry.DisplayID == key {
+			return entry.IssueID, firstNonEmpty(entry.Identifier, entry.DisplayID), true
+		}
 	}
 	return "", "", false
 }

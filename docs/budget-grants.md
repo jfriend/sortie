@@ -47,7 +47,7 @@ sortie grant revoke 7 --reason "landed" --approved-by alice
 
 `--base-url` overrides `SORTIE_URL`. `--token-file` reads the token from a file and overrides `SORTIE_GRANT_TOKEN`. The command never prints the token. A reason or an approver that is empty or only whitespace is refused before any request. `sessions` must be a positive whole number. `--approved-by` names the person who approved the grant or the revocation. It is not the token key id.
 
-The same routes are `POST /api/v1/budget-grants`, `DELETE /api/v1/budget-grants/{id}`, and `GET /api/v1/budget-grants`. The first two require a loopback client and `Authorization: Bearer`. `GET` does not, and `GET` is not limited to loopback. The issue key is an id or an identifier Sortie has already seen. A key it has never seen is `404`.
+The same routes are `POST /api/v1/budget-grants`, `DELETE /api/v1/budget-grants/{id}`, and `GET /api/v1/budget-grants`. The first two require a loopback client and `Authorization: Bearer`. `GET` does not, and `GET` is not limited to loopback. The issue key is an id or an identifier Sortie has already seen. A key it has never seen is `404`. A grant or revoke answers as soon as its row is written, without waiting for the daemon's poll tick; the state the API publishes catches up on the loop's next iteration.
 
 A create body is `{"issue","sessions","reason","approved_by","source"}`. `source` is `api` or `cli` and defaults to `api`. A revoke body is `{"reason","approved_by"}`.
 

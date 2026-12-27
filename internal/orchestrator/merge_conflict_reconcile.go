@@ -47,8 +47,12 @@ func reconcileMergeConflicts(state *State, params ReconcileParams, log *slog.Log
 	ttl := params.MergeConflictPendingTTL
 	pollInterval := max(time.Duration(params.MergeConflictConfig.PollIntervalMS)*time.Millisecond, mergeConflictPendingBackoffBase)
 
-	for key, pending := range state.PendingReactions {
-		if pending.Kind != ReactionKindMergeConflict {
+	for _, key := range sortedPendingKeys(state, ReactionKindMergeConflict) {
+		pending := state.PendingReactions[key]
+		if pending == nil {
+			continue
+		}
+		if !params.allowReaction(pending, now) {
 			continue
 		}
 		delete(state.PendingReactions, key)
@@ -85,7 +89,7 @@ func reconcileMergeConflicts(state *State, params ReconcileParams, log *slog.Log
 		// redundant, so the entry waits one tick instead. The backoff
 		// counter is untouched: waiting is not a fetch error.
 		if pending.Triage != nil && !triageRunFinished(pending.Triage) {
-			pending.PendingRetryAt = now
+			pending.PendingRetryAt = freshNow(params)
 			requeueReaction(state, key, pending, waitTriage)
 			continue
 		}
@@ -106,7 +110,7 @@ func reconcileMergeConflicts(state *State, params ReconcileParams, log *slog.Log
 		if err != nil {
 			pending.PendingAttempts++
 			delay := max(computeReactionPendingDelay(pending.PendingAttempts), pollInterval)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			requeueReaction(state, key, pending, waitBackoff)
 			entryLog.Warn("merge conflict mergeability fetch failed, retrying with backoff",
 				slog.Any("error", err),
@@ -124,7 +128,7 @@ func reconcileMergeConflicts(state *State, params ReconcileParams, log *slog.Log
 
 		switch status.Mergeability {
 		case domain.MergeabilityUnknown:
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			metrics.IncMergeConflictChecks("unknown")
 			entryLog.Debug("merge conflict deferred: mergeability unknown",
@@ -148,7 +152,7 @@ func reconcileMergeConflicts(state *State, params ReconcileParams, log *slog.Log
 				)
 			}
 			delete(state.ReactionAttempts, rkey)
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			metrics.IncMergeConflictChecks("clear")
 			entryLog.Debug("merge conflict not present, tracking reset",
@@ -184,7 +188,7 @@ func handleMergeConflictDirty(
 	metrics domain.Metrics,
 ) {
 	if pending.escalationStands() && standingMergeConflictHolds(ctx, state, params, pending, status, rkey, log) {
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitPollInterval)
 		return
 	}
@@ -199,7 +203,7 @@ func handleMergeConflictDirty(
 	// An empty head provides no rebase anchor. Defer without burning an
 	// attempt: a deferral is not a resolution attempt.
 	if status.HeadSHA == "" {
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitBackoff)
 		log.Debug("merge conflict deferred: empty head sha, no rebase anchor",
 			slog.Int("pr_number", data.PRNumber),
@@ -214,7 +218,7 @@ func handleMergeConflictDirty(
 	// the increment for the same reason: a deferral must not burn an
 	// attempt.
 	if status.BaseBranch == "" {
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitBackoff)
 		log.Debug("merge conflict deferred: empty base branch, no rebase target",
 			slog.Int("pr_number", data.PRNumber),
@@ -239,7 +243,7 @@ func handleMergeConflictDirty(
 			slog.Any("error", fpErr),
 		)
 	} else if storedFP == fingerprint && dispatched {
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitPollInterval)
 		log.Debug("merge conflict already dispatched for this head, skipping",
 			slog.Int("pr_number", data.PRNumber),
@@ -267,11 +271,11 @@ func handleMergeConflictDirty(
 
 	switch triageVerdict {
 	case triageWait:
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitTriage)
 		return
 	case triageHandled:
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitPollInterval)
 		return
 	case triageEscalate:
@@ -296,7 +300,7 @@ func handleMergeConflictDirty(
 	// escalation reports attempts == MaxRetries + 1. A spent fix cap
 	// returns before the increment, so the reaction limit stays intact.
 	if sessionTypeBlocked(state, pending.IssueID, storage.SessionTypeFix) {
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitPollInterval)
 		log.Debug("merge conflict fix held by session type budget",
 			slog.Int("attempts", state.ReactionAttempts[rkey]),
@@ -313,7 +317,7 @@ func handleMergeConflictDirty(
 
 	if !dispatchMergeConflictContinuation(state, params, pending, data, status, now, log, ctx) {
 		state.ReactionAttempts[rkey] = attempts - 1
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitPollInterval)
 		return
 	}
@@ -480,7 +484,7 @@ func escalateMergeConflictFailure(
 		)
 	}
 
-	pending.PendingRetryAt = now.Add(pollInterval)
+	pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 	requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindMergeConflict), pending, waitPollInterval)
 }
 

@@ -54,8 +54,12 @@ func reconcileLabelReviewCommands(state *State, params ReconcileParams, log *slo
 
 	pollInterval := max(time.Duration(params.LabelReviewConfig.PollIntervalMS)*time.Millisecond, labelReviewPendingBackoffBase)
 
-	for key, pending := range state.PendingReactions {
-		if pending.Kind != ReactionKindLabelReview {
+	for _, key := range sortedPendingKeys(state, ReactionKindLabelReview) {
+		pending := state.PendingReactions[key]
+		if pending == nil {
+			continue
+		}
+		if !params.allowReaction(pending, now) {
 			continue
 		}
 		delete(state.PendingReactions, key)
@@ -89,7 +93,7 @@ func reconcileLabelReviewCommands(state *State, params ReconcileParams, log *slo
 		if fpErr != nil {
 			pending.PendingAttempts++
 			delay := max(computeReactionPendingDelay(pending.PendingAttempts), pollInterval)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			requeueReaction(state, key, pending, waitBackoff)
 			entryLog.Warn("label-review fingerprint read failed, backing off without dispatch",
 				slog.Int("pr_number", data.PRNumber),
@@ -104,7 +108,7 @@ func reconcileLabelReviewCommands(state *State, params ReconcileParams, log *slo
 		if err != nil {
 			pending.PendingAttempts++
 			delay := max(computeReactionPendingDelay(pending.PendingAttempts), pollInterval)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			requeueReaction(state, key, pending, waitBackoff)
 			entryLog.Warn("label-review journal fetch failed, retrying with backoff",
 				slog.Int("pr_number", data.PRNumber),
@@ -124,7 +128,7 @@ func reconcileLabelReviewCommands(state *State, params ReconcileParams, log *slo
 			}
 		}
 		if len(newEvents) == 0 {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
 		}
@@ -168,7 +172,7 @@ func reconcileLabelReviewCommands(state *State, params ReconcileParams, log *slo
 		if commandConfirmed && !sameKindQueuedOrRunning {
 			if sessionTypeBlocked(state, pending.IssueID, storage.SessionTypeReview) {
 				entryLog.Debug("label review held by session type budget")
-				pending.PendingRetryAt = now.Add(pollInterval)
+				pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 				requeueReaction(state, key, pending, waitPollInterval)
 				continue
 			}
@@ -228,7 +232,7 @@ func reconcileLabelReviewCommands(state *State, params ReconcileParams, log *slo
 
 			// Re-enqueue so the detection loop survives the dispatch,
 			// decoupled from the scratch workspace the session runs in.
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
 		}
@@ -242,7 +246,7 @@ func reconcileLabelReviewCommands(state *State, params ReconcileParams, log *slo
 			)
 		}
 		data.HighWaterMark = newestMark
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitPollInterval)
 	}
 }

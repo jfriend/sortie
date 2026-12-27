@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -338,6 +339,19 @@ type Orchestrator struct {
 	unaccountedTurnsCh chan unaccountedTurnsMsg
 	refreshCh          chan struct{}
 
+	// grantMu serializes the bound check and the ledger write of budget
+	// grant and revoke requests, which run off the event loop. It is held
+	// only across the store calls, never across a loop round trip.
+	grantMu sync.Mutex
+	// grantRefreshCh carries the coalesced signal that off-loop grant
+	// writes are pending a loop refresh; grantPending holds their issue
+	// ids under grantPendingMu. A signal already in the buffered channel
+	// covers every id added before the loop drains the set, so a dropped
+	// send is never a lost refresh.
+	grantRefreshCh chan struct{}
+	grantPendingMu sync.Mutex
+	grantPending   map[string]struct{}
+
 	// actionCh carries work for the event loop; only Run reads it. stopping
 	// closes once, when shutdown begins and before workers drain.
 	actionCh chan *loopAction
@@ -544,6 +558,8 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 		commentsGivenCh:                   make(chan commentsGivenMsg, eventBuf),
 		unaccountedTurnsCh:                make(chan unaccountedTurnsMsg, eventBuf),
 		refreshCh:                         make(chan struct{}, 1),
+		grantRefreshCh:                    make(chan struct{}, 1),
+		grantPending:                      map[string]struct{}{},
 		actionCh:                          make(chan *loopAction, 4),
 		stopping:                          make(chan struct{}),
 		preflightParams:                   params.PreflightParams,
@@ -978,6 +994,9 @@ func (o *Orchestrator) Run(ctx context.Context) {
 
 		case <-o.refreshCh:
 			o.handleTick(ctx)
+
+		case <-o.grantRefreshCh:
+			o.applyPendingGrantRefreshes(ctx)
 		}
 
 		if o.once != nil && ctx.Err() == nil && o.once.settled(o.state, time.Now()) {

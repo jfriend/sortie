@@ -71,8 +71,12 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		}
 	}
 
-	for key, pending := range state.PendingReactions {
-		if pending.Kind != ReactionKindAutoMerge {
+	for _, key := range sortedPendingKeys(state, ReactionKindAutoMerge) {
+		pending := state.PendingReactions[key]
+		if pending == nil {
+			continue
+		}
+		if !params.allowReaction(pending, now) {
 			continue
 		}
 		delete(state.PendingReactions, key)
@@ -132,7 +136,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 			continue
 		}
 		if err != nil {
-			delay := applyAutoMergeBackoff(state, key, pending, now, pollInterval)
+			delay := applyAutoMergeBackoff(state, key, pending, params, pollInterval)
 			entryLog.Warn("auto_merge mergeability fetch failed",
 				slog.Any("error", err),
 				slog.Int("pending_attempts", pending.PendingAttempts),
@@ -171,13 +175,13 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		// smaller diff ends it on this pass and the merge may proceed.
 		// Every other standing escalation makes no merge call.
 		if pending.escalationStands() && pending.EscalationTrigger != EscalationTriggerDiffGate {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
 		}
 
 		if mergeStatus.Draft {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			entryLog.Debug("auto_merge skipped: PR is draft",
 				slog.Int("pr_number", autoMergeData.PRNumber),
@@ -186,7 +190,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		}
 
 		if mergeStatus.Mergeability == domain.MergeabilityUnknown {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			entryLog.Debug("auto_merge deferred: mergeability unknown",
 				slog.Int("pr_number", autoMergeData.PRNumber),
@@ -195,7 +199,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		}
 
 		if mergeStatus.Mergeability != domain.MergeabilityClean && mergeStatus.Mergeability != domain.MergeabilityUnstable {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			entryLog.Debug("auto_merge deferred: PR not mergeable",
 				slog.String("state", string(mergeStatus.Mergeability)),
@@ -206,7 +210,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 
 		reviewDecision, err := params.SCMAdapter.GetReviewDecision(ctx, autoMergeData.PRNumber, autoMergeData.Owner, autoMergeData.Repo)
 		if err != nil {
-			delay := applyAutoMergeBackoff(state, key, pending, now, pollInterval)
+			delay := applyAutoMergeBackoff(state, key, pending, params, pollInterval)
 			entryLog.Warn("auto_merge review decision fetch failed",
 				slog.Any("error", err),
 				slog.Int("pending_attempts", pending.PendingAttempts),
@@ -217,7 +221,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		}
 
 		if reviewDecision != domain.ReviewDecisionApproved && reviewDecision != domain.ReviewDecisionNotRequired {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			entryLog.Debug("auto_merge deferred: review decision not approved",
 				slog.String("decision", string(reviewDecision)),
@@ -229,7 +233,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		if params.AutoMergeConfig.RequireCI {
 			ciConclusion, ciErr := params.SCMAdapter.GetCIStatus(ctx, autoMergeData.PRNumber, autoMergeData.Owner, autoMergeData.Repo)
 			if ciErr != nil {
-				delay := applyAutoMergeBackoff(state, key, pending, now, pollInterval)
+				delay := applyAutoMergeBackoff(state, key, pending, params, pollInterval)
 				entryLog.Warn("auto_merge ci status fetch failed",
 					slog.Any("error", ciErr),
 					slog.Int("pending_attempts", pending.PendingAttempts),
@@ -239,7 +243,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 				continue
 			}
 			if ciConclusion == "pending" {
-				pending.PendingRetryAt = now.Add(pollInterval)
+				pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 				requeueReaction(state, key, pending, waitPollInterval)
 				entryLog.Debug("auto_merge deferred: CI pending",
 					slog.Int("pr_number", autoMergeData.PRNumber),
@@ -247,7 +251,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 				continue
 			}
 			if ciConclusion != "success" && ciConclusion != "" {
-				pending.PendingRetryAt = now.Add(pollInterval)
+				pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 				requeueReaction(state, key, pending, waitPollInterval)
 				entryLog.Debug("auto_merge deferred: CI not green",
 					slog.String("conclusion", ciConclusion),
@@ -258,7 +262,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		}
 
 		if mergeStatus.HeadSHA == "" {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitBackoff)
 			entryLog.Debug("auto_merge deferred: missing head sha",
 				slog.Int("pr_number", autoMergeData.PRNumber),
@@ -287,7 +291,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		}
 		storedFP, dispatched, fpErr := params.Store.GetReactionFingerprint(ctx, pending.IssueID, ReactionKindAutoMerge)
 		if fpErr == nil && storedFP == fingerprint && dispatched {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			entryLog.Debug("auto_merge already attempted for this fingerprint",
 				slog.Int("pr_number", autoMergeData.PRNumber),
@@ -342,10 +346,10 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 // pending entry with the backoff reason on a transient failure.
 // Returns the chosen delay so the caller can populate the structured
 // log it emits at its own (stable, literal) message.
-func applyAutoMergeBackoff(state *State, key string, pending *PendingReaction, now time.Time, pollInterval time.Duration) time.Duration {
+func applyAutoMergeBackoff(state *State, key string, pending *PendingReaction, params ReconcileParams, pollInterval time.Duration) time.Duration {
 	pending.PendingAttempts++
 	delay := max(computeAutoMergePendingDelay(pending.PendingAttempts), pollInterval)
-	pending.PendingRetryAt = now.Add(delay)
+	pending.PendingRetryAt = freshNow(params).Add(delay)
 	requeueReaction(state, key, pending, waitBackoff)
 	return delay
 }
@@ -449,7 +453,7 @@ func postAutoMergeSuccess(state *State, params ReconcileParams, pending *Pending
 func handleMergeError(state *State, params ReconcileParams, key string, pending *PendingReaction, autoMergeData *AutoMergeReactionData, fingerprint string, err error, now time.Time, pollInterval time.Duration, log *slog.Logger, ctx context.Context, metrics domain.Metrics) {
 	var scmErr *domain.SCMError
 	if !errors.As(err, &scmErr) {
-		delay := applyAutoMergeBackoff(state, key, pending, now, pollInterval)
+		delay := applyAutoMergeBackoff(state, key, pending, params, pollInterval)
 		log.Error("auto_merge unexpected error",
 			slog.Any("error", err),
 			slog.Int("pending_attempts", pending.PendingAttempts),
@@ -476,7 +480,7 @@ func handleMergeError(state *State, params ReconcileParams, key string, pending 
 			postAutoMergeSuccess(state, params, pending, autoMergeData, domain.MergeResult{}, log, ctx)
 			return
 		}
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitPollInterval)
 		log.Warn("auto_merge conflict, retrying after poll interval",
 			slog.Any("error", scmErr),
@@ -503,7 +507,7 @@ func handleMergeError(state *State, params ReconcileParams, key string, pending 
 		escalateAutoMergeFailure(state, params, pending, state.ReactionAttempts[ReactionKey(pending.IssueID, ReactionKindAutoMerge)], EscalationTriggerRefused, fingerprint, autoMergeData, now, pollInterval, log, ctx, metrics)
 
 	case domain.ErrSCMTransport, domain.ErrSCMAPI:
-		delay := applyAutoMergeBackoff(state, key, pending, now, pollInterval)
+		delay := applyAutoMergeBackoff(state, key, pending, params, pollInterval)
 		log.Warn("auto_merge transient failure, retrying with backoff",
 			slog.Any("error", scmErr),
 			slog.Int("pending_attempts", pending.PendingAttempts),
@@ -512,7 +516,7 @@ func handleMergeError(state *State, params ReconcileParams, key string, pending 
 		metrics.IncAutoMergeReactions(outcomeError)
 
 	default:
-		delay := applyAutoMergeBackoff(state, key, pending, now, pollInterval)
+		delay := applyAutoMergeBackoff(state, key, pending, params, pollInterval)
 		log.Warn("auto_merge unexpected scm error kind, retrying",
 			slog.String("kind", string(scmErr.Kind)),
 			slog.Any("error", scmErr),
@@ -554,7 +558,7 @@ func escalateAutoMergeFailure(
 		)
 	}
 
-	pending.PendingRetryAt = now.Add(pollInterval)
+	pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 	requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindAutoMerge), pending, waitPollInterval)
 }
 

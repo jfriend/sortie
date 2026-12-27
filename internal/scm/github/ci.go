@@ -50,6 +50,7 @@ type checkRunApp struct {
 type GitHubCIProvider struct {
 	client      *httpkit.Client
 	maxLogLines int
+	logCache    *logExcerptCache
 }
 
 // NewGitHubCIProvider creates a [GitHubCIProvider] from primitives and
@@ -96,6 +97,7 @@ func NewGitHubCIProvider(maxLogLines int, adapterConfig map[string]any) (domain.
 	return &GitHubCIProvider{
 		client:      newGitHubClient(endpoint, apiKey, userAgent),
 		maxLogLines: maxLogLines,
+		logCache:    newLogExcerptCache(maxLogExcerptCacheEntries),
 	}, nil
 }
 
@@ -175,6 +177,11 @@ func (p *GitHubCIProvider) fetchLogExcerpt(ctx context.Context, owner, repo stri
 		return ""
 	}
 
+	cacheKey := logExcerptKey{owner: owner, repo: repo, jobID: failing.ID, maxLogLines: p.maxLogLines}
+	if cached, ok := p.logCache.get(cacheKey); ok {
+		return cached
+	}
+
 	// GitHub Actions creates check runs 1:1 with workflow jobs, so the
 	// check run ID doubles as the job ID for the Actions endpoints.
 	selected, reason := p.locateFailingStep(ctx, owner, repo, failing.ID)
@@ -217,6 +224,9 @@ func (p *GitHubCIProvider) fetchLogExcerpt(ctx context.Context, owner, repo stri
 		slog.DebugContext(ctx, "log excerpt fell back to the job tail",
 			slog.Int64("job_id", failing.ID),
 			slog.String("reason", reason))
+	}
+	if text != "" {
+		p.logCache.put(cacheKey, text)
 	}
 	return text
 }

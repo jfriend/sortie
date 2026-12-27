@@ -9,7 +9,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/storage"
 )
 
-func TestGrantOnLoop_BoundsRevokeAndHold(t *testing.T) {
+func TestRecordGrant_BoundsRevokeAndHold(t *testing.T) {
 	t.Parallel()
 
 	store := openInMemoryStore(t)
@@ -27,40 +27,41 @@ func TestGrantOnLoop_BoundsRevokeAndHold(t *testing.T) {
 		GrantBounds:     storage.DefaultGrantBounds(),
 	})
 
-	over := o.grantOnLoop(context.Background(), GrantRequest{
+	over := o.recordGrant(context.Background(), GrantRequest{
 		Issue: "MT-1", Kind: storage.BudgetGrantSessions, Amount: 4, Reason: "too many", ApprovedBy: "alice", Actor: "supervisor",
 	})
 	if over.Status != GrantRejected || over.Code != "grant_over_bound" {
 		t.Fatalf("over-bound status = %v %s, want rejected grant_over_bound", over.Status, over.Code)
 	}
 
-	empty := o.grantOnLoop(context.Background(), GrantRequest{
+	empty := o.recordGrant(context.Background(), GrantRequest{
 		Issue: "MT-1", Kind: storage.BudgetGrantSessions, Amount: 1, Reason: "  ", ApprovedBy: "alice", Actor: "supervisor",
 	})
 	if empty.Status != GrantRejected || empty.Code != "reason_required" {
 		t.Fatalf("blank reason = %v %s, want rejected reason_required", empty.Status, empty.Code)
 	}
 
-	unknown := o.grantOnLoop(context.Background(), GrantRequest{
+	unknown := o.recordGrant(context.Background(), GrantRequest{
 		Issue: "NO-SUCH", Kind: storage.BudgetGrantSessions, Amount: 1, Reason: "no", ApprovedBy: "alice", Actor: "supervisor",
 	})
 	if unknown.Status != GrantNotFound {
 		t.Fatalf("unknown issue = %v, want not found", unknown.Status)
 	}
 
-	blankApprover := o.grantOnLoop(context.Background(), GrantRequest{
+	blankApprover := o.recordGrant(context.Background(), GrantRequest{
 		Issue: "MT-1", Kind: storage.BudgetGrantSessions, Amount: 1, Reason: "one more", ApprovedBy: " ", Actor: "supervisor",
 	})
 	if blankApprover.Status != GrantRejected || blankApprover.Code != "approved_by_required" {
 		t.Fatalf("blank approved_by = %v %s, want rejected approved_by_required", blankApprover.Status, blankApprover.Code)
 	}
 
-	recorded := o.grantOnLoop(context.Background(), GrantRequest{
+	recorded := o.recordGrant(context.Background(), GrantRequest{
 		Issue: "MT-1", Kind: storage.BudgetGrantSessions, Amount: 2, Reason: "one more pass", ApprovedBy: "alice", Actor: "supervisor", Source: storage.BudgetGrantSourceCLI,
 	})
 	if recorded.Status != GrantRecorded {
 		t.Fatalf("grant = %v %s, want recorded", recorded.Status, recorded.Message)
 	}
+	o.applyPendingGrantRefreshes(context.Background())
 	if _, held := state.BudgetExhausted["ISS-1"]; held {
 		t.Error("BudgetExhausted still holds ISS-1, want the grant to clear a 3-of-3 session hold")
 	}
@@ -68,10 +69,11 @@ func TestGrantOnLoop_BoundsRevokeAndHold(t *testing.T) {
 		t.Errorf("IssueGrants sessions = %d, want 2", state.IssueGrants["ISS-1"].Sessions)
 	}
 
-	revoked := o.revokeGrantOnLoop(context.Background(), RevokeRequest{ID: recorded.Grant.ID, Reason: "landed", ApprovedBy: "alice", Actor: "supervisor"})
+	revoked := o.revokeGrant(context.Background(), RevokeRequest{ID: recorded.Grant.ID, Reason: "landed", ApprovedBy: "alice", Actor: "supervisor"})
 	if revoked.Status != GrantRecorded || revoked.Grant.RevokedAt == nil {
 		t.Fatalf("revoke = %+v, want the row revoked", revoked)
 	}
+	o.applyPendingGrantRefreshes(context.Background())
 	history, err := store.ListBudgetGrants(context.Background(), "ISS-1")
 	if err != nil {
 		t.Fatalf("ListBudgetGrants: %v", err)
@@ -84,7 +86,7 @@ func TestGrantOnLoop_BoundsRevokeAndHold(t *testing.T) {
 	}
 }
 
-func TestGrantOnLoop_RaisesLabelSessionBudget(t *testing.T) {
+func TestRecordGrant_RaisesLabelSessionBudget(t *testing.T) {
 	t.Parallel()
 
 	store := openInMemoryStore(t)
@@ -108,12 +110,13 @@ func TestGrantOnLoop_RaisesLabelSessionBudget(t *testing.T) {
 		GrantBounds:     storage.DefaultGrantBounds(),
 	})
 
-	recorded := o.grantOnLoop(context.Background(), GrantRequest{
+	recorded := o.recordGrant(context.Background(), GrantRequest{
 		Issue: "MT-1", Kind: storage.BudgetGrantSessions, Amount: 1, Reason: "one more pass", ApprovedBy: "alice", Actor: "supervisor", Source: storage.BudgetGrantSourceCLI,
 	})
 	if recorded.Status != GrantRecorded {
 		t.Fatalf("grant = %v %s, want recorded", recorded.Status, recorded.Message)
 	}
+	o.applyPendingGrantRefreshes(context.Background())
 	if _, held := state.BudgetExhausted["ISS-1"]; held {
 		t.Error("BudgetExhausted still holds ISS-1, want the grant to clear an 8-of-8 label hold")
 	}

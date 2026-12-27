@@ -196,7 +196,7 @@ func watchStandingPullRequest(
 	key string,
 	pending *PendingReaction,
 	dropCounter bool,
-	now time.Time,
+	params ReconcileParams,
 	pollInterval time.Duration,
 	log *slog.Logger,
 ) bool {
@@ -217,7 +217,7 @@ func watchStandingPullRequest(
 	if err != nil {
 		pending.PendingAttempts++
 		delay := max(computeReactionPendingDelay(pending.PendingAttempts), pollInterval)
-		pending.PendingRetryAt = now.Add(delay)
+		pending.PendingRetryAt = freshNow(params).Add(delay)
 		requeueReaction(state, key, pending, waitBackoff)
 		log.Warn("escalated pull request read failed, retrying with backoff",
 			slog.String("reaction_kind", pending.Kind),
