@@ -103,6 +103,22 @@ type MCPConfigParams struct {
 // the same value the orchestrator resolved.
 var toolServerWorkflowSections = []string{"tracker", "notifications", "questions"}
 
+// coreWorkflowSections are the top-level WORKFLOW.md sections that
+// belong to Sortie itself rather than to a tracker adapter. An
+// effective tracker kind naming one of them is hostile or mistaken
+// (a SORTIE_TRACKER_KIND override can name any string), and its
+// section is never scanned for $VAR references to copy into the
+// tool server environment: the tracker, notifications, and
+// questions sections above are the only core sections the tool
+// server reads.
+var coreWorkflowSections = map[string]bool{
+	"tracker": true, "notifications": true, "questions": true,
+	"agent": true, "hooks": true, "server": true, "polling": true,
+	"workspace": true, "codex": true, "claude": true, "logging": true,
+	"db": true, "budget": true, "readiness": true, "refinement": true,
+	"review": true,
+}
+
 // toolServerEnvOverrides are the SORTIE_* environment overrides (see
 // the config package's override registry) that set fields the
 // mcp-server reads: the tracker connection and the agent budget
@@ -165,7 +181,7 @@ func BuildToolServerLaunch(params MCPConfigParams) mcpconfig.StdioLaunch {
 			env[name] = value
 		}
 	}
-	for _, name := range referencedEnvNames(params.WorkflowPath) {
+	for _, name := range referencedEnvNames(params.WorkflowPath, params.ProcessEnv) {
 		if value, ok := params.ProcessEnv[name]; ok {
 			env[name] = value
 		}
@@ -197,12 +213,13 @@ func BuildToolServerLaunch(params MCPConfigParams) mcpconfig.StdioLaunch {
 
 // referencedEnvNames returns the environment variable names the
 // workflow sections the tool server reads reference with $VAR or
-// ${VAR}, plus the tracker adapter's own top-level extension section
-// when the tracker kind is a literal. An unreadable or unparseable
-// workflow yields no names: the launch then carries only the
-// per-session, override, and runtime variables, and the tool server
-// reports its own load failure as before.
-func referencedEnvNames(workflowPath string) []string {
+// ${VAR}, plus the tracker adapter's own top-level extension
+// section under the effective tracker kind (see
+// [effectiveTrackerKind]). An unreadable or unparseable workflow
+// yields no names: the launch then carries only the per-session,
+// override, and runtime variables, and the tool server reports its
+// own load failure as before.
+func referencedEnvNames(workflowPath string, processEnv map[string]string) []string {
 	if workflowPath == "" {
 		return nil
 	}
@@ -211,7 +228,7 @@ func referencedEnvNames(workflowPath string) []string {
 		return nil
 	}
 	sections := slices.Clone(toolServerWorkflowSections)
-	if kind := trackerKindLiteral(wf.Config); kind != "" && !slices.Contains(sections, kind) {
+	if kind := effectiveTrackerKind(wf.Config, processEnv); kind != "" && !slices.Contains(sections, kind) && !coreWorkflowSections[kind] {
 		sections = append(sections, kind)
 	}
 	var names []string
@@ -227,18 +244,34 @@ func referencedEnvNames(workflowPath string) []string {
 	return names
 }
 
-// trackerKindLiteral returns the tracker section's kind when it is a
-// plain string without a $ reference, and "" otherwise.
-func trackerKindLiteral(raw map[string]any) string {
+// effectiveTrackerKind resolves the tracker kind the tool server
+// will run under, following the precedence [config.NewServiceConfig]
+// applies: a non-empty SORTIE_TRACKER_KIND in the process pool wins
+// over the workflow's tracker.kind outright (the override replaces
+// the field before any $VAR expansion, and it is forwarded to the
+// tool server, which applies the same override and merges the
+// matching extension section). Without the override, the raw
+// tracker.kind is used as written, expanding a $VAR or ${VAR}
+// reference against the pool. The result is trimmed; "" means no
+// usable kind.
+func effectiveTrackerKind(raw map[string]any, processEnv map[string]string) string {
+	if override := strings.TrimSpace(processEnv["SORTIE_TRACKER_KIND"]); override != "" {
+		return override
+	}
 	tracker, ok := raw["tracker"].(map[string]any)
 	if !ok {
 		return ""
 	}
 	kind, ok := tracker["kind"].(string)
-	if !ok || strings.Contains(kind, "$") {
+	if !ok {
 		return ""
 	}
-	return kind
+	if strings.Contains(kind, "$") {
+		kind = os.Expand(kind, func(name string) string {
+			return processEnv[name]
+		})
+	}
+	return strings.TrimSpace(kind)
 }
 
 // collectEnvRefs walks value at any depth, recording every variable

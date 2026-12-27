@@ -363,6 +363,17 @@ prompt
 	return path
 }
 
+// writeWorkflowContent writes a WORKFLOW.md with exactly the given
+// content and returns its path.
+func writeWorkflowContent(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "WORKFLOW.md")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile(WORKFLOW.md): %v", err)
+	}
+	return path
+}
+
 func TestBuildToolServerLaunch(t *testing.T) {
 	t.Parallel()
 
@@ -476,6 +487,91 @@ func TestBuildToolServerLaunch(t *testing.T) {
 		for _, name := range excluded {
 			if _, present := launch.Env[name]; present {
 				t.Errorf("Env[%q] = %q, want absent (least privilege)", name, launch.Env[name])
+			}
+		}
+	})
+
+	t.Run("tracker_kind_override_selects_extension_section", func(t *testing.T) {
+		t.Parallel()
+		// SORTIE_TRACKER_KIND replaces tracker.kind before the tool
+		// server merges adapter extensions, so the referenced-$VAR
+		// scan must follow the override, not the literal in the file.
+		p := mcpParams(t.TempDir())
+		p.WorkflowPath = writeWorkflowContent(t, `---
+tracker:
+  kind: file
+file:
+  token: $FILE_TOKEN
+github:
+  token: $EXT_TOKEN
+---
+prompt
+`)
+		p.ProcessEnv = map[string]string{
+			"SORTIE_TRACKER_KIND": "github",
+			"EXT_TOKEN":           "extension-secret",
+			"FILE_TOKEN":          "file-secret",
+		}
+		launch := BuildToolServerLaunch(p)
+		if got := launch.Env["EXT_TOKEN"]; got != "extension-secret" {
+			t.Errorf("Env[EXT_TOKEN] = %q, want the github extension section's token (SORTIE_TRACKER_KIND=github)", got)
+		}
+		if got := launch.Env["SORTIE_TRACKER_KIND"]; got != "github" {
+			t.Errorf("Env[SORTIE_TRACKER_KIND] = %q, want %q", got, "github")
+		}
+		if _, present := launch.Env["FILE_TOKEN"]; present {
+			t.Errorf("Env[FILE_TOKEN] = %q, want absent: the override names github, so the file section is never read", launch.Env["FILE_TOKEN"])
+		}
+	})
+
+	t.Run("tracker_kind_var_reference_selects_extension_section", func(t *testing.T) {
+		t.Parallel()
+		p := mcpParams(t.TempDir())
+		p.WorkflowPath = writeWorkflowContent(t, `---
+tracker:
+  kind: $TRACKER_KIND_VAR
+jira:
+  api_token: $JIRA_EXT_TOKEN
+---
+prompt
+`)
+		p.ProcessEnv = map[string]string{
+			"TRACKER_KIND_VAR": "jira",
+			"JIRA_EXT_TOKEN":   "jira-secret",
+		}
+		launch := BuildToolServerLaunch(p)
+		if got := launch.Env["JIRA_EXT_TOKEN"]; got != "jira-secret" {
+			t.Errorf("Env[JIRA_EXT_TOKEN] = %q, want the jira extension section's token (tracker.kind=$TRACKER_KIND_VAR=jira)", got)
+		}
+		if got := launch.Env["TRACKER_KIND_VAR"]; got != "jira" {
+			t.Errorf("Env[TRACKER_KIND_VAR] = %q, want %q: the tracker section itself is scanned", got, "jira")
+		}
+	})
+
+	t.Run("tracker_kind_override_naming_core_section_pulls_no_secrets", func(t *testing.T) {
+		t.Parallel()
+		for _, hostile := range []string{"agent", "hooks"} {
+			p := mcpParams(t.TempDir())
+			p.WorkflowPath = writeWorkflowContent(t, `---
+tracker:
+  kind: file
+agent:
+  command: $AGENT_SECRET
+hooks:
+  url: $HOOK_SECRET
+---
+prompt
+`)
+			p.ProcessEnv = map[string]string{
+				"SORTIE_TRACKER_KIND": hostile,
+				"AGENT_SECRET":        "agent-secret",
+				"HOOK_SECRET":         "hook-secret",
+			}
+			launch := BuildToolServerLaunch(p)
+			for _, name := range []string{"AGENT_SECRET", "HOOK_SECRET"} {
+				if _, present := launch.Env[name]; present {
+					t.Errorf("SORTIE_TRACKER_KIND=%s: Env[%q] = %q, want absent: a core section is never scanned as a tracker extension", hostile, name, launch.Env[name])
+				}
 			}
 		}
 	})
