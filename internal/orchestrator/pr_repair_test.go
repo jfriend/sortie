@@ -172,7 +172,7 @@ func newPRRepairHarness(t *testing.T, dbPath string, cands ...domain.PRRepairCan
 func (h *prRepairHarness) pass() map[int]PRRepairOutcome {
 	h.t.Helper()
 	h.now = h.now.Add(2 * time.Minute)
-	outs := runPRRepairPass(context.Background(), h.state, h.rt, h.tracker, "sortie:review", func(string) {}, nil)
+	outs := runPRRepairPass(context.Background(), h.state, h.rt, h.tracker, "sortie:review", func(string) {}, nil, nil, nil)
 	m := map[int]PRRepairOutcome{}
 	for _, o := range outs {
 		m[o.PRNumber] = o
@@ -504,7 +504,7 @@ func TestPRRepair_PollInterval(t *testing.T) {
 	h.pass()
 	h.clearRetry("101")
 	h.now = h.now.Add(-90 * time.Second) // only 30 s after the last pass
-	if outs := runPRRepairPass(context.Background(), h.state, h.rt, h.tracker, "sortie:review", func(string) {}, nil); outs != nil {
+	if outs := runPRRepairPass(context.Background(), h.state, h.rt, h.tracker, "sortie:review", func(string) {}, nil, nil, nil); outs != nil {
 		t.Fatalf("pass ran inside the poll interval: %v", outs)
 	}
 }
@@ -537,5 +537,104 @@ func TestBuildPRRepairConfig(t *testing.T) {
 	}
 	if !isKnownReactionKind(ReactionKindPRRepair) {
 		t.Error("pr-repair is not a registered reaction kind, so its retry would not dispatch in the handoff state")
+	}
+}
+
+// prRepairTrackerAdapter exposes the fake tracker through the full
+// TrackerAdapter interface reconcilePRRepair requires.
+type prRepairTrackerAdapter struct {
+	domain.TrackerAdapter
+	inner *prRepairFakeTracker
+}
+
+func (a prRepairTrackerAdapter) FetchIssueStatesAndLabelsByIDs(ctx context.Context, ids []string) (map[string]domain.IssueStateAndLabels, error) {
+	return a.inner.FetchIssueStatesAndLabelsByIDs(ctx, ids)
+}
+
+func (a prRepairTrackerAdapter) AddLabel(ctx context.Context, issueID, label string) error {
+	return a.inner.AddLabel(ctx, issueID, label)
+}
+
+func (a prRepairTrackerAdapter) CommentIssue(ctx context.Context, issueID, text string) (string, error) {
+	return a.inner.CommentIssue(ctx, issueID, text)
+}
+
+// advancingPRRepairSource advances a test clock on every file read, so
+// a pass's wall-clock consumption is visible to the tick budget.
+type advancingPRRepairSource struct {
+	src     *prRepairFakeSource
+	onFiles func()
+}
+
+func (s advancingPRRepairSource) ListPRRepairCandidates(ctx context.Context, owner, repo, prefix string) ([]domain.PRRepairCandidate, error) {
+	return s.src.ListPRRepairCandidates(ctx, owner, repo, prefix)
+}
+
+func (s advancingPRRepairSource) ListPullRequestFiles(ctx context.Context, owner, repo string, n int) ([]domain.PRFile, error) {
+	if s.onFiles != nil {
+		s.onFiles()
+	}
+	return s.src.ListPullRequestFiles(ctx, owner, repo, n)
+}
+
+// TestPRRepairPassRespectsTickBudgetAndCompletionCadence proves the
+// pr-repair pass is under the tick budget: its first candidate's read
+// blows the budget, so the remaining candidates wait for a later tick,
+// and nextPollAt is booked from completion time, not pass start.
+func TestPRRepairPassRespectsTickBudgetAndCompletionCadence(t *testing.T) {
+	t.Parallel()
+
+	h := newPRRepairHarness(t, "",
+		conflicting(prRepairCandidate(101, "ISSUE-1")),
+		conflicting(prRepairCandidate(102, "ISSUE-2")),
+		conflicting(prRepairCandidate(103, "ISSUE-3")),
+	)
+	nowVal := prRepairT0
+	clock := func() time.Time { return nowVal }
+	h.rt.Now = clock
+	h.rt.Source = advancingPRRepairSource{
+		src: h.source,
+		onFiles: func() {
+			nowVal = nowVal.Add(10 * time.Minute)
+		},
+	}
+
+	params := ReconcileParams{
+		PRRepair:       h.rt,
+		TrackerAdapter: prRepairTrackerAdapter{inner: h.tracker},
+		HandoffState:   "sortie:review",
+		OnRetryFire:    func(string) {},
+		NowFunc:        clock,
+		tickBudget: &reactionTickBudget{
+			start:   prRepairT0,
+			limit:   time.Minute,
+			nowFn:   clock,
+			granted: map[string]bool{},
+			first:   map[string]string{},
+		},
+	}
+
+	reconcilePRRepair(h.state, params, nil, context.Background())
+
+	if h.source.fileReads != 1 {
+		t.Fatalf("ListPullRequestFiles calls = %d, want 1 (budget blown after first candidate)", h.source.fileReads)
+	}
+	if len(h.state.RetryAttempts) != 1 {
+		t.Fatalf("dispatched continuations = %d, want 1: %v", len(h.state.RetryAttempts), h.state.RetryAttempts)
+	}
+	if _, ok := h.state.RetryAttempts["ISSUE-1"]; !ok {
+		t.Fatalf("first candidate not dispatched: %v", h.state.RetryAttempts)
+	}
+	for _, n := range []int{102, 103} {
+		if _, found, err := h.store.GetPRRepairRecord(context.Background(), "example", "repo", n); err != nil || found {
+			t.Errorf("PR %d record found=%v err=%v, want deferred without a record", n, found, err)
+		}
+	}
+
+	// Completion time is base+10m (one slow read); the next poll is
+	// booked one poll interval (60s) after that, not after pass start.
+	wantNext := prRepairT0.Add(10*time.Minute + time.Minute)
+	if !h.rt.nextPollAt.Equal(wantNext) {
+		t.Errorf("nextPollAt = %v, want %v (completion-time booking)", h.rt.nextPollAt, wantNext)
 	}
 }

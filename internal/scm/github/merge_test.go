@@ -610,7 +610,7 @@ func combinedStatusPageJSON(t *testing.T, n int, state string) []byte {
 }
 
 // checkRunsPageJSON builds one check-runs page carrying n same-status
-// entries, matching the wire shape [decodeCheckRunsPage] unmarshals.
+// entries, matching the wire shape the check-runs fetch unmarshals.
 func checkRunsPageJSON(t *testing.T, n int, status, conclusion string) []byte {
 	t.Helper()
 	runs := make([]map[string]string, n)
@@ -653,6 +653,7 @@ func TestGetCIStatus_Pagination_FailingSignalOnSecondPage(t *testing.T) {
 				_, _ = w.Write(checkRunsPageJSON(t, 1, "completed", "failure"))
 				return
 			}
+			w.Header().Set("Link", "<http://"+r.Host+"/repos/owner/repo/commits/abc123/check-runs?page=2>; rel=\"next\"")
 			_, _ = w.Write(checkRunsPageJSON(t, 100, "completed", "success"))
 		}
 	}))

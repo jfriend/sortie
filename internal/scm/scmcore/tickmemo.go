@@ -47,3 +47,17 @@ func MemoOnce[T any](ctx context.Context, key string, fetch func() (T, error)) (
 	memo.values[key] = value
 	return value, nil
 }
+
+// Forget drops the cached value for key, so the next [MemoOnce] for it
+// fetches again. A write that changes the underlying resource (a merge)
+// uses it to keep later reads in the same tick honest. Without a tick
+// memo in ctx it does nothing.
+func Forget(ctx context.Context, key string) {
+	memo, ok := ctx.Value(tickMemoKey{}).(*tickMemo)
+	if !ok || memo == nil {
+		return
+	}
+	memo.mu.Lock()
+	defer memo.mu.Unlock()
+	delete(memo.values, key)
+}

@@ -118,6 +118,12 @@ func reconcileMergeCompletion(state *State, params ReconcileParams, log *slog.Lo
 	terminalSet := stateSet(params.TerminalStates)
 
 	for _, entry := range due {
+		if !params.allowReaction(entry.pending, freshNow(params)) {
+			// The batched read spent the tick budget: this entry's
+			// per-entry calls wait for the next tick, still due.
+			state.PendingReactions[entry.key] = entry.pending
+			continue
+		}
 		processMergeCompletionEntry(state, params, entry, statesByID, terminalSet, now, pollInterval, log, ctx)
 	}
 }

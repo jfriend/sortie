@@ -70,9 +70,25 @@ type pullRequestResponse struct {
 	} `json:"base"`
 }
 
+// pullRequestMemoKey is the tick-memo key for one pull request read.
+func pullRequestMemoKey(owner, repo string, prNumber int) string {
+	return fmt.Sprintf("github:pull-request:%s/%s:%d", owner, repo, prNumber)
+}
+
 // fetchPullRequest issues GET /repos/{owner}/{repo}/pulls/{prNumber}
-// and decodes the response into pullRequestResponse.
+// and decodes the response into pullRequestResponse. Within a tick
+// memo scope the read is shared across passes; a successful merge
+// forgets it (see MergePR) so later reads in the tick see fresh state.
 func (a *GitHubSCMAdapter) fetchPullRequest(ctx context.Context, prNumber int, owner, repo string) (pullRequestResponse, error) {
+	return scmcore.MemoOnce(ctx, pullRequestMemoKey(owner, repo, prNumber), func() (pullRequestResponse, error) {
+		return a.fetchPullRequestUncached(ctx, prNumber, owner, repo)
+	})
+}
+
+// fetchPullRequestUncached is fetchPullRequest without the tick memo,
+// for reads that must observe the latest state (merge-conflict
+// resolution).
+func (a *GitHubSCMAdapter) fetchPullRequestUncached(ctx context.Context, prNumber int, owner, repo string) (pullRequestResponse, error) {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d", url.PathEscape(owner), url.PathEscape(repo), prNumber)
 	body, _, err := a.client.Get(ctx, path, nil)
 	if err != nil {
@@ -120,20 +136,6 @@ func decodeCombinedStatusPage(body []byte) ([]combinedStatusRun, error) {
 		}
 	}
 	return combined.Statuses, nil
-}
-
-// decodeCheckRunsPage decodes one page of the check-runs response and
-// returns its check runs array.
-func decodeCheckRunsPage(body []byte) ([]githubCheckRun, error) {
-	var checks checkRunsResponse
-	if err := json.Unmarshal(body, &checks); err != nil {
-		return nil, &domain.SCMError{
-			Kind:    domain.ErrSCMPayload,
-			Message: "failed to parse check runs response",
-			Err:     err,
-		}
-	}
-	return checks.CheckRuns, nil
 }
 
 // mapCombinedStatusRun normalizes one combined-status entry's state to a
@@ -195,21 +197,9 @@ func (a *GitHubSCMAdapter) GetCIStatus(ctx context.Context, prNumber int, owner,
 		return "", scmcore.AsSCMError(statusErr)
 	}
 
-	// Check runs, walked the same way and for the same reason.
-	checksPath := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs",
-		url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(pr.Head.SHA))
-	checksPaginator := httpkit.NewPagePaginator(a.client, checksPath, url.Values{}, decodeCheckRunsPage, httpkit.PageOptions{
-		PageParam: "page",
-		SizeParam: "per_page",
-		PageSize:  100,
-		MaxPages:  maxCIPages,
-		OnLimitReached: func(limit int) {
-			slog.WarnContext(ctx, "response truncated at page limit",
-				slog.String("path", checksPath),
-				slog.Int("max_pages", limit))
-		},
-	})
-	checkRuns, checksErr := checksPaginator.All(ctx)
+	// Check runs for the head commit, shared with the CI provider's
+	// read through the tick memo when both run in one tick.
+	checkRuns, checksErr := fetchAllCheckRuns(ctx, a.client, owner, repo, pr.Head.SHA)
 	if checksErr != nil {
 		return "", scmcore.AsSCMError(checksErr)
 	}
@@ -375,6 +365,9 @@ func (a *GitHubSCMAdapter) MergePR(ctx context.Context, prNumber int, owner, rep
 		}
 	}
 
+	// The merge changed the pull request; a later read in this tick
+	// must not reuse the pre-merge snapshot.
+	scmcore.Forget(ctx, pullRequestMemoKey(owner, repo, prNumber))
 	return domain.MergeResult{
 		SHA:     mr.SHA,
 		Merged:  true,
@@ -391,7 +384,7 @@ func (a *GitHubSCMAdapter) MergePR(ctx context.Context, prNumber int, owner, rep
 // a stale-head 409. A failed re-read returns the original conflict
 // unchanged, at most delaying the outcome by one retry cycle.
 func (a *GitHubSCMAdapter) resolveMergeConflict(ctx context.Context, prNumber int, owner, repo string, scm *domain.SCMError) *domain.SCMError {
-	pr, readErr := a.fetchPullRequest(ctx, prNumber, owner, repo)
+	pr, readErr := a.fetchPullRequestUncached(ctx, prNumber, owner, repo)
 	if readErr == nil && pr.Merged {
 		return scmcore.AlreadyMergedConflict(scm.Message, scm.Err)
 	}

@@ -19,6 +19,7 @@ type countingSCM struct {
 	pending      []domain.ReviewComment
 	bot          []domain.ReviewComment
 	mergeCalls   int
+	mergePRCalls int
 	pendingCalls int
 	botCalls     int
 	decisionCall int
@@ -61,7 +62,8 @@ func (s *countingSCM) GetMergeability(context.Context, int, string, string) (dom
 }
 
 func (s *countingSCM) MergePR(context.Context, int, string, string, domain.MergeStrategy, string, string, string) (domain.MergeResult, error) {
-	return domain.MergeResult{}, nil
+	s.mergePRCalls++
+	return domain.MergeResult{Merged: true}, nil
 }
 
 func (s *countingSCM) DeleteBranch(context.Context, string, string, string) error { return nil }
@@ -403,5 +405,123 @@ func TestMemoSCMForwardsOptionalCapabilities(t *testing.T) {
 	}
 	if _, ok := plain.(AutoMergeScopeVerifier); ok {
 		t.Error("wrapper around a plain adapter satisfies AutoMergeScopeVerifier, want neither capability")
+	}
+}
+
+// TestMemoSCMAdapterMergeForgetsMergeability proves a successful merge
+// invalidates the tick's cached mergeability read, so the
+// merge-completion pass later in the same tick re-reads the PR.
+func TestMemoSCMAdapterMergeForgetsMergeability(t *testing.T) {
+	t.Parallel()
+
+	inner := &countingSCM{mergeStatus: domain.PRMergeStatus{HeadSHA: "abc"}}
+	scm := memoizeSCM(inner)
+	ctx := context.Background()
+
+	for i := range 2 {
+		if _, err := scm.GetMergeability(ctx, 7, "acme", "widgets"); err != nil {
+			t.Fatalf("GetMergeability call %d: %v", i, err)
+		}
+	}
+	if inner.mergeCalls != 1 {
+		t.Fatalf("inner GetMergeability calls before merge = %d, want 1", inner.mergeCalls)
+	}
+	if _, err := scm.MergePR(ctx, 7, "acme", "widgets", domain.StrategyMerge, "", "", "abc"); err != nil {
+		t.Fatalf("MergePR: %v", err)
+	}
+	if _, err := scm.GetMergeability(ctx, 7, "acme", "widgets"); err != nil {
+		t.Fatalf("GetMergeability after merge: %v", err)
+	}
+	if inner.mergeCalls != 2 {
+		t.Errorf("inner GetMergeability calls after merge = %d, want 2 (cached read forgotten)", inner.mergeCalls)
+	}
+	if inner.mergePRCalls != 1 {
+		t.Errorf("inner MergePR calls = %d, want 1", inner.mergePRCalls)
+	}
+}
+
+// TestReactionBudgetPerPassGuarantee proves the tick budget cannot
+// starve a later pass: the CI pass runs first and its provider read
+// blows the whole-tick wall-clock budget, yet the merge-conflict pass
+// still serves its first due entry on the same tick, and its second
+// entry on the next tick.
+func TestReactionBudgetPerPassGuarantee(t *testing.T) {
+	t.Parallel()
+
+	base := retrySlotBaseTime()
+	nowVal := base
+	nowFn := func() time.Time { return nowVal }
+
+	state := NewState(5000, 4, 0, nil, AgentTotals{})
+	seed := func(issueID, kind string, data any) {
+		key := ReactionKey(issueID, kind)
+		state.PendingReactions[key] = &PendingReaction{
+			IssueID: issueID, Identifier: issueID + "-ident", DisplayID: issueID + "-ident",
+			Attempt: 1, Kind: kind, CreatedAt: base, KindData: data,
+		}
+	}
+	seed("BUD-CI", ReactionKindCI, &CIReactionData{PRNumber: 76, Owner: "acme", Repo: "widgets", Branch: "feature/b"})
+	seed("BUD-MC1", ReactionKindMergeConflict, &MergeConflictReactionData{PRNumber: 77, Owner: "acme", Repo: "widgets", Branch: "feature/b"})
+	seed("BUD-MC2", ReactionKindMergeConflict, &MergeConflictReactionData{PRNumber: 78, Owner: "acme", Repo: "widgets", Branch: "feature/b"})
+
+	scm := &countingSCM{mergeStatus: domain.PRMergeStatus{
+		HeadSHA: "sha-x", Mergeability: domain.MergeabilityClean, BranchName: "feature/b",
+	}}
+	// Every provider read is slow: it eats ten minutes of wall clock.
+	scm.onMerge = func() { nowVal = nowVal.Add(10 * time.Minute) }
+	ci := &countingCI{result: domain.CIResult{Status: domain.CIStatusPassing}}
+
+	params := retrySlotParams(newRetrySlotStore(), ci, scm, nil, nowFn)
+	params.ReactionTickBudget = time.Minute
+	params.MergeConflictReactionConfigured = true
+	params.MergeConflictPendingTTL = 2 * time.Hour
+
+	mc1Key := ReactionKey("BUD-MC1", ReactionKindMergeConflict)
+	mc2Key := ReactionKey("BUD-MC2", ReactionKindMergeConflict)
+
+	ReconcileRunningIssues(state, params)
+
+	// CI consumed its read (advancing the clock past the budget), then
+	// merge-conflict still served its first due entry on this tick.
+	if scm.mergeCalls != 2 {
+		t.Fatalf("tick 1 GetMergeability calls = %d, want 2 (ci + first merge-conflict)", scm.mergeCalls)
+	}
+	mc1 := state.PendingReactions[mc1Key]
+	if mc1 == nil {
+		t.Fatal("tick 1: first merge-conflict entry missing after requeue")
+	}
+	wantMC1 := base.Add(20*time.Minute + time.Minute)
+	if !mc1.PendingRetryAt.Equal(wantMC1) {
+		t.Errorf("tick 1: first merge-conflict PendingRetryAt = %v, want %v", mc1.PendingRetryAt, wantMC1)
+	}
+	mc2 := state.PendingReactions[mc2Key]
+	if mc2 == nil {
+		t.Fatal("tick 1: second merge-conflict entry missing; want left pending untouched")
+	}
+	if !mc2.PendingRetryAt.IsZero() {
+		t.Errorf("tick 1: second merge-conflict PendingRetryAt = %v, want untouched (zero)", mc2.PendingRetryAt)
+	}
+
+	// Tick 2 at MC1's due time: MC2 is earliest due and is served; MC1
+	// waits again behind the blown budget rather than starving MC2.
+	nowVal = wantMC1
+	ReconcileRunningIssues(state, params)
+
+	if scm.mergeCalls != 4 {
+		t.Fatalf("tick 2 GetMergeability calls = %d, want 4 (CI recheck + MC2 served)", scm.mergeCalls)
+	}
+	mc2 = state.PendingReactions[mc2Key]
+	if mc2 == nil {
+		t.Fatal("tick 2: second merge-conflict entry missing after requeue")
+	}
+	// Tick 2 reads again in pass order: the CI watch (call 3, clock to
+	// base+31m) runs before merge-conflict serves MC2 (call 4, clock
+	// to base+41m), which requeues one poll interval later.
+	wantMC2 := base.Add(42 * time.Minute)
+	if !mc2.PendingRetryAt.Equal(wantMC2) {
+		t.Errorf("tick 2: second merge-conflict PendingRetryAt = %v, want %v", mc2.PendingRetryAt, wantMC2)
+	}
+	if again := state.PendingReactions[mc1Key]; again == nil || !again.PendingRetryAt.Equal(wantMC1) {
+		t.Errorf("tick 2: first merge-conflict entry = %+v, want untouched at %v", again, wantMC1)
 	}
 }

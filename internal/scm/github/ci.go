@@ -143,10 +143,24 @@ func (p *GitHubCIProvider) FetchCIStatus(ctx context.Context, owner, repo, ref s
 }
 
 func (p *GitHubCIProvider) fetchAllCheckRuns(ctx context.Context, owner, repo, ref string) ([]githubCheckRun, error) {
+	return fetchAllCheckRuns(ctx, p.client, owner, repo, ref)
+}
+
+// fetchAllCheckRuns walks the check-runs list for one commit ref. Within
+// a tick memo scope the decoded list is fetched once and shared between
+// the CI provider and the SCM adapter's CI reads; callers only read the
+// runs (normalizing copies), never mutate them. Failures are not cached.
+func fetchAllCheckRuns(ctx context.Context, client *httpkit.Client, owner, repo, ref string) ([]githubCheckRun, error) {
+	return scmcore.MemoOnce(ctx, fmt.Sprintf("github:check-runs:%s/%s@%s", owner, repo, ref), func() ([]githubCheckRun, error) {
+		return fetchAllCheckRunsUncached(ctx, client, owner, repo, ref)
+	})
+}
+
+func fetchAllCheckRunsUncached(ctx context.Context, client *httpkit.Client, owner, repo, ref string) ([]githubCheckRun, error) {
 	path := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(ref))
 	params := url.Values{"per_page": {"100"}}
 
-	paginator := httpkit.NewLinkPaginator(p.client, path, params, func(body []byte) ([]githubCheckRun, error) {
+	paginator := httpkit.NewLinkPaginator(client, path, params, func(body []byte) ([]githubCheckRun, error) {
 		var resp checkRunsResponse
 		if err := json.Unmarshal(body, &resp); err != nil {
 			return nil, &domain.TrackerError{

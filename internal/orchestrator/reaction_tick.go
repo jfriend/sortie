@@ -178,7 +178,14 @@ func (m *memoSCMAdapter) GetMergeability(ctx context.Context, prNumber int, owne
 }
 
 func (m *memoSCMAdapter) MergePR(ctx context.Context, prNumber int, owner, repo string, strategy domain.MergeStrategy, commitTitle, commitMessage, expectedHeadSHA string) (domain.MergeResult, error) {
-	return m.inner.MergePR(ctx, prNumber, owner, repo, strategy, commitTitle, commitMessage, expectedHeadSHA)
+	result, err := m.inner.MergePR(ctx, prNumber, owner, repo, strategy, commitTitle, commitMessage, expectedHeadSHA)
+	if err == nil {
+		// The merge changed the pull request: a later pass in this tick
+		// (merge-completion runs last) must re-read its state instead of
+		// reusing the pre-merge snapshot.
+		delete(m.mergeability, prKey{owner, repo, prNumber})
+	}
+	return result, err
 }
 
 func (m *memoSCMAdapter) DeleteBranch(ctx context.Context, owner, repo, branch string) error {
@@ -255,26 +262,59 @@ func sortedPendingKeys(state *State, kind string) []string {
 }
 
 // reactionTickBudget bounds the wall clock one tick spends reconciling
-// due reaction entries. It is shared by every pass of the tick.
+// due reaction entries. It is shared by every pass of the tick, but the
+// guarantee is per pass, keyed by reaction kind: the first due entry a
+// pass presents always runs, so a pass earlier in the fixed tick order
+// cannot starve a later one. Every later due entry runs only while the
+// shared wall-clock budget remains. Re-checking an entry already
+// admitted in this tick is stable: the pass's first entry always
+// proceeds, later admitted entries proceed only while budget remains,
+// so a pass with a batched read between collection and processing can
+// defer its tail without losing its guaranteed slot.
 type reactionTickBudget struct {
-	start        time.Time
-	limit        time.Duration
-	nowFn        func() time.Time
-	dueProcessed int
+	start   time.Time
+	limit   time.Duration
+	nowFn   func() time.Time
+	granted map[string]bool
+	first   map[string]string
 }
 
-func (b *reactionTickBudget) allow(entry *PendingReaction, now time.Time) bool {
-	if b == nil || b.limit <= 0 {
+func (b *reactionTickBudget) allowKey(kind, key string, due bool) bool {
+	if b == nil || b.limit <= 0 || !due {
 		return true
 	}
-	if !entry.PendingRetryAt.IsZero() && entry.PendingRetryAt.After(now) {
+	if b.granted == nil {
+		b.granted = map[string]bool{}
+	}
+	if b.first == nil {
+		b.first = map[string]string{}
+	}
+	id := kind + "\x00" + key
+	if b.granted[id] {
+		return b.first[kind] == id || b.nowFn().Before(b.start.Add(b.limit))
+	}
+	if _, seen := b.first[kind]; !seen {
+		b.first[kind] = id
+		b.granted[id] = true
 		return true
 	}
-	if b.dueProcessed == 0 || b.nowFn().Before(b.start.Add(b.limit)) {
-		b.dueProcessed++
+	if b.nowFn().Before(b.start.Add(b.limit)) {
+		b.granted[id] = true
 		return true
 	}
 	return false
+}
+
+func (b *reactionTickBudget) allow(entry *PendingReaction, now time.Time) bool {
+	due := entry.PendingRetryAt.IsZero() || !entry.PendingRetryAt.After(now)
+	return b.allowKey(entry.Kind, entry.IssueID, due)
+}
+
+// allowPass gates one unit of pass work that has no pending-reaction
+// entry of its own (pr-repair candidates). The key identifies the unit
+// within the pass so re-checks follow the same rule as entries.
+func (b *reactionTickBudget) allowPass(kind, key string) bool {
+	return b.allowKey(kind, key, true)
 }
 
 func (p ReconcileParams) allowReaction(entry *PendingReaction, now time.Time) bool {
