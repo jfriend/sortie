@@ -68,8 +68,12 @@ func reconcileMergeCompletion(state *State, params ReconcileParams, log *slog.Lo
 	pollInterval := max(time.Duration(params.MergeCompletionConfig.PollIntervalMS)*time.Millisecond, mergeCompletionPendingBackoffBase)
 
 	var due []mergeCompletionDueEntry
-	for key, pending := range state.PendingReactions {
-		if pending.Kind != ReactionKindMergeCompletion {
+	for _, key := range sortedPendingKeys(state, ReactionKindMergeCompletion) {
+		pending := state.PendingReactions[key]
+		if pending == nil {
+			continue
+		}
+		if !params.allowReaction(pending, now) {
 			continue
 		}
 		delete(state.PendingReactions, key)
@@ -103,7 +107,7 @@ func reconcileMergeCompletion(state *State, params ReconcileParams, log *slog.Lo
 	statesByID, err := params.TrackerAdapter.FetchIssueStatesByIDs(ctx, issueIDs)
 	if err != nil {
 		for _, entry := range due {
-			backoffMergeCompletionReenqueue(state, entry.key, entry.pending, now, pollInterval)
+			backoffMergeCompletionReenqueue(state, entry.key, entry.pending, params, pollInterval)
 		}
 		log.Warn("merge_completion issue state read failed",
 			slog.Any("error", err),
@@ -114,6 +118,12 @@ func reconcileMergeCompletion(state *State, params ReconcileParams, log *slog.Lo
 	terminalSet := stateSet(params.TerminalStates)
 
 	for _, entry := range due {
+		if !params.allowReaction(entry.pending, freshNow(params)) {
+			// The batched read spent the tick budget: this entry's
+			// per-entry calls wait for the next tick, still due.
+			state.PendingReactions[entry.key] = entry.pending
+			continue
+		}
 		processMergeCompletionEntry(state, params, entry, statesByID, terminalSet, now, pollInterval, log, ctx)
 	}
 }
@@ -165,7 +175,7 @@ func processMergeCompletionEntry(
 	stateName, known := statesByID[pending.IssueID]
 	if !known {
 		if pending.escalationStands() {
-			confirmMergeCompletionExit(state, params, key, pending, stateName, now, pollInterval, entryLog, ctx)
+			confirmMergeCompletionExit(state, params, key, pending, stateName, pollInterval, entryLog, ctx)
 			return
 		}
 		clearMergeCompletionMissingSHAObservation(params.Store, pending.IssueID, entryLog, ctx)
@@ -184,13 +194,13 @@ func processMergeCompletionEntry(
 		return
 	}
 	if _, claimed := state.Claimed[pending.IssueID]; claimed {
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitRetrySlot)
 		return
 	}
 	if !strings.EqualFold(stateName, params.HandoffState) {
 		if pending.escalationStands() {
-			confirmMergeCompletionExit(state, params, key, pending, stateName, now, pollInterval, entryLog, ctx)
+			confirmMergeCompletionExit(state, params, key, pending, stateName, pollInterval, entryLog, ctx)
 			return
 		}
 		clearMergeCompletionMissingSHAObservation(params.Store, pending.IssueID, entryLog, ctx)
@@ -212,7 +222,7 @@ func processMergeCompletionEntry(
 			)
 			return
 		}
-		backoffMergeCompletionReenqueue(state, key, pending, now, pollInterval)
+		backoffMergeCompletionReenqueue(state, key, pending, params, pollInterval)
 		entryLog.Warn("merge_completion mergeability fetch failed, retrying with backoff",
 			slog.Any("error", mergeErr),
 			slog.Int("pending_attempts", pending.PendingAttempts),
@@ -229,7 +239,7 @@ func processMergeCompletionEntry(
 			entryLog,
 			ctx,
 		)
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitPollInterval)
 		return
 	}
@@ -244,7 +254,7 @@ func processMergeCompletionEntry(
 	// startup runs the normal path once, because the undispatched
 	// fingerprint row is what lets a restart resume the attempt.
 	if pending.escalationStands() && !pending.resumeAfterRestart {
-		requeueMergeCompletionAtPollInterval(state, key, pending, now, pollInterval)
+		requeueMergeCompletionAtPollInterval(state, key, pending, params, pollInterval)
 		return
 	}
 	pending.resumeAfterRestart = false
@@ -255,7 +265,7 @@ func processMergeCompletionEntry(
 	}
 
 	if upsertErr := params.Store.UpsertReactionFingerprint(ctx, pending.IssueID, ReactionKindMergeCompletion, status.MergeCommitSHA); upsertErr != nil {
-		backoffMergeCompletionReenqueue(state, key, pending, now, pollInterval)
+		backoffMergeCompletionReenqueue(state, key, pending, params, pollInterval)
 		entryLog.Warn("failed to upsert merge_completion reaction fingerprint",
 			slog.Any("error", upsertErr),
 		)
@@ -263,7 +273,7 @@ func processMergeCompletionEntry(
 	}
 	storedFP, dispatched, fpErr := params.Store.GetReactionFingerprint(ctx, pending.IssueID, ReactionKindMergeCompletion)
 	if fpErr != nil {
-		backoffMergeCompletionReenqueue(state, key, pending, now, pollInterval)
+		backoffMergeCompletionReenqueue(state, key, pending, params, pollInterval)
 		entryLog.Warn("failed to read merge_completion reaction fingerprint",
 			slog.Any("error", fpErr),
 		)
@@ -332,7 +342,7 @@ func handleMergeCompletionMissingSHA(
 		now,
 	)
 	if err != nil {
-		backoffMergeCompletionReenqueue(state, key, pending, now, pollInterval)
+		backoffMergeCompletionReenqueue(state, key, pending, params, pollInterval)
 		log.Warn("failed to persist merge_completion missing-SHA observation",
 			slog.Any("error", err),
 			slog.String("repository", data.Owner+"/"+data.Repo),
@@ -344,7 +354,7 @@ func handleMergeCompletionMissingSHA(
 	waited := max(now.Sub(observation.FirstObservedAt), time.Duration(0))
 	if observation.Dispatched {
 		beginEscalation(ctx, state, params.Store, pending, EscalationTriggerMissingMergeCommit, identity, now, log)
-		requeueMergeCompletionAtPollInterval(state, key, pending, now, pollInterval)
+		requeueMergeCompletionAtPollInterval(state, key, pending, params, pollInterval)
 		log.Error("merge_completion missing-SHA escalation already delivered, still watching",
 			slog.String("repository", data.Owner+"/"+data.Repo),
 			slog.Int("pr_number", data.PRNumber),
@@ -354,7 +364,7 @@ func handleMergeCompletionMissingSHA(
 		return
 	}
 	if waited < mergeCompletionMissingSHAGracePeriod {
-		backoffMergeCompletionReenqueue(state, key, pending, now, pollInterval)
+		backoffMergeCompletionReenqueue(state, key, pending, params, pollInterval)
 		log.Warn("merge_completion merged pull request reported no merge commit, waiting with backoff",
 			slog.String("repository", data.Owner+"/"+data.Repo),
 			slog.Int("pr_number", data.PRNumber),
@@ -426,10 +436,10 @@ func clearMergeCompletionMissingSHAObservationForChangedPR(
 // backoffMergeCompletionReenqueue increments the pending entry's attempt
 // counter, applies exponential backoff floored at pollInterval, and
 // requeues the entry with the backoff reason.
-func backoffMergeCompletionReenqueue(state *State, key string, pending *PendingReaction, now time.Time, pollInterval time.Duration) {
+func backoffMergeCompletionReenqueue(state *State, key string, pending *PendingReaction, params ReconcileParams, pollInterval time.Duration) {
 	pending.PendingAttempts++
 	delay := max(computeReactionPendingDelay(pending.PendingAttempts), pollInterval)
-	pending.PendingRetryAt = now.Add(delay)
+	pending.PendingRetryAt = freshNow(params).Add(delay)
 	requeueReaction(state, key, pending, waitBackoff)
 }
 
@@ -490,7 +500,7 @@ func routeTransitionFailure(
 			escalateMergeCompletion(state, params, key, pending, data, attempts, EscalationTriggerBudget, mergeCommit, now, pollInterval, log, ctx)
 			return
 		}
-		backoffMergeCompletionReenqueue(state, key, pending, now, pollInterval)
+		backoffMergeCompletionReenqueue(state, key, pending, params, pollInterval)
 		log.Warn("merge_completion transition failed, retrying with backoff",
 			slog.Any("error", err),
 			slog.Int("pending_attempts", pending.PendingAttempts),
@@ -521,7 +531,7 @@ func escalateMergeCompletion(
 	if beginEscalation(ctx, state, params.Store, pending, trigger, mergeCommit, now, log) {
 		applyMergeCompletionEscalation(state, params, pending, data, attempts, log, ctx)
 	}
-	requeueMergeCompletionAtPollInterval(state, key, pending, now, pollInterval)
+	requeueMergeCompletionAtPollInterval(state, key, pending, params, pollInterval)
 }
 
 // applyMergeCompletionEscalation applies the configured escalation action
@@ -578,12 +588,11 @@ func confirmMergeCompletionExit(
 	key string,
 	pending *PendingReaction,
 	listed string,
-	now time.Time,
 	pollInterval time.Duration,
 	log *slog.Logger,
 	ctx context.Context,
 ) {
-	requeueMergeCompletionAtPollInterval(state, key, pending, now, pollInterval)
+	requeueMergeCompletionAtPollInterval(state, key, pending, params, pollInterval)
 	endOutsideHandoff(ctx, state, params.Store, params.TrackerAdapter, pending.IssueID, listed, params.HandoffState, params.TerminalStates, log)
 	if state.PendingReactions[key] != pending {
 		clearMergeCompletionMissingSHAObservation(params.Store, pending.IssueID, log, ctx)
@@ -592,8 +601,8 @@ func confirmMergeCompletionExit(
 
 // requeueMergeCompletionAtPollInterval keeps the entry pending until the
 // next poll, for the paths that hold an escalated entry without a call.
-func requeueMergeCompletionAtPollInterval(state *State, key string, pending *PendingReaction, now time.Time, pollInterval time.Duration) {
-	pending.PendingRetryAt = now.Add(pollInterval)
+func requeueMergeCompletionAtPollInterval(state *State, key string, pending *PendingReaction, params ReconcileParams, pollInterval time.Duration) {
+	pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 	requeueReaction(state, key, pending, waitPollInterval)
 }
 
@@ -622,7 +631,7 @@ func escalateMergeCompletionMissingSHA(
 	// Whether the signal goes out is decided by the observation row the
 	// caller consulted, not by the subject latch.
 	beginEscalation(ctx, state, params.Store, pending, EscalationTriggerMissingMergeCommit, mergeCompletionPRIdentity(data), now, log)
-	requeueMergeCompletionAtPollInterval(state, key, pending, now, pollInterval)
+	requeueMergeCompletionAtPollInterval(state, key, pending, params, pollInterval)
 
 	issueID := pending.IssueID
 	tracker := params.TrackerAdapter

@@ -8,6 +8,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -279,14 +280,14 @@ func reconcilePRRepair(state *State, params ReconcileParams, log *slog.Logger, c
 	if rt == nil || params.TrackerAdapter == nil || params.OnRetryFire == nil {
 		return
 	}
-	runPRRepairPass(ctx, state, rt, params.TrackerAdapter, params.HandoffState, params.OnRetryFire, log)
+	runPRRepairPass(ctx, state, rt, params.TrackerAdapter, params.HandoffState, params.OnRetryFire, log, params.tickBudget, func() time.Time { return freshNow(params) })
 }
 
 // runPRRepairPass reads the open pull requests on the configured branch
 // prefix whose issues sit in the handoff state and, for each one that
 // stalled, dispatches a repair round or escalates once the rounds are
 // spent. Detection uses provider reads only, never a model.
-func runPRRepairPass(ctx context.Context, state *State, rt *PRRepairRuntime, tracker prRepairTracker, handoffState string, onFire func(string), log *slog.Logger) []PRRepairOutcome {
+func runPRRepairPass(ctx context.Context, state *State, rt *PRRepairRuntime, tracker prRepairTracker, handoffState string, onFire func(string), log *slog.Logger, budget *reactionTickBudget, completionNow func() time.Time) []PRRepairOutcome {
 	if rt == nil || rt.Source == nil || rt.Store == nil || handoffState == "" {
 		return nil
 	}
@@ -297,7 +298,16 @@ func runPRRepairPass(ctx context.Context, state *State, rt *PRRepairRuntime, tra
 	if now.Before(rt.nextPollAt) {
 		return nil
 	}
-	rt.nextPollAt = now.Add(time.Duration(rt.Config.PollIntervalMS) * time.Millisecond)
+	// Book the next poll from completion time, not pass start, so a
+	// long pass cannot leave the next poll immediately due.
+	pollInterval := time.Duration(rt.Config.PollIntervalMS) * time.Millisecond
+	defer func() {
+		completedAt := rt.now()
+		if completionNow != nil {
+			completedAt = completionNow()
+		}
+		rt.nextPollAt = completedAt.Add(pollInterval)
+	}()
 	if rt.lastSkip == nil {
 		rt.lastSkip = map[int]string{}
 	}
@@ -340,6 +350,9 @@ func runPRRepairPass(ctx context.Context, state *State, rt *PRRepairRuntime, tra
 	for _, e := range entries {
 		issue, found := issues[e.issueID]
 		if !found || !strings.EqualFold(issue.State, handoffState) {
+			continue
+		}
+		if !budget.allowPass(ReactionKindPRRepair, strconv.Itoa(e.cand.Number)) {
 			continue
 		}
 		out := rt.handle(ctx, state, tracker, e.cand, e.issueID, issue, onFire, now, log.With(slog.String("issue_id", e.issueID), slog.Int("pr_number", e.cand.Number)))

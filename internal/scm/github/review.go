@@ -277,6 +277,12 @@ func isOutdatedReviewComment(comment githubReviewComment) bool {
 }
 
 func (a *GitHubSCMAdapter) fetchAllReviews(ctx context.Context, prNumber int, owner, repo string) ([]githubReview, error) {
+	return scmcore.MemoOnce(ctx, fmt.Sprintf("github:reviews:%s/%s:%d", owner, repo, prNumber), func() ([]githubReview, error) {
+		return a.fetchAllReviewsUncached(ctx, prNumber, owner, repo)
+	})
+}
+
+func (a *GitHubSCMAdapter) fetchAllReviewsUncached(ctx context.Context, prNumber int, owner, repo string) ([]githubReview, error) {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(repo), prNumber)
 	params := url.Values{"per_page": {"100"}}
 
@@ -309,6 +315,12 @@ func (a *GitHubSCMAdapter) fetchAllReviews(ctx context.Context, prNumber int, ow
 }
 
 func (a *GitHubSCMAdapter) fetchAllReviewComments(ctx context.Context, prNumber int, owner, repo string) ([]githubReviewComment, error) {
+	return scmcore.MemoOnce(ctx, fmt.Sprintf("github:review-comments:%s/%s:%d", owner, repo, prNumber), func() ([]githubReviewComment, error) {
+		return a.fetchAllReviewCommentsUncached(ctx, prNumber, owner, repo)
+	})
+}
+
+func (a *GitHubSCMAdapter) fetchAllReviewCommentsUncached(ctx context.Context, prNumber int, owner, repo string) ([]githubReviewComment, error) {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments",
 		url.PathEscape(owner), url.PathEscape(repo), prNumber)
 	params := url.Values{"per_page": {"100"}}

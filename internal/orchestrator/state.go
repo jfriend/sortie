@@ -2421,7 +2421,7 @@ func captureSnapshot(state *State) *snapshotCapture {
 	snap.Retrying = make([]SnapshotRetryEntry, 0, len(state.RetryAttempts))
 
 	var runningUnreported, runningNonReporting int
-	for _, entry := range state.Running {
+	for runningID, entry := range state.Running {
 		requestsMeasured := apiRequestsMeasured(entry.UsageArrival, entry.TurnCount, entry.APIRequestCount)
 		tokensAwaited := entry.CarriesTokenFigure && !entry.UsageMeasured &&
 			usageStillArriving(entry.UsageArrival, entry.TurnCount, entry.LastAgentEvent)
@@ -2451,7 +2451,7 @@ func captureSnapshot(state *State) *snapshotCapture {
 		quietAt, stallAt := stallInstants(stallRef, state.StallTimeoutMS)
 		liveCost, liveStatus := pricing.PriceSession(spendOfRunningEntry(entry), state.Rates)
 		snap.Running = append(snap.Running, SnapshotRunningEntry{
-			IssueID:             entry.Issue.ID,
+			IssueID:             cmp.Or(entry.Issue.ID, runningID),
 			Identifier:          entry.Identifier,
 			DisplayID:           entry.Issue.DisplayID,
 			IssueTitle:          identity.Title,

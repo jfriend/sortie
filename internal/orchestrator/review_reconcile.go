@@ -52,8 +52,12 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 	}
 	debounceDuration := time.Duration(params.ReviewConfig.DebounceMS) * time.Millisecond
 
-	for key, pending := range state.PendingReactions {
-		if pending.Kind != ReactionKindReview {
+	for _, key := range sortedPendingKeys(state, ReactionKindReview) {
+		pending := state.PendingReactions[key]
+		if pending == nil {
+			continue
+		}
+		if !params.allowReaction(pending, now) {
 			continue
 		}
 		delete(state.PendingReactions, key)
@@ -119,7 +123,7 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 		// entry waits one tick instead. The backoff counter is
 		// untouched: waiting is not a fetch error.
 		if pending.Triage != nil && !triageRunFinished(pending.Triage) {
-			pending.PendingRetryAt = now
+			pending.PendingRetryAt = freshNow(params)
 			requeueReaction(state, key, pending, waitTriage)
 			continue
 		}
@@ -129,7 +133,7 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 		var read pullRequestRead
 		switch {
 		case pending.escalationStands():
-			if watchStandingPullRequest(ctx, state, params.Store, params.SCMAdapter, key, pending, true, now, pollInterval, entryLog) {
+			if watchStandingPullRequest(ctx, state, params.Store, params.SCMAdapter, key, pending, true, params, pollInterval, entryLog) {
 				continue
 			}
 			read.made = true
@@ -148,7 +152,7 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 		if err != nil {
 			pending.PendingAttempts++
 			delay := max(computeReactionPendingDelay(pending.PendingAttempts), pollInterval)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			requeueReaction(state, key, pending, waitBackoff)
 			entryLog.Warn("review fetch failed, retrying with backoff",
 				slog.Any("error", err),
@@ -218,7 +222,7 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 				continue
 			}
 
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			pending.LastCheck = commentReactionCheck(now, 0, 0)
 			pending.LastCheck.Comments.AwaitingApproval = awaiting
 			requeueReaction(state, key, pending, waitPollInterval)
@@ -237,11 +241,11 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 			spent := state.ReactionAttempts[rkey] >= params.ReviewConfig.MaxContinuationTurns
 			switch judgeCommentEscalation(ctx, state, params.Store, pending, actionable, fingerprint, spent, entryLog) {
 			case commentEscalationUnread:
-				pending.PendingRetryAt = now.Add(pollInterval)
+				pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 				requeueReaction(state, key, pending, waitBackoff)
 				continue
 			case commentEscalationStands:
-				pending.PendingRetryAt = now.Add(pollInterval)
+				pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 				pending.LastCheck = commentReactionCheck(now, len(actionable), 0)
 				requeueReaction(state, key, pending, waitPollInterval)
 				continue
@@ -263,7 +267,7 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 			)
 		} else if storedFP == fingerprint && dispatched {
 			// Already dispatched for this exact set of comments.
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			pending.LastCheck = commentReactionCheck(now, len(actionable), 0)
 			requeueReaction(state, key, pending, waitPollInterval)
 			entryLog.Debug("review comments already dispatched for this fingerprint")
@@ -272,11 +276,11 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 
 		switch settleHandedOffCommentSet(ctx, state, params.Store, pending.IssueID, ReactionKindReview, actionable, entryLog) {
 		case settleLoadFailed:
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitBackoff)
 			continue
 		case settleSettled:
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			pending.LastCheck = commentReactionCheck(now, len(actionable), 0)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
@@ -330,11 +334,11 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 
 		switch triageVerdict {
 		case triageWait:
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitTriage)
 			continue
 		case triageHandled:
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			pending.LastCheck.Comments.New = 0
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
@@ -368,7 +372,7 @@ func reconcileReviewComments(state *State, params ReconcileParams, log *slog.Log
 
 			IssueIdentity: pending.IssueIdentity,
 		}, params.OnRetryFire, now) {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
 		}
@@ -452,7 +456,7 @@ func escalateReviewFailure(
 		)
 	}
 
-	pending.PendingRetryAt = now.Add(pollInterval)
+	pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 	requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindReview), pending, waitPollInterval)
 }
 

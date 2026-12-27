@@ -290,7 +290,7 @@ func blockAutoMergeForDiff(
 			slog.Any("error", err),
 		)
 	}
-	pending.PendingRetryAt = now.Add(pollInterval)
+	pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 	requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindAutoMerge), pending, waitPollInterval)
 }
 

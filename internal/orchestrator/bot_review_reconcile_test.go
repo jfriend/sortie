@@ -805,6 +805,7 @@ func TestEscalateBotReviewFailure_CrossKindIsolation(t *testing.T) {
 	metrics := newBotReviewMetricsSpy()
 	tracker := &reviewTrackerStub{}
 	params := botReviewParams(store, &mockSCMAdapter{}, tracker)
+	params.NowFunc = func() time.Time { return time.Now().UTC() }
 	params.BotReviewConfig = BotReviewReactionConfig{
 		Escalation:           "label",
 		EscalationLabel:      "needs-human",

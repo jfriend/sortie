@@ -38,8 +38,12 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 		pollInterval = reviewPendingBackoffBase
 	}
 
-	for key, pending := range state.PendingReactions {
-		if pending.Kind != ReactionKindBotReview {
+	for _, key := range sortedPendingKeys(state, ReactionKindBotReview) {
+		pending := state.PendingReactions[key]
+		if pending == nil {
+			continue
+		}
+		if !params.allowReaction(pending, now) {
 			continue
 		}
 		delete(state.PendingReactions, key)
@@ -88,14 +92,14 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 		// entry waits one tick instead. The backoff counter is
 		// untouched: waiting is not a fetch error.
 		if pending.Triage != nil && !triageRunFinished(pending.Triage) {
-			pending.PendingRetryAt = now
+			pending.PendingRetryAt = freshNow(params)
 			requeueReaction(state, key, pending, waitTriage)
 			continue
 		}
 
 		if pending.escalationStands() {
 			// The counter is the residual one and outlives the entry.
-			if watchStandingPullRequest(ctx, state, params.Store, params.SCMAdapter, key, pending, false, now, pollInterval, entryLog) {
+			if watchStandingPullRequest(ctx, state, params.Store, params.SCMAdapter, key, pending, false, params, pollInterval, entryLog) {
 				continue
 			}
 		} else {
@@ -107,7 +111,7 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 		if err != nil {
 			pending.PendingAttempts++
 			delay := max(computeReactionPendingDelay(pending.PendingAttempts), pollInterval)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			requeueReaction(state, key, pending, waitBackoff)
 			entryLog.Warn("bot review fetch failed, retrying with backoff",
 				slog.Any("error", err),
@@ -128,7 +132,7 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 			// against the next episode that recomputes the same set.
 			cancelReactionTriage(pending)
 			endEscalation(ctx, params.Store, pending, entryLog)
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			pending.LastCheck = commentReactionCheck(now, 0, 0)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
@@ -141,11 +145,11 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 			spent := state.ReactionAttempts[rkey] >= params.BotReviewConfig.MaxContinuationTurns
 			switch judgeCommentEscalation(ctx, state, params.Store, pending, actionable, fingerprint, spent, entryLog) {
 			case commentEscalationUnread:
-				pending.PendingRetryAt = now.Add(pollInterval)
+				pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 				requeueReaction(state, key, pending, waitBackoff)
 				continue
 			case commentEscalationStands:
-				pending.PendingRetryAt = now.Add(pollInterval)
+				pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 				pending.LastCheck = commentReactionCheck(now, len(actionable), 0)
 				requeueReaction(state, key, pending, waitPollInterval)
 				continue
@@ -165,7 +169,7 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 			)
 		} else if storedFP == fingerprint && dispatched {
 			// Already dispatched for this exact set of comments.
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			pending.LastCheck = commentReactionCheck(now, len(actionable), 0)
 			pending.LastCheck.Comments.Handled = triageHandledFor(ctx, params.Store, pending, fingerprint, entryLog)
 			requeueReaction(state, key, pending, waitPollInterval)
@@ -175,11 +179,11 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 
 		switch settleHandedOffCommentSet(ctx, state, params.Store, pending.IssueID, ReactionKindBotReview, actionable, entryLog) {
 		case settleLoadFailed:
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitBackoff)
 			continue
 		case settleSettled:
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			pending.LastCheck = commentReactionCheck(now, len(actionable), 0)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
@@ -213,7 +217,7 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 				escalateBotReviewFailure(state, params, pending, turnCount, EscalationTriggerBudget, botReviewData, fingerprint, now, pollInterval, entryLog, ctx, metrics)
 				continue
 			}
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			pending.LastCheck.Comments.New = 0
 			requeueReaction(state, key, pending, waitPollInterval)
 			entryLog.Debug("bot review continuation turns exhausted, no new inline comment, not escalating",
@@ -245,11 +249,11 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 
 		switch triageVerdict {
 		case triageWait:
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitTriage)
 			continue
 		case triageHandled:
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			pending.LastCheck.Comments.New = 0
 			pending.LastCheck.Comments.Handled = triageHandledFor(ctx, params.Store, pending, fingerprint, entryLog)
 			requeueReaction(state, key, pending, waitPollInterval)
@@ -285,7 +289,7 @@ func reconcileBotReviewComments(state *State, params ReconcileParams, log *slog.
 
 			IssueIdentity: pending.IssueIdentity,
 		}, params.OnRetryFire, now) {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
 		}
@@ -333,7 +337,7 @@ func escalateBotReviewFailure(
 		)
 	}
 
-	pending.PendingRetryAt = now.Add(pollInterval)
+	pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 	requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindBotReview), pending, waitPollInterval)
 }
 

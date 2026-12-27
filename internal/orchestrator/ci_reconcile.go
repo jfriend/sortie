@@ -66,8 +66,12 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 
 	base := time.Duration(state.PollIntervalMS) * time.Millisecond
 
-	for key, pending := range state.PendingReactions {
-		if pending.Kind != ReactionKindCI {
+	for _, key := range sortedPendingKeys(state, ReactionKindCI) {
+		pending := state.PendingReactions[key]
+		if pending == nil {
+			continue
+		}
+		if !params.allowReaction(pending, now) {
 			continue
 		}
 		delete(state.PendingReactions, key)
@@ -109,7 +113,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 		// make redundant, so the entry waits one tick instead. The
 		// backoff counter is untouched: waiting is not a fetch error.
 		if pending.Triage != nil && !triageRunFinished(pending.Triage) {
-			pending.PendingRetryAt = now
+			pending.PendingRetryAt = freshNow(params)
 			requeueReaction(state, key, pending, waitTriage)
 			continue
 		}
@@ -128,7 +132,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 			}
 			pending.PendingAttempts++
 			delay := computeCIPendingDelay(base, pending.PendingAttempts)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			entryLog.Warn("ci mergeability fetch failed, retrying with backoff",
 				slog.Any("error", mergeErr),
 				slog.Int("pending_attempts", pending.PendingAttempts),
@@ -165,7 +169,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 		if status.HeadSHA == "" {
 			pending.PendingAttempts++
 			delay := computeCIPendingDelay(base, pending.PendingAttempts)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			entryLog.Debug("ci deferred: empty head sha",
 				slog.Int("pr_number", ciData.PRNumber),
 			)
@@ -207,7 +211,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 			if upsertErr := params.Store.UpsertReactionFingerprint(ctx, pending.IssueID, ReactionKindCI, status.HeadSHA); upsertErr != nil {
 				pending.PendingAttempts++
 				delay := computeCIPendingDelay(base, pending.PendingAttempts)
-				pending.PendingRetryAt = now.Add(delay)
+				pending.PendingRetryAt = freshNow(params).Add(delay)
 				entryLog.Warn("failed to upsert reaction fingerprint, deferring the epoch transition",
 					slog.Any("error", upsertErr),
 					slog.Int("pending_attempts", pending.PendingAttempts),
@@ -227,7 +231,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 			// passing re-run must still end it.
 			pending.PendingAttempts++
 			delay := computeCIPendingDelay(base, pending.PendingAttempts)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			entryLog.Debug("CI reaction already dispatched for this head, skipping",
 				slog.String("head_sha", status.HeadSHA),
 			)
@@ -239,7 +243,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 		if err != nil {
 			pending.PendingAttempts++
 			delay := computeCIPendingDelay(base, pending.PendingAttempts)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			entryLog.Warn("ci status fetch failed, retrying with backoff",
 				slog.String("head_sha", status.HeadSHA),
 				slog.Any("error", err),
@@ -273,7 +277,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 			delete(state.ReactionAttempts, rkey)
 			pending.PendingAttempts++
 			delay := computeCIPendingDelay(base, pending.PendingAttempts)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			entryLog.Info("CI passing on current head, continuing to watch",
 				slog.String("head_sha", status.HeadSHA),
 			)
@@ -282,7 +286,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 		case domain.CIStatusPending:
 			pending.PendingAttempts++
 			delay := computeCIPendingDelay(base, pending.PendingAttempts)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			requeueReaction(state, key, pending, waitPollInterval)
 			entryLog.Debug("CI pending, will re-check after backoff",
 				slog.String("head_sha", status.HeadSHA),
@@ -295,7 +299,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 			if pending.escalationStands() {
 				pending.PendingAttempts++
 				delay := computeCIPendingDelay(base, pending.PendingAttempts)
-				pending.PendingRetryAt = now.Add(delay)
+				pending.PendingRetryAt = freshNow(params).Add(delay)
 				requeueReaction(state, key, pending, waitPollInterval)
 				continue
 			}
@@ -304,7 +308,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 				logRetrySlotDeferral(entryLog, ReactionKindCI, incumbent)
 				pending.PendingAttempts++
 				delay := computeCIPendingDelay(base, pending.PendingAttempts)
-				pending.PendingRetryAt = now.Add(delay)
+				pending.PendingRetryAt = freshNow(params).Add(delay)
 				requeueReaction(state, key, pending, waitRetrySlot)
 				continue
 			}
@@ -329,7 +333,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 
 			switch triageVerdict {
 			case triageWait:
-				pending.PendingRetryAt = now.Add(computeCIPendingDelay(base, pending.PendingAttempts))
+				pending.PendingRetryAt = freshNow(params).Add(computeCIPendingDelay(base, pending.PendingAttempts))
 				requeueReaction(state, key, pending, waitTriage)
 
 			case triageHandled:
@@ -337,7 +341,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 				// upstream does, so a handled head and a dispatched one are
 				// indistinguishable from the next pass onward.
 				pending.PendingAttempts++
-				pending.PendingRetryAt = now.Add(computeCIPendingDelay(base, pending.PendingAttempts))
+				pending.PendingRetryAt = freshNow(params).Add(computeCIPendingDelay(base, pending.PendingAttempts))
 				requeueReaction(state, key, pending, waitPollInterval)
 
 			case triageEscalate:
@@ -355,7 +359,7 @@ func reconcileCIStatus(state *State, params ReconcileParams, log *slog.Logger, c
 			)
 			metrics.IncCIStatusChecks("error")
 			pending.PendingAttempts++
-			pending.PendingRetryAt = now.Add(computeCIPendingDelay(base, pending.PendingAttempts))
+			pending.PendingRetryAt = freshNow(params).Add(computeCIPendingDelay(base, pending.PendingAttempts))
 			requeueReaction(state, key, pending, waitBackoff)
 		}
 	}
@@ -511,7 +515,7 @@ func handleCIFailure(
 			slog.Int("attempts", attempts),
 			slog.Int("max_retries", maxRetries),
 		)
-		pending.PendingRetryAt = now.Add(base)
+		pending.PendingRetryAt = freshNow(params).Add(base)
 		requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindCI), pending, waitPollInterval)
 		return
 	}
@@ -546,7 +550,7 @@ func handleCIFailure(
 		Trigger:       triggerCIFix,
 	}, params.OnRetryFire, now) {
 		state.ReactionAttempts[rkey] = attempts
-		pending.PendingRetryAt = now.Add(base)
+		pending.PendingRetryAt = freshNow(params).Add(base)
 		requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindCI), pending, waitPollInterval)
 		return
 	}
@@ -605,7 +609,7 @@ func escalateCIFailure(
 	// with backoff so the watch continues past exhaustion.
 	pending.PendingAttempts++
 	delay := computeCIPendingDelay(base, pending.PendingAttempts)
-	pending.PendingRetryAt = now.Add(delay)
+	pending.PendingRetryAt = freshNow(params).Add(delay)
 	requeueReaction(state, ReactionKey(pending.IssueID, ReactionKindCI), pending, waitPollInterval)
 }
 

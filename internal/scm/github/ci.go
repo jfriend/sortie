@@ -50,6 +50,7 @@ type checkRunApp struct {
 type GitHubCIProvider struct {
 	client      *httpkit.Client
 	maxLogLines int
+	logCache    *logExcerptCache
 }
 
 // NewGitHubCIProvider creates a [GitHubCIProvider] from primitives and
@@ -96,6 +97,7 @@ func NewGitHubCIProvider(maxLogLines int, adapterConfig map[string]any) (domain.
 	return &GitHubCIProvider{
 		client:      newGitHubClient(endpoint, apiKey, userAgent),
 		maxLogLines: maxLogLines,
+		logCache:    newLogExcerptCache(maxLogExcerptCacheEntries),
 	}, nil
 }
 
@@ -141,10 +143,24 @@ func (p *GitHubCIProvider) FetchCIStatus(ctx context.Context, owner, repo, ref s
 }
 
 func (p *GitHubCIProvider) fetchAllCheckRuns(ctx context.Context, owner, repo, ref string) ([]githubCheckRun, error) {
+	return fetchAllCheckRuns(ctx, p.client, owner, repo, ref)
+}
+
+// fetchAllCheckRuns walks the check-runs list for one commit ref. Within
+// a tick memo scope the decoded list is fetched once and shared between
+// the CI provider and the SCM adapter's CI reads; callers only read the
+// runs (normalizing copies), never mutate them. Failures are not cached.
+func fetchAllCheckRuns(ctx context.Context, client *httpkit.Client, owner, repo, ref string) ([]githubCheckRun, error) {
+	return scmcore.MemoOnce(ctx, fmt.Sprintf("github:check-runs:%s/%s@%s", owner, repo, ref), func() ([]githubCheckRun, error) {
+		return fetchAllCheckRunsUncached(ctx, client, owner, repo, ref)
+	})
+}
+
+func fetchAllCheckRunsUncached(ctx context.Context, client *httpkit.Client, owner, repo, ref string) ([]githubCheckRun, error) {
 	path := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(ref))
 	params := url.Values{"per_page": {"100"}}
 
-	paginator := httpkit.NewLinkPaginator(p.client, path, params, func(body []byte) ([]githubCheckRun, error) {
+	paginator := httpkit.NewLinkPaginator(client, path, params, func(body []byte) ([]githubCheckRun, error) {
 		var resp checkRunsResponse
 		if err := json.Unmarshal(body, &resp); err != nil {
 			return nil, &domain.TrackerError{
@@ -173,6 +189,11 @@ func (p *GitHubCIProvider) fetchLogExcerpt(ctx context.Context, owner, repo stri
 
 	if failing.App == nil || failing.App.Slug != "github-actions" {
 		return ""
+	}
+
+	cacheKey := logExcerptKey{owner: owner, repo: repo, jobID: failing.ID, maxLogLines: p.maxLogLines}
+	if cached, ok := p.logCache.get(cacheKey); ok {
+		return cached
 	}
 
 	// GitHub Actions creates check runs 1:1 with workflow jobs, so the
@@ -217,6 +238,9 @@ func (p *GitHubCIProvider) fetchLogExcerpt(ctx context.Context, owner, repo stri
 		slog.DebugContext(ctx, "log excerpt fell back to the job tail",
 			slog.Int64("job_id", failing.ID),
 			slog.String("reason", reason))
+	}
+	if text != "" {
+		p.logCache.put(cacheKey, text)
 	}
 	return text
 }

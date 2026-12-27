@@ -34,8 +34,12 @@ func reconcileLabelFixCommands(state *State, params ReconcileParams, log *slog.L
 
 	pollInterval := max(time.Duration(params.LabelFixConfig.PollIntervalMS)*time.Millisecond, labelReviewPendingBackoffBase)
 
-	for key, pending := range state.PendingReactions {
-		if pending.Kind != ReactionKindLabelFix {
+	for _, key := range sortedPendingKeys(state, ReactionKindLabelFix) {
+		pending := state.PendingReactions[key]
+		if pending == nil {
+			continue
+		}
+		if !params.allowReaction(pending, now) {
 			continue
 		}
 		delete(state.PendingReactions, key)
@@ -69,7 +73,7 @@ func reconcileLabelFixCommands(state *State, params ReconcileParams, log *slog.L
 		if fpErr != nil {
 			pending.PendingAttempts++
 			delay := max(computeReactionPendingDelay(pending.PendingAttempts), pollInterval)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			requeueReaction(state, key, pending, waitBackoff)
 			entryLog.Warn("label-fix fingerprint read failed, backing off without dispatch",
 				slog.Int("pr_number", data.PRNumber),
@@ -84,7 +88,7 @@ func reconcileLabelFixCommands(state *State, params ReconcileParams, log *slog.L
 		if err != nil {
 			pending.PendingAttempts++
 			delay := max(computeReactionPendingDelay(pending.PendingAttempts), pollInterval)
-			pending.PendingRetryAt = now.Add(delay)
+			pending.PendingRetryAt = freshNow(params).Add(delay)
 			requeueReaction(state, key, pending, waitBackoff)
 			entryLog.Warn("label-fix journal fetch failed, retrying with backoff",
 				slog.Int("pr_number", data.PRNumber),
@@ -104,7 +108,7 @@ func reconcileLabelFixCommands(state *State, params ReconcileParams, log *slog.L
 			}
 		}
 		if len(newEvents) == 0 {
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
 		}
@@ -148,7 +152,7 @@ func reconcileLabelFixCommands(state *State, params ReconcileParams, log *slog.L
 		if commandConfirmed && !sameKindQueuedOrRunning {
 			if sessionTypeBlocked(state, pending.IssueID, storage.SessionTypeFix) {
 				entryLog.Debug("label fix held by session type budget")
-				pending.PendingRetryAt = now.Add(pollInterval)
+				pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 				requeueReaction(state, key, pending, waitPollInterval)
 				continue
 			}
@@ -208,7 +212,7 @@ func reconcileLabelFixCommands(state *State, params ReconcileParams, log *slog.L
 
 			// Re-enqueue so the detection loop survives the dispatch,
 			// decoupled from the per-issue workspace the session runs in.
-			pending.PendingRetryAt = now.Add(pollInterval)
+			pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 			requeueReaction(state, key, pending, waitPollInterval)
 			continue
 		}
@@ -222,7 +226,7 @@ func reconcileLabelFixCommands(state *State, params ReconcileParams, log *slog.L
 			)
 		}
 		data.HighWaterMark = newestMark
-		pending.PendingRetryAt = now.Add(pollInterval)
+		pending.PendingRetryAt = freshNow(params).Add(pollInterval)
 		requeueReaction(state, key, pending, waitPollInterval)
 	}
 }
