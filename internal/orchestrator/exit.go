@@ -147,6 +147,16 @@ type HandleWorkerExitParams struct {
 	// is stored. Nil records the run and does not post or park.
 	OnRefinement func(refinementExit)
 
+	// OnRefinementHold runs on the event loop for a declared-branch
+	// refinement checkout failure: it restores the pre-dispatch
+	// refinement record and holds the issue with a bounded backoff.
+	// Nil leaves the record as the dispatch wrote it.
+	OnRefinementHold func(ctx context.Context, entry *RunningEntry)
+
+	// OnTargetBranchHold logs a held target-branch declaration once
+	// per issue and error kind until it changes. Nil logs nothing.
+	OnTargetBranchHold func(issue domain.Issue, kind string)
+
 	// Router selects the destinations of the session events the exit
 	// publishes. Nil routes nothing.
 	Router *route.Router
@@ -288,6 +298,22 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		params.HostPools.Release(workerResult.IssueID)
 	case params.HostPool != nil:
 		params.HostPool.ReleaseHost(workerResult.IssueID)
+	}
+
+	// A typed hold consumed nothing: no session ran, so no run row,
+	// no attempt, and no refinement pass is recorded. Release the
+	// claim and the live pass, run the hold callbacks, and leave
+	// the issue for a later poll.
+	if workerResult.ExitKind == WorkerExitHold {
+		delete(state.Claimed, workerResult.IssueID)
+		deleteLivePass(ctx, params.Store, workerResult.IssueID, storage.LivePassRunning, log)
+		if workerResult.Error != nil && params.OnTargetBranchHold != nil {
+			params.OnTargetBranchHold(entry.Issue, domain.TargetBranchErrorKind(workerResult.Error))
+		}
+		if workerResult.RefinementCheckoutFailed && params.OnRefinementHold != nil {
+			params.OnRefinementHold(ctx, entry)
+		}
+		return ""
 	}
 
 	// Prefer workerResult.SessionID (authoritative from the adapter) over
@@ -822,6 +848,7 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 				StageName:        tele.Name,
 				StageKind:        tele.Kind,
 				AgentKind:        entry.AgentKind,
+				TargetBranch:     entry.TargetBranch,
 				Model:            model,
 				Provider:         tele.Provider,
 				Effort:           entry.ConfiguredEffort,
@@ -1801,6 +1828,8 @@ func mapExitKindToStatus(kind WorkerExitKind) string {
 		return "failed"
 	case WorkerExitCancelled:
 		return "cancelled"
+	case WorkerExitHold:
+		return "held"
 	default:
 		return "failed"
 	}
@@ -1814,6 +1843,8 @@ func mapExitKindToExitType(kind WorkerExitKind) string {
 		return exitTypeError
 	case WorkerExitCancelled:
 		return exitTypeCancelled
+	case WorkerExitHold:
+		return exitTypeHold
 	default:
 		return exitTypeError
 	}

@@ -22,10 +22,12 @@ workspace:
 
 hooks:
   after_create: |
-    git clone --depth 1 --no-single-branch "$SORTIE_REPO_URL" .
+    git clone --depth 1 "$SORTIE_REPO_URL" .
+    git fetch origin "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
     if [ "${SORTIE_REFINE:-}" = "1" ]; then git checkout --detach "origin/${SORTIE_TARGET_BRANCH}" || exit 1; fi
   before_run: |
-    git fetch origin
+    git fetch origin "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
+    git fetch origin "+refs/heads/sortie/${SORTIE_ISSUE_IDENTIFIER}:refs/remotes/origin/sortie/${SORTIE_ISSUE_IDENTIFIER}" || true
     if git rev-parse --verify -q "refs/heads/sortie/${SORTIE_ISSUE_IDENTIFIER}" >/dev/null 2>&1; then
       git checkout "sortie/${SORTIE_ISSUE_IDENTIFIER}"
     elif git rev-parse --verify -q "refs/remotes/origin/sortie/${SORTIE_ISSUE_IDENTIFIER}" >/dev/null 2>&1; then

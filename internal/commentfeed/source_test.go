@@ -80,6 +80,36 @@ func TestTrackerSource_ReadSanitizesRefinedSpec(t *testing.T) {
 	}
 }
 
+// TestTrackerSource_ReadSanitizesRefinedSpecForBranch verifies the
+// branch-history note names the dispatch's resolved target branch,
+// not the default branch.
+func TestTrackerSource_ReadSanitizesRefinedSpecForBranch(t *testing.T) {
+	t.Parallel()
+
+	log := &callLog{}
+	spec := readiness.RefinedMarker + "\n**" + readiness.RefinedHeading + "**\n\n- rebase on the latest origin/main\n"
+	source := NewTrackerSource(TrackerSourceParams{
+		Tracker: &fakeTracker{log: log, comments: []domain.Comment{
+			{ID: "c2", Author: "bot", Body: spec},
+		}},
+		Store:        &fakeStore{log: log},
+		Posting:      &fakePosting{log: log},
+		TargetBranch: "epic/FEED-1",
+		Logger:       quiet,
+	})
+	read, err := source.Read(t.Context(), "i1", "")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(read.Comments) != 1 {
+		t.Fatalf("comments = %+v, want the refined spec only", read.Comments)
+	}
+	want := readiness.RemovedHistoryNoteForBranch("epic/FEED-1")
+	if !strings.Contains(read.Comments[0].Body, want) {
+		t.Fatalf("refined spec = %s, want the note %q naming the resolved branch", read.Comments[0].Body, want)
+	}
+}
+
 func TestTrackerSource_Read(t *testing.T) {
 	t.Parallel()
 

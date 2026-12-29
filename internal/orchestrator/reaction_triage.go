@@ -13,6 +13,7 @@ import (
 
 	"github.com/sortie-ai/sortie/internal/agent/procutil"
 	"github.com/sortie-ai/sortie/internal/config"
+	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/storage"
 	"github.com/sortie-ai/sortie/internal/workspace"
 )
@@ -149,6 +150,13 @@ type ReactionTriageRequest struct {
 	// leaves the variable unset.
 	RuleName string
 
+	// TargetBranch is the target branch resolved from the issue for
+	// this dispatch, carried through to the command's environment as
+	// SORTIE_TARGET_BRANCH. It is resolved by the triage launcher
+	// from the tracker issue, never read from the agent-writable
+	// workspace record. Empty until resolved.
+	TargetBranch string
+
 	// Fingerprint is the value the kind stores for the current subject.
 	Fingerprint string
 
@@ -264,7 +272,7 @@ func RunReactionTriage(
 		return finish(triageFallbackOutcome(triageFallbackStartFailed, 0), "")
 	}
 
-	env := workspace.HookEnv(req.IssueID, req.Identifier, pathResult.Path, req.Attempt, req.SSHHost, req.RuleName, workspace.TargetBranchRecord(pathResult.Path))
+	env := workspace.HookEnv(req.IssueID, req.Identifier, pathResult.Path, req.Attempt, req.SSHHost, req.RuleName, req.TargetBranch)
 	env["SORTIE_REACTION_KIND"] = req.Kind
 	env["SORTIE_REACTION_INPUT"] = inputPath
 	env["SORTIE_REACTION_RESULT"] = resultPath
@@ -451,6 +459,8 @@ func startReactionTriage(
 	cfg config.ReactionTriageConfig,
 	req ReactionTriageRequest,
 	log *slog.Logger,
+	tracker domain.TrackerAdapter,
+	gate config.ReadinessGate,
 ) *ReactionTriageRun {
 	if log == nil {
 		log = slog.Default()
@@ -487,6 +497,22 @@ func startReactionTriage(
 	state.TriageInFlight.Add(1)
 	state.TriageWg.Go(func() {
 		defer state.TriageInFlight.Add(-1)
+		// Resolve the target branch from the tracker issue here,
+		// never from the agent-writable workspace record. A failed
+		// fetch or an invalid declaration falls back to the
+		// configured base branch.
+		if req.TargetBranch == "" && tracker != nil {
+			timeout := time.Duration(max(cfg.TimeoutMS, 1)) * time.Millisecond
+			fetchCtx, fetchCancel := context.WithTimeout(runCtx, timeout)
+			if issue, fetchErr := tracker.FetchIssueByID(fetchCtx, req.IssueID); fetchErr == nil {
+				plan := resolveTargetBranchPlan(gate, issue)
+				req.TargetBranch = plan.Branch
+				if req.TargetBranch == "" {
+					req.TargetBranch = plan.Configured
+				}
+			}
+			fetchCancel()
+		}
 		outcome := RunReactionTriage(runCtx, cfg, req, log)
 		run.Outcome = &outcome
 		close(done)
@@ -533,7 +559,7 @@ func reactionTriageGate(
 	}
 
 	if pending.Triage == nil {
-		if run := startReactionTriage(state, ctx, cfg, req, log); run != nil {
+		if run := startReactionTriage(state, ctx, cfg, req, log, params.TrackerAdapter, params.ReadinessGate); run != nil {
 			pending.Triage = run
 		}
 		return triageWait
@@ -550,7 +576,7 @@ func reactionTriageGate(
 			run.Cancel()
 		}
 		pending.Triage = nil
-		if fresh := startReactionTriage(state, ctx, cfg, req, log); fresh != nil {
+		if fresh := startReactionTriage(state, ctx, cfg, req, log, params.TrackerAdapter, params.ReadinessGate); fresh != nil {
 			pending.Triage = fresh
 		}
 		return triageWait

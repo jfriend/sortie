@@ -353,3 +353,43 @@ func TestProtectedPathHitsRenameAndSubmodule(t *testing.T) {
 		t.Fatalf("submodule hits = %v", hits)
 	}
 }
+
+func TestCheckProtectedPathsTargetBranchAvoidsEpicAttribution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("git fixture uses POSIX paths")
+	}
+	dir := newProtectedRepo(t)
+	protectedGit(t, dir, "checkout", "-b", "epic/TB-1")
+	if err := os.WriteFile(filepath.Join(dir, ".github", "workflows", "ci.yml"), []byte("name: epic ci\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	protectedGit(t, dir, "add", ".")
+	protectedGit(t, dir, "commit", "-m", "epic changes the workflow")
+	epicTip := protectedGit(t, dir, "rev-parse", "HEAD")
+	protectedGit(t, dir, "update-ref", "refs/remotes/origin/epic/TB-1", epicTip)
+	protectedGit(t, dir, "update-ref", "refs/remotes/origin/main", protectedGit(t, dir, "rev-parse", "main"))
+	protectedGit(t, dir, "checkout", "-b", "sortie/TB-1")
+
+	without, err := CheckProtectedPaths(context.Background(), dir, ProtectedPathRequest{
+		Patterns:        []string{".github/**"},
+		IncludeWorktree: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(without.Paths) == 0 {
+		t.Fatalf("without a target branch: paths = %v, want the epic commit attributed (demonstrates the misattribution)", without.Paths)
+	}
+
+	with, err := CheckProtectedPaths(context.Background(), dir, ProtectedPathRequest{
+		Patterns:        []string{".github/**"},
+		IncludeWorktree: true,
+		TargetBranch:    "epic/TB-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(with.Paths) != 0 {
+		t.Fatalf("with target branch: paths = %v, want none (epic commits must not be attributed to the agent)", with.Paths)
+	}
+}

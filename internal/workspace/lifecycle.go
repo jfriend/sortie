@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/sortie-ai/sortie/internal/agent/procutil"
+	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/workspacekit"
 )
 
@@ -228,8 +229,11 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 	if params.TargetBranch != "" && !targetBranchRecordExists(wsResult.Path) &&
 		(params.AfterCreate != "" || params.BeforeRun != "" || populationValid(wsResult.Path)) {
 		if recErr := writeTargetBranchRecord(wsResult.Path, params.TargetBranch); recErr != nil {
-			logger.WarnContext(ctx, "target branch record write failed",
-				slog.String("workspace", wsResult.Path), slog.Any("error", recErr))
+			// Without the record, a later attempt cannot tell which
+			// branch this workspace was cut from, so preparation stops
+			// here rather than running before_run against a checkout
+			// whose target is unrecorded.
+			return PrepareResult{}, fmt.Errorf("record the workspace target branch: %w; fix the workspace directory or remove it and retry", recErr)
 		}
 	}
 
@@ -349,6 +353,19 @@ func TargetBranchRecord(path string) string {
 	return strings.TrimSpace(string(data))
 }
 
+// validatedTargetBranchRecord returns the recorded target branch for
+// path when it is a well-formed branch name, and "" otherwise. The
+// record lives inside the workspace, where the agent can write it, so
+// it is validated before it is exported anywhere (for example to a
+// cleanup hook's environment).
+func validatedTargetBranchRecord(path string) string {
+	recorded := TargetBranchRecord(path)
+	if recorded == "" || domain.ValidateTargetBranch(recorded, "") != nil {
+		return ""
+	}
+	return recorded
+}
+
 func targetBranchRecordExists(path string) bool {
 	fi, err := os.Lstat(filepath.Join(path, workspacekit.SortieDir, targetBranchMarker))
 	if err != nil {
@@ -383,10 +400,10 @@ func checkTargetBranchRecord(wsResult EnsureResult, target, configuredBase strin
 		if target == configuredBase || !populationValid(wsResult.Path) {
 			return nil
 		}
-		return fmt.Errorf("workspace has no recorded target branch and the effective target differs from the configured base branch; refusing to reuse it")
+		return fmt.Errorf("workspace has no recorded target branch and the effective target differs from the configured base branch; refusing to reuse it; recover by removing the workspace directory so it is prepared again for the effective target, or restore the declaration that matches its checkout")
 	}
 	if recorded := TargetBranchRecord(wsResult.Path); recorded != target {
-		return fmt.Errorf("workspace target branch mismatch: recorded %q, effective %q; refusing to reuse it", recorded, target)
+		return fmt.Errorf("workspace target branch mismatch: recorded %q, effective %q; refusing to reuse it; recover by restoring the declaration to %q, or by removing the workspace directory so it is prepared again for the effective target", recorded, target, recorded)
 	}
 	return nil
 }
@@ -561,7 +578,7 @@ func Cleanup(ctx context.Context, params CleanupParams) error {
 	detachedCtx := context.WithoutCancel(ctx)
 	target := params.TargetBranch
 	if target == "" {
-		target = TargetBranchRecord(pathResult.Path)
+		target = validatedTargetBranchRecord(pathResult.Path)
 	}
 	env := HookEnv(params.IssueID, params.Identifier, pathResult.Path, params.Attempt, params.SSHHost, params.RuleName, target)
 
@@ -679,7 +696,7 @@ func CleanupByPath(ctx context.Context, params CleanupByPathParams) error {
 	detachedCtx := context.WithoutCancel(ctx)
 	target := params.TargetBranch
 	if target == "" {
-		target = TargetBranchRecord(params.Path)
+		target = validatedTargetBranchRecord(params.Path)
 	}
 	env := HookEnv(params.IssueID, params.Identifier, params.Path, params.Attempt, params.SSHHost, params.RuleName, target)
 

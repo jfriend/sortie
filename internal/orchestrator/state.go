@@ -31,6 +31,7 @@ const (
 	exitTypeNormal    = "normal"
 	exitTypeError     = "error"
 	exitTypeCancelled = "cancelled"
+	exitTypeHold      = "held"
 	exitTypeSoftStop  = "soft_stop"
 
 	triggerError        = "error"
@@ -273,6 +274,16 @@ type RunningEntry struct {
 	StageName   string
 	Provider    string
 	BillingMode string
+
+	// TargetBranch is the target branch resolved at planning time
+	// for this dispatch; empty on paths that did not resolve one.
+	TargetBranch string
+
+	// RefinementSnapshot is the refinement record as planning read
+	// it, before the dispatch marked the pass started. A declared-
+	// branch checkout failure restores it so no pass is consumed.
+	RefinementSnapshot      *storage.RefinementRecord
+	RefinementSnapshotFound bool
 
 	// Trigger is the OriginTrigger of the retry whose fire dispatched the
 	// entry; empty for a poll-tick dispatch. Runtime-only.

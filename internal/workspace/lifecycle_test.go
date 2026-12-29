@@ -2151,3 +2151,83 @@ func TestPrepare_TargetBranchEnvOverridesParent(t *testing.T) {
 		t.Errorf("hook saw SORTIE_TARGET_BRANCH %q, want epic/TB-4 (parent must not override)", data)
 	}
 }
+
+func TestPrepare_TargetBranchRecordWriteFailureStopsBeforeBeforeRun(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	pathResult, err := ComputePath(root, "TB-5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(pathResult.Path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A regular file where the .sortie directory belongs makes the
+	// target record unwritable. The populated src/ tree keeps Prepare
+	// from clearing the workspace as incomplete.
+	if err := os.WriteFile(filepath.Join(pathResult.Path, ".sortie"), []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pathResult.Path, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pathResult.Path, "src", "file.go"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Prepare(context.Background(), PrepareParams{
+		Root: root, Identifier: "TB-5", IssueID: "id-tb-5", Attempt: 1,
+		AfterCreate:          "mkdir -p src && echo x > src/file.go",
+		BeforeRun:            "touch before_run_ran",
+		HookTimeoutMS:        5000,
+		TargetBranch:         "epic/TB-5",
+		ConfiguredBaseBranch: "main",
+	})
+	if err == nil {
+		t.Fatal("Prepare() error = nil, want the record write failure to stop preparation")
+	}
+	assertFileNotExists(t, filepath.Join(pathResult.Path, "before_run_ran"))
+}
+
+func TestCleanupByPath_ValidatesRecordedTargetBranch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		record string
+		want   string
+	}{
+		{name: "valid record exported", record: "epic/OK-1", want: "epic/OK-1"},
+		{name: "invalid record not exported", record: "epic/x;rm -rf /", want: ""},
+		{name: "shell substitution not exported", record: "$(touch /tmp/pwned)", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ws := t.TempDir()
+			sortieDir := filepath.Join(ws, ".sortie")
+			if err := os.MkdirAll(sortieDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sortieDir, targetBranchMarker), []byte(tc.record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(t.TempDir(), "seen.txt")
+			err := CleanupByPath(context.Background(), CleanupByPathParams{
+				Path:          ws,
+				Identifier:    "TB-6",
+				IssueID:       "id-tb-6",
+				Attempt:       1,
+				BeforeRemove:  `printf "%s" "$SORTIE_TARGET_BRANCH" > "` + out + `"`,
+				HookTimeoutMS: 5000,
+			})
+			if err != nil {
+				t.Fatalf("CleanupByPath() error: %v", err)
+			}
+			data, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != tc.want {
+				t.Errorf("hook saw SORTIE_TARGET_BRANCH %q, want %q", data, tc.want)
+			}
+		})
+	}
+}

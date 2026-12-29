@@ -59,7 +59,10 @@ type RefinementRecord struct {
 //
 // GetRefinement returns ok false when the issue has no row.
 // PutRefinement inserts or replaces the row.
+// DeleteRefinement removes the row; deleting a missing row is not an
+// error.
 type RefinementStore interface {
 	GetRefinement(ctx context.Context, issueID string) (RefinementRecord, bool, error)
 	PutRefinement(ctx context.Context, rec RefinementRecord) error
+	DeleteRefinement(ctx context.Context, issueID string) error
 }

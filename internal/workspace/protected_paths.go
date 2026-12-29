@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/pathglob"
 	"github.com/sortie-ai/sortie/internal/workspacekit"
 )
@@ -38,6 +39,13 @@ type ProtectedPathRequest struct {
 	AlsoSince       string
 	IncludeWorktree bool
 	RequireBase     bool
+
+	// TargetBranch is the run's resolved target branch. When set, the
+	// merge-base search tries origin/<TargetBranch> first, so commits
+	// that arrived on the target branch (for example an epic branch the
+	// work was cut from) are not attributed to the agent when the
+	// default branch is older than the cut point.
+	TargetBranch string
 }
 
 // ProtectedPathResult is the authoritative list of repository-relative
@@ -89,7 +97,7 @@ func CheckProtectedPaths(ctx context.Context, workspacePath string, req Protecte
 
 	from := req.From
 	if from == "" {
-		base, ok, err := resolveMergeBase(ctx, root, to)
+		base, ok, err := resolveMergeBase(ctx, root, to, req.TargetBranch)
 		if err != nil {
 			return ProtectedPathResult{}, err
 		}
@@ -159,10 +167,11 @@ func CheckProtectedPaths(ctx context.Context, workspacePath string, req Protecte
 }
 
 // resolveMergeBase returns the merge base of head and the first related
-// ref that resolves. The search order is the upstream of head, then
+// ref that resolves. The search order is origin/<targetBranch> when a
+// target branch was resolved, then the upstream of head, then
 // origin/HEAD, origin/main, origin/master, main, and master. A ref that is
 // head itself is skipped. ok is false when none of those refs exist.
-func resolveMergeBase(ctx context.Context, dir, head string) (string, bool, error) {
+func resolveMergeBase(ctx context.Context, dir, head, targetBranch string) (string, bool, error) {
 	headName := head
 	if name, ok, err := gitQuiet(ctx, dir, "rev-parse", "--abbrev-ref", head); err != nil {
 		return "", false, err
@@ -171,6 +180,13 @@ func resolveMergeBase(ctx context.Context, dir, head string) (string, bool, erro
 	}
 
 	var candidates []string
+	// The resolved target branch comes first: on a work branch cut from
+	// a long-lived epic branch, the merge base with the default branch
+	// predates the cut and would attribute the epic's own commits to
+	// the agent. The target is validated before it becomes a ref.
+	if targetBranch != "" && domain.ValidateTargetBranch(targetBranch, "") == nil {
+		candidates = append(candidates, "origin/"+targetBranch)
+	}
 	// A missing upstream is a fatal exit from rev-parse, not "not found".
 	// That absence is one of the later candidates' job.
 	if upstream, err := runGit(ctx, dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", head+"@{upstream}"); err == nil {

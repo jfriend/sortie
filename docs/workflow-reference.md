@@ -492,11 +492,13 @@ workspace:
 ```yaml
 hooks:
   after_create: |
-    git clone --depth 1 --no-single-branch "$SORTIE_REPO_URL" .
+    git clone --depth 1 "$SORTIE_REPO_URL" .
+    git fetch origin "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
     go mod download
     if [ "${SORTIE_REFINE:-}" = "1" ]; then git checkout --detach "origin/${SORTIE_TARGET_BRANCH}" || exit 1; fi
   before_run: |
-    git fetch origin
+    git fetch origin "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
+    git fetch origin "+refs/heads/sortie/${SORTIE_ISSUE_IDENTIFIER}:refs/remotes/origin/sortie/${SORTIE_ISSUE_IDENTIFIER}" || true
     if git rev-parse --verify -q "refs/heads/sortie/${SORTIE_ISSUE_IDENTIFIER}" >/dev/null 2>&1; then
       git checkout "sortie/${SORTIE_ISSUE_IDENTIFIER}"
     elif git rev-parse --verify -q "refs/remotes/origin/sortie/${SORTIE_ISSUE_IDENTIFIER}" >/dev/null 2>&1; then
@@ -2250,7 +2252,7 @@ A scoring error, a tracker error, and a panic are logged at warning. On a lane t
 
 `readiness.gate` is off when `enabled` is false or `lanes` is empty. It applies only to a dispatch rule whose name, or one of whose `match.labels`, is listed in `lanes`. Every other lane stays report-only.
 
-`trigger` is `not_ready` (the default) or `borderline`. `borderline` also holds `not_ready`. A verdict that does not trigger dispatches the lane agent. A triggering verdict on an issue that has never been refined is not sent to the lane agent. Sortie runs one refinement session, through the same dispatch path as any other session, with `refine_agent`. The session uses a scratch directory at `<workspace.root>/.refine/<identifier>-<dispatch id>`, removed when the session ends. It does not create the per-issue coding workspace, and it runs no hooks on the per-issue workspace, no issue-state change, and no pull request. When the workflow has an `hooks.after_create` script and `readiness.gate.refine_checkout` is not `false`, that script runs once in the scratch directory first (with `SORTIE_REFINE=1` and `SORTIE_TARGET_BRANCH` set to the resolved target branch), so the session reads a fresh read-only checkout of the repository. The example hooks detach at `origin/${SORTIE_TARGET_BRANCH}` in the scratch workspace, so the refinement session reads the target branch rather than the repository default. A failed checkout is logged and the session runs against an empty directory. The handoff evidence policy does not score the session, and the consecutive-absence count is unchanged. `claude-code` is limited to read tools and denied shell and edit tools. `agent-client-protocol` is set to `permissions: deny-all`.
+`trigger` is `not_ready` (the default) or `borderline`. `borderline` also holds `not_ready`. A verdict that does not trigger dispatches the lane agent. A triggering verdict on an issue that has never been refined is not sent to the lane agent. Sortie runs one refinement session, through the same dispatch path as any other session, with `refine_agent`. The session uses a scratch directory at `<workspace.root>/.refine/<identifier>-<dispatch id>`, removed when the session ends. It does not create the per-issue coding workspace, and it runs no hooks on the per-issue workspace, no issue-state change, and no pull request. When the workflow has an `hooks.after_create` script and `readiness.gate.refine_checkout` is not `false`, that script runs once in the scratch directory first (with `SORTIE_REFINE=1` and `SORTIE_TARGET_BRANCH` set to the resolved target branch), so the session reads a fresh read-only checkout of the repository. The example hooks detach at `origin/${SORTIE_TARGET_BRANCH}` in the scratch workspace, so the refinement session reads the target branch rather than the repository default. A failed checkout is logged and, without a declared target branch, the session runs against an empty directory. With `target_branch_from_issue_body` on and a branch declared on the issue, a failed checkout starts no session instead, because the clone may have left the default branch in place: the refinement pass is not consumed (the pre-dispatch record is restored) and the issue is held with a bounded backoff rather than re-cloning on every poll. The handoff evidence policy does not score the session, and the consecutive-absence count is unchanged. `claude-code` is limited to read tools and denied shell and edit tools. `agent-client-protocol` is set to `permissions: deny-all`.
 
 The session's tokens and cost count toward the issue and global caps, and the run is stored with `job_kind` `refinement`. Logs include `kind=refinement`. The runs API serves `kind`. The counter is `sortie_refinement_total`, labeled `started`, `refined`, `open_question`, `parked`, `failed`, or `released`.
 
@@ -2339,13 +2341,13 @@ The session returns either a refined spec or an open question. The spec is one c
 
 The prompt forbids telling the builder how to manage branches or history. It says to merge `origin/<base_branch>` into the branch when the work needs the latest base, and to cut the work branch from `{{ .base_branch }}`. `readiness.gate.base_branch` is that branch, default `main`; it is also the fallback target branch when no issue-body declaration applies (see below), and the value every prompt template sees as `.base_branch` and every hook sees as `SORTIE_TARGET_BRANCH`. Before the spec is posted, stored, re-scored, or placed in a prompt, a line that says to rebase (`rebase`, `rebasing`, or `git rebase`), force-push (`push --force`, `push -f`, `--force-with-lease`, `force-push`, or `force push`), `reset --hard`, or squash history is removed, including inside a code fence, and replaced with a note to merge `origin/<base_branch>` instead, naming the resolved target branch. Past-tense prose such as "rebased" stays, and a word such as `database` stays. The removal is an info log, `refinement output sanitized`, with a count, and a `sortie_refinement_sanitized_total` sample. No configuration key and no migration. See `docs/decisions/0048-opt-in-issue-refinement-gate.md`.
 
-With `target_branch_from_issue_body: true`, an issue body can declare the branch the work should target, for example when the work belongs to an epic branch rather than the default branch. The declaration is a line of its own in the issue description: `Target branch: <name>` or `Base branch: <name>`, case-insensitive, optionally bulleted, bolded, or wrapped in backticks, with nothing after the value. Lines inside fenced code blocks and quoted (`>`) lines do not count. One leading `origin/` or `refs/heads/` prefix is stripped. Repeating the same value is fine; two different values are ambiguous.
+With `target_branch_from_issue_body: true`, an issue body can declare the branch the work should target, for example when the work belongs to an epic branch rather than the default branch. The declaration is a line of its own in the issue description: `Target branch: <name>` or `Base branch: <name>`, case-insensitive, optionally bulleted, bolded, or wrapped in backticks, separated by single spaces, with nothing after the value. A line that starts with the label and a colon but breaks these rules (an empty value, trailing tokens, tabs or other irregular whitespace) is a malformed declaration and fails closed like an invalid one; lines inside HTML comments are ignored like fenced and quoted lines. Lines inside fenced code blocks and quoted (`>`) lines do not count. One leading `origin/` or `refs/heads/` prefix is stripped. Repeating the same value is fine; two different values are ambiguous.
 
 The declaration is validated before anything runs: the name must start with an alphanumeric, use only letters, digits, `.`, `_`, `/`, and `-`, be at most 255 characters, and follow the usual git ref rules (no `..`, no `//`, no `/.`, no trailing `/` or `.`, no component ending in `.lock`). `HEAD` and the issue's own work branch (`sortie/<identifier>`) are also rejected. A malformed, invalid, or ambiguous declaration fails closed: the dispatch is held before any hook or session starts, the refinement pass is not consumed, and the configured branch is not substituted. The log carries only the error kind (`invalid` or `ambiguous`), never the declared value. With the setting off (the default), declarations are ignored entirely and behaviour is unchanged.
 
 The resolved target branch is the same everywhere it is used: `SORTIE_TARGET_BRANCH` for the refinement scratch hook and the coding workspace hooks (`after_create`, `before_run`, `after_run`, `before_remove`), `.base_branch` in every prompt template, and the branch named in the built-in refinement prompt and the sanitizer note. Sortie itself never clones, branches, or opens pull requests; the workspace hooks do that, so a hook that checks out `origin/${SORTIE_TARGET_BRANCH}` must fail when that remote branch does not exist rather than falling back to another branch. The example hooks in Section 2.5 show the required shape, including reusing an existing work branch on retry instead of resetting it.
 
-When a workspace is prepared, Sortie records the resolved target branch in the workspace. A later attempt that resolves to a different target branch fails before any hook runs and leaves the workspace untouched. A workspace that holds a checkout but has no record (created before this feature) is accepted only when the resolved target equals the configured `base_branch`; it is refused for any other target.
+When a workspace is prepared while the setting is on, Sortie records the resolved target branch in the workspace; failing to write the record stops preparation before any hook runs. A later attempt that resolves to a different target branch fails before any hook runs and leaves the workspace untouched, with an error naming the recovery (restore the declaration or remove the workspace directory). With the setting off, no record is written or enforced. A workspace that holds a checkout but has no record (created before this feature) is accepted only when the resolved target equals the configured `base_branch`; it is refused for any other target.
 
 An open question, a failed session, or a spec that is still triggering adds `park_label` (default `needs-input`) and one comment that says what is missing. Sortie also emits `escalation.refinement_park` to every destination that lists the event. Sortie does not dispatch that issue while it carries the label. When a person removes the label, the gate is released: the row status becomes `released`, the counter records `released` once, and later dispatches score and comment as report-only and go to the lane agent. The score does not park the issue again, and Sortie does not run a second refinement. One issue is refined at most once. The row survives a restart. A pass that did not finish is parked and is not started again. A refined spec that has not been parked yet is still parked on the next poll when the score still triggers.
 
@@ -7113,9 +7115,11 @@ workspace:
 # ─── Hooks ─────────────────────────────────────────────────────
 hooks:
   after_create: |
-    # Clone the repo into the fresh workspace; all branches, so the target
-    # branch and any existing work branch are reachable after a fetch
-    git clone --depth 1 --no-single-branch "$SORTIE_REPO_URL" .
+    # Clone the repo into the fresh workspace, then fetch only the target
+    # branch; a missing target fails the hook instead of building on the
+    # clone's default branch
+    git clone --depth 1 "$SORTIE_REPO_URL" .
+    git fetch origin "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
     go mod download
     # In the refinement scratch workspace, check out the target branch
     if [ "${SORTIE_REFINE:-}" = "1" ]; then git checkout --detach "origin/${SORTIE_TARGET_BRANCH}" || exit 1; fi
@@ -7123,7 +7127,8 @@ hooks:
     # Reuse the work branch when it already exists (retry), so no commit is
     # lost; otherwise cut it from the target branch. Fails when the target
     # branch does not exist on the remote.
-    git fetch origin
+    git fetch origin "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
+    git fetch origin "+refs/heads/sortie/${SORTIE_ISSUE_IDENTIFIER}:refs/remotes/origin/sortie/${SORTIE_ISSUE_IDENTIFIER}" || true
     if git rev-parse --verify -q "refs/heads/sortie/${SORTIE_ISSUE_IDENTIFIER}" >/dev/null 2>&1; then
       git checkout "sortie/${SORTIE_ISSUE_IDENTIFIER}"
     elif git rev-parse --verify -q "refs/remotes/origin/sortie/${SORTIE_ISSUE_IDENTIFIER}" >/dev/null 2>&1; then

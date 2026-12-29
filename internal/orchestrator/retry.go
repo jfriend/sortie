@@ -1229,6 +1229,14 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 			attemptSettings = plan.Settings
 		}
 	}
+	// The frozen resolution rides the context into the worker. A
+	// reaction retry skipped planning, so it resolves here from the
+	// same configuration the worker would read.
+	tbPlan := plan.TargetBranchPlan
+	if popped.ReactionKind != "" {
+		tbPlan = resolveTargetBranchPlan(params.Readiness.Gate, issue)
+	}
+	dispatchCtx = withTargetBranchPlan(dispatchCtx, tbPlan)
 	jobKind := ""
 	if plan.Action == refineSession {
 		jobKind = stageJobKind(plan.Stage)
@@ -1263,6 +1271,9 @@ func HandleRetryTimer(state *State, issueID string, params HandleRetryTimerParam
 		} else {
 			entry.Provider, entry.BillingMode = inheritConfiguredTelemetry(agentKind, params.DefaultAgentKind, params.AgentProvider, params.AgentBillingMode)
 		}
+		entry.TargetBranch = tbPlan.Branch
+		entry.RefinementSnapshot = plan.RefinementSnapshot
+		entry.RefinementSnapshotFound = plan.RefinementSnapshotFound
 		entry.WorkflowFile = params.WorkflowFile
 		entry.AgentKind = agentKind
 		entry.RuleName = ruleName
