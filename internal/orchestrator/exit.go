@@ -153,6 +153,19 @@ type HandleWorkerExitParams struct {
 	// Nil leaves the record as the dispatch wrote it.
 	OnRefinementHold func(ctx context.Context, entry *RunningEntry)
 
+	// OnRefinementCheckoutPark runs on the event loop when a
+	// refinement checkout exhausted its bounded retries before any
+	// session ran: it restores the pre-dispatch refinement record
+	// and parks the issue with the checkout_failed reason. Nil
+	// leaves the record as the dispatch wrote it.
+	OnRefinementCheckoutPark func(ctx context.Context, entry *RunningEntry, outcome string, attempts int)
+
+	// OnRefinementCheckoutAbort runs on the event loop when a
+	// dispatch was cancelled during its refinement checkout: it
+	// restores the pre-dispatch refinement record without parking.
+	// Nil leaves the record as the dispatch wrote it.
+	OnRefinementCheckoutAbort func(ctx context.Context, entry *RunningEntry)
+
 	// OnTargetBranchHold logs a held target-branch declaration once
 	// per issue and error kind until it changes. Nil logs nothing.
 	OnTargetBranchHold func(issue domain.Issue, kind string)
@@ -316,6 +329,12 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		}
 		if workerResult.RefinementCheckoutFailed && params.OnRefinementHold != nil {
 			params.OnRefinementHold(ctx, entry)
+		}
+		if workerResult.RefinementCheckoutExhausted && params.OnRefinementCheckoutPark != nil {
+			params.OnRefinementCheckoutPark(ctx, entry, workerResult.RefinementCheckoutOutcome, workerResult.RefinementCheckoutAttempts)
+		}
+		if workerResult.RefinementCheckoutAborted && params.OnRefinementCheckoutAbort != nil {
+			params.OnRefinementCheckoutAbort(ctx, entry)
 		}
 		return ""
 	}

@@ -1210,6 +1210,47 @@ func TestHoldRefinementCheckoutRestoresLaterStageRecord(t *testing.T) {
 	}
 }
 
+// TestParkRefinementCheckoutFailurePreservesEarlierStages verifies
+// the exhausted park lands on the restored pre-dispatch record: the
+// earlier completed stage and spec survive, and no new stage is
+// recorded complete.
+func TestParkRefinementCheckoutFailurePreservesEarlierStages(t *testing.T) {
+	t.Parallel()
+	env := newGateEnv(t, armedGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictReady}})
+	ctx := context.Background()
+	started := storage.RefinementRecord{
+		IssueID: env.issue.ID, Status: storage.RefinementStarted, CurrentStage: "stage2",
+		CompletedStages: []storage.CompletedStage{{Name: "stage1", Kind: config.StageKindSpecRefine, Verdict: "refined"}},
+	}
+	if err := env.store.PutRefinement(ctx, started); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := storage.RefinementRecord{
+		IssueID: env.issue.ID, Status: storage.RefinementInProgress, CurrentStage: "stage2",
+		CompletedStages: []storage.CompletedStage{{Name: "stage1", Kind: config.StageKindSpecRefine, Verdict: "refined"}},
+		Spec:            "the spec so far",
+	}
+	entry := &RunningEntry{Issue: *env.issue, RefinementSnapshot: &snapshot, RefinementSnapshotFound: true}
+	env.o.parkRefinementCheckoutFailure(ctx, entry, "timeout", 3)
+
+	rec, ok := env.record()
+	if !ok {
+		t.Fatal("record missing after checkout park")
+	}
+	if rec.Status != storage.RefinementCheckoutFailed {
+		t.Fatalf("status = %q, want checkout_failed", rec.Status)
+	}
+	if rec.Spec != snapshot.Spec || len(rec.CompletedStages) != 1 || rec.CompletedStages[0].Name != "stage1" {
+		t.Fatalf("record = %+v, want the snapshot's spec and completed stage preserved", rec)
+	}
+	if !strings.Contains(rec.Detail, "attempts: 3") || !strings.Contains(rec.Detail, "no refinement session ran") {
+		t.Fatalf("detail = %q, want the attempt count and that no session ran", rec.Detail)
+	}
+	if !slices.Contains(env.labels(), config.DefaultParkLabel) {
+		t.Fatalf("labels = %v, want the park label", env.labels())
+	}
+}
+
 func TestTargetBranchHoldLoggedOncePerChange(t *testing.T) {
 	t.Parallel()
 	gate := config.DefaultReadinessGate()

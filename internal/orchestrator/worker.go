@@ -49,8 +49,8 @@ const (
 
 	// WorkerExitHold indicates the worker refused to start because a
 	// held condition (an invalid target-branch declaration, or a
-	// failed declared-branch refinement checkout) must clear first.
-	// A hold consumes no session budget, attempt, or refinement pass.
+	// failed refinement scratch checkout) must clear first. A hold
+	// consumes no session budget, attempt, or refinement pass.
 	WorkerExitHold WorkerExitKind = "hold"
 )
 
@@ -117,6 +117,23 @@ type WorkerResult struct {
 	// branch. The exit handler restores the pre-dispatch refinement
 	// record and holds the issue with a bounded backoff.
 	RefinementCheckoutFailed bool
+
+	// RefinementCheckoutExhausted is true on a hold exit whose
+	// refinement scratch checkout exhausted its bounded retries
+	// before any session ran. The exit handler restores the
+	// pre-dispatch refinement record and parks the issue with the
+	// checkout_failed reason; no stage is recorded complete.
+	RefinementCheckoutExhausted bool
+
+	// RefinementCheckoutAborted is true on a hold exit whose
+	// dispatch was cancelled during its refinement checkout hook or
+	// backoff. The exit handler only restores the pre-dispatch
+	// refinement record: no park, no backoff, no consumed pass.
+	RefinementCheckoutAborted bool
+
+	// RefinementCheckoutAttempts is the number of checkout tries the
+	// exhausted disposition consumed; zero on every other path.
+	RefinementCheckoutAttempts int
 
 	// RefinementCheckoutOutcome is the refinement scratch checkout
 	// result ("ready" or "empty" when a checkout ran and succeeded);
@@ -1170,16 +1187,24 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		// not end the review on turn one.
 		workspace.CleanupStatusFile(ensureResult.Path, logger)
 		if scratchPath != "" {
-			o := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, deps.RuleName, ensureResult.Path, logger, deps.RefineCheckout, targetBranch)
+			// A declared target branch keeps its single-try hold:
+			// the exit handler restores the pre-dispatch record and
+			// the poll-level backoff grows between dispatches. Every
+			// other required local checkout retries in bounded tries
+			// before any session starts.
+			checkoutTries := refineCheckoutMaxTries
+			if targetEnforced && targetDeclared {
+				checkoutTries = 1
+			}
+			o, _ := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, deps.RuleName, ensureResult.Path, logger, deps.RefineCheckout, targetBranch, checkoutTries, cfg.Agent.MaxRetryBackoffMS)
 			refinementCheckoutOutcome = o
 			logger.Info("refinement checkout", slog.String("result", o), slog.String("workspace", ensureResult.Path))
 			// With the setting on and a branch declared, a failed
 			// checkout may have left the clone's default branch in
 			// place, so no session starts against the wrong base.
 			// The exit handler restores the pre-dispatch refinement
-			// record and holds the issue with a backoff. Without a
-			// declaration the session runs as before.
-			if o == "failed" && targetEnforced && targetDeclared {
+			// record and holds the issue with a bounded backoff.
+			if (o == "failed" || o == "empty" || o == "timeout") && targetEnforced && targetDeclared {
 				report(WorkerResult{
 					IssueID:                  issue.ID,
 					Identifier:               issue.Identifier,
@@ -1195,6 +1220,35 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 					ModelName:                localModelName,
 					APIRequestCount:          localRequestCount,
 				})
+				return
+			}
+			// A required local checkout that exhausted its retries
+			// starts no session. Cancellation during the hook or the
+			// backoff between tries restores the record without
+			// parking; exhaustion parks with the checkout_failed
+			// infrastructure reason. Both dispositions ride the
+			// hold exit, so no run row or session budget is spent.
+			if o == "failed" || o == "empty" || o == "timeout" {
+				hold := WorkerResult{
+					IssueID:          issue.ID,
+					Identifier:       issue.Identifier,
+					ExitKind:         WorkerExitHold,
+					AgentAdapter:     agentKind,
+					Attempt:          attempt,
+					SSHHost:          deps.SSHHost,
+					Usage:            localUsage,
+					UsageMeasured:    localMeasured,
+					UnaccountedTurns: localUnaccounted,
+					ModelName:        localModelName,
+					APIRequestCount:  localRequestCount,
+				}
+				if ctx.Err() != nil {
+					hold.RefinementCheckoutAborted = true
+				} else {
+					hold.RefinementCheckoutExhausted = true
+					hold.RefinementCheckoutAttempts = checkoutTries
+				}
+				report(hold)
 				return
 			}
 		}

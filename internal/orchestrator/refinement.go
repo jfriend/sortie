@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -151,18 +153,57 @@ func (o *Orchestrator) refineCheckoutHeld(issueID string) (time.Time, bool) {
 	return until, true
 }
 
-// holdRefinementCheckout restores the pre-dispatch refinement record
-// after a declared-branch checkout failure and holds the issue with a
-// bounded backoff, so the scratch clone does not rerun on every poll.
-func (o *Orchestrator) holdRefinementCheckout(ctx context.Context, entry *RunningEntry) {
+// restoreRefinementSnapshot puts the refinement record back to the
+// snapshot planning read before this dispatch marked a stage started,
+// so a dispatch that never started a session consumes no pass. It
+// returns the restored record, or a bare record for the issue when no
+// record predated the dispatch.
+func (o *Orchestrator) restoreRefinementSnapshot(ctx context.Context, entry *RunningEntry) storage.RefinementRecord {
 	log := logging.WithIssue(o.logger, entry.Issue.ID, entry.Issue.Identifier)
 	if entry.RefinementSnapshotFound && entry.RefinementSnapshot != nil {
 		if err := o.store.PutRefinement(ctx, *entry.RefinementSnapshot); err != nil {
 			log.Warn("refinement record restore failed after checkout failure", slog.String("kind", jobKindRefinement), slog.Any("error", err))
 		}
-	} else if err := o.store.DeleteRefinement(ctx, entry.Issue.ID); err != nil {
+		return *entry.RefinementSnapshot
+	}
+	if err := o.store.DeleteRefinement(ctx, entry.Issue.ID); err != nil {
 		log.Warn("refinement record restore failed after checkout failure", slog.String("kind", jobKindRefinement), slog.Any("error", err))
 	}
+	return storage.RefinementRecord{IssueID: entry.Issue.ID}
+}
+
+// abortRefinementCheckout restores the pre-dispatch refinement record
+// after a dispatch cancelled during its checkout hook or backoff. No
+// pass is consumed, nothing is parked, and the next poll dispatches
+// the stage again.
+func (o *Orchestrator) abortRefinementCheckout(ctx context.Context, entry *RunningEntry) {
+	o.restoreRefinementSnapshot(context.WithoutCancel(ctx), entry)
+}
+
+// parkRefinementCheckoutFailure restores the pre-dispatch refinement
+// record and parks the issue with the infrastructure reason
+// checkout_failed after the checkout's bounded retries ran out before
+// any session started. No stage is recorded complete, so removing
+// the park label retries the same stage; earlier completed stages
+// ride the restored record. The detail carries no hook output: the
+// outcome and attempt count only, with the hook's own output left in
+// the logs.
+func (o *Orchestrator) parkRefinementCheckoutFailure(ctx context.Context, entry *RunningEntry, outcome string, attempts int) {
+	log := logging.WithIssue(o.logger, entry.Issue.ID, entry.Issue.Identifier)
+	rec := o.restoreRefinementSnapshot(context.WithoutCancel(ctx), entry)
+	detail := []string{
+		fmt.Sprintf("Refinement checkout failed (outcome: %s, attempts: %d); no refinement session ran.", outcome, attempts),
+		"Fix the after_create hook, or disable this stage's checkout, then remove the park label to retry the same refinement stage.",
+	}
+	o.parkRefinement(ctx, entry.Issue, rec, "checkout_failed", detail, log)
+}
+
+// holdRefinementCheckout restores the pre-dispatch refinement record
+// after a declared-branch checkout failure and holds the issue with a
+// bounded backoff, so the scratch clone does not rerun on every poll.
+func (o *Orchestrator) holdRefinementCheckout(ctx context.Context, entry *RunningEntry) {
+	log := logging.WithIssue(o.logger, entry.Issue.ID, entry.Issue.Identifier)
+	o.restoreRefinementSnapshot(ctx, entry)
 	if o.refineCheckoutHoldUntil == nil {
 		o.refineCheckoutHoldUntil = make(map[string]time.Time)
 		o.refineCheckoutHoldCount = make(map[string]int)
@@ -378,14 +419,39 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 	}
 	gate := cfg.Readiness.Gate
 	rec, found, err := o.store.GetRefinement(ctx, issue.ID)
-	if err == nil {
-		snap := rec
-		snapshot = &snap
-		snapshotFound = found
-	}
 	if err != nil {
 		log.Warn("refinement record read failed, holding issue", slog.Any("error", err))
 		return refinePlan{Action: refineHold}
+	}
+	label := parkLabelOf(gate)
+	// A checkout_failed park consumes no pass: removing the park
+	// label retries the same stage instead of releasing the gate.
+	// Normalize the record back to its pre-dispatch shape first:
+	// deleted when no stage ever completed, in_progress with its
+	// completed stages and spec otherwise, so planning below sees
+	// an ordinary unstarted stage. The snapshot taken after this
+	// normalization is the state a later checkout abort restores.
+	if found && rec.Status == storage.RefinementCheckoutFailed && !hasLabel(issue.Labels, label) {
+		if len(rec.CompletedStages) == 0 && strings.TrimSpace(rec.Spec) == "" {
+			if err := o.store.DeleteRefinement(ctx, issue.ID); err != nil {
+				log.Warn("checkout-failed refinement record delete failed, holding issue", slog.Any("error", err))
+				return refinePlan{Action: refineHold}
+			}
+			rec = storage.RefinementRecord{IssueID: issue.ID}
+			found = false
+		} else {
+			rec.Status = storage.RefinementInProgress
+			rec.Detail = ""
+			if err := o.store.PutRefinement(ctx, rec); err != nil {
+				log.Warn("checkout-failed refinement record reset failed, holding issue", slog.Any("error", err))
+				return refinePlan{Action: refineHold}
+			}
+		}
+	}
+	{
+		snap := rec
+		snapshot = &snap
+		snapshotFound = found
 	}
 	if found && rec.Status == storage.RefinementStarted {
 		log.Warn("refinement pass did not finish, parking issue", slog.String("kind", jobKindRefinement))
@@ -395,7 +461,6 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 	if found && rec.Status == storage.RefinementReleased {
 		return refinePlan{Action: refineNone}
 	}
-	label := parkLabelOf(gate)
 	if found && refinementParked(rec.Status) && !hasLabel(issue.Labels, label) {
 		o.releaseRefinement(ctx, issue, rec, log)
 		return refinePlan{Action: refineNone}
@@ -807,9 +872,11 @@ func specOverride(spec string) *dispatchOverride {
 }
 
 // refinementParked reports a pass that ended by parking the issue.
+// A checkout_failed park is included for completeness; planning
+// normalizes it away before this check when the label is absent.
 func refinementParked(status string) bool {
 	switch status {
-	case storage.RefinementParked, storage.RefinementOpenQuestion, storage.RefinementFailed:
+	case storage.RefinementParked, storage.RefinementOpenQuestion, storage.RefinementFailed, storage.RefinementCheckoutFailed:
 		return true
 	default:
 		return false
@@ -867,6 +934,8 @@ func parkReason(rec storage.RefinementRecord) string {
 	switch rec.Status {
 	case storage.RefinementOpenQuestion:
 		return "open_question"
+	case storage.RefinementCheckoutFailed:
+		return "checkout_failed"
 	case storage.RefinementFailed:
 		return "failed"
 	default:
@@ -875,7 +944,7 @@ func parkReason(rec storage.RefinementRecord) string {
 }
 
 func parkDetail(rec storage.RefinementRecord, report readiness.Report) []string {
-	if rec.Detail != "" && (rec.Status == storage.RefinementOpenQuestion || rec.Status == storage.RefinementFailed) {
+	if rec.Detail != "" && (rec.Status == storage.RefinementOpenQuestion || rec.Status == storage.RefinementFailed || rec.Status == storage.RefinementCheckoutFailed) {
 		return splitDetail(rec.Detail)
 	}
 	var gaps []string
@@ -911,6 +980,8 @@ func (o *Orchestrator) parkRefinement(ctx context.Context, issue domain.Issue, r
 	switch reason {
 	case "open_question":
 		rec.Status = storage.RefinementOpenQuestion
+	case "checkout_failed":
+		rec.Status = storage.RefinementCheckoutFailed
 	case "failed":
 		rec.Status = storage.RefinementFailed
 	default:
@@ -953,6 +1024,10 @@ func parkNotifyReason(reason string) string {
 	switch reason {
 	case domain.RefinementParkReasonOpenQuestion, domain.RefinementParkReasonFailed:
 		return reason
+	case "checkout_failed":
+		// The notification vocabulary has no checkout-specific
+		// reason; the tracker comment and detail name the checkout.
+		return domain.RefinementParkReasonFailed
 	default:
 		return domain.RefinementParkReasonNotReady
 	}
@@ -1000,7 +1075,7 @@ func (o *Orchestrator) releaseRefinement(ctx context.Context, issue domain.Issue
 
 func metricResult(reason string) string {
 	switch reason {
-	case "open_question", "failed":
+	case "open_question", "failed", "checkout_failed":
 		return reason
 	default:
 		return "parked"
@@ -1396,45 +1471,92 @@ var refineClaudeToolPolicy = map[string]any{
 	"disallowed_tools":  "Bash BashOutput KillShell Write Edit MultiEdit NotebookEdit TodoWrite Task Agent WebFetch WebSearch SlashCommand",
 }
 
+// refineCheckoutMaxTries bounds the in-worker retries of a failed
+// refinement scratch checkout before the session is refused. A
+// declared target branch keeps the single-try hold the branch
+// machinery already had; the caller passes tries=1 there.
+const refineCheckoutMaxTries = 3
+
+var errRefineCheckoutEmpty = errors.New("refinement checkout hook succeeded but left the scratch directory empty")
+
 // refineCheckoutOutcome populates the refinement scratch directory with a
 // read-only working copy of the repository and returns what happened:
-// ready, empty, failed, disabled, no_after_create_hook, or
-// remote_host_unsupported. Every outcome but ready leaves the session with
-// an empty directory, and the prompt tells it what to do then, so a
-// failed checkout never fails the one refinement pass.
-func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue, attempt int, sshHost, ruleName, path string, logger *slog.Logger, checkoutOverride *bool, targetBranch string) string {
+// ready, empty, failed, timeout, disabled, no_after_create_hook, or
+// remote_host_unsupported, plus the last failure cause when the outcome
+// is not ready/disabled/no_after_create_hook/remote_host_unsupported.
+// A hook error, a hook timeout, and a successful hook that leaves the
+// directory empty are checkout failures: they are retried up to tries
+// times with the existing exponential backoff (capped at
+// maxBackoffMS), clearing the directory between tries through
+// PopulateRefineScratch's own clearing, and never return ready. A
+// parent-context cancellation stops the loop at once and returns the
+// last outcome with its cause; the caller tells cancellation apart
+// from a hook's own timeout by the context. Disabled, missing-hook,
+// and remote outcomes keep their historical meaning: the session
+// runs against the empty directory.
+func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue, attempt int, sshHost, ruleName, path string, logger *slog.Logger, checkoutOverride *bool, targetBranch string, tries int, maxBackoffMS int) (string, error) {
 	checkout := cfg.Readiness.Gate.RefineCheckout
 	if checkoutOverride != nil {
 		checkout = *checkoutOverride
 	}
 	switch {
 	case !checkout:
-		return "disabled"
+		return "disabled", nil
 	case strings.TrimSpace(cfg.Hooks.AfterCreate) == "":
-		return "no_after_create_hook"
+		return "no_after_create_hook", nil
 	case strings.TrimSpace(sshHost) != "":
-		return "remote_host_unsupported"
+		return "remote_host_unsupported", nil
 	}
-	err := workspace.PopulateRefineScratch(ctx, workspace.RefineCheckoutParams{
-		Path:         path,
-		IssueID:      issue.ID,
-		Identifier:   issue.Identifier,
-		Attempt:      attempt,
-		RuleName:     ruleName,
-		TargetBranch: targetBranch,
-		Script:       cfg.Hooks.AfterCreate,
-		TimeoutMS:    cfg.Hooks.TimeoutMS,
-		Logger:       logger,
-	})
-	if err != nil {
-		logger.Warn("refinement checkout failed, the session runs without one",
-			slog.String("kind", jobKindRefinement), slog.Any("error", err))
-		return "failed"
+	if tries < 1 {
+		tries = 1
 	}
-	if !workspace.HasCheckout(path) {
-		return "empty"
+	outcome := "failed"
+	var lastErr error
+	for try := 1; try <= tries; try++ {
+		if err := ctx.Err(); err != nil {
+			return outcome, lastErr
+		}
+		err := workspace.PopulateRefineScratch(ctx, workspace.RefineCheckoutParams{
+			Path:         path,
+			IssueID:      issue.ID,
+			Identifier:   issue.Identifier,
+			Attempt:      attempt,
+			RuleName:     ruleName,
+			TargetBranch: targetBranch,
+			Script:       cfg.Hooks.AfterCreate,
+			TimeoutMS:    cfg.Hooks.TimeoutMS,
+			Logger:       logger,
+		})
+		switch {
+		case err == nil && workspace.HasCheckout(path):
+			return "ready", nil
+		case err == nil:
+			outcome = "empty"
+			lastErr = errRefineCheckoutEmpty
+			logger.Warn("refinement checkout left the scratch directory empty",
+				slog.String("kind", jobKindRefinement), slog.Int("try", try), slog.Int("tries", tries))
+		default:
+			outcome = "failed"
+			if errors.Is(err, context.DeadlineExceeded) {
+				outcome = "timeout"
+			}
+			lastErr = err
+			logger.Warn("refinement checkout hook failed",
+				slog.String("kind", jobKindRefinement), slog.Int("try", try), slog.Int("tries", tries), slog.Any("error", err))
+		}
+		if try == tries || ctx.Err() != nil {
+			break
+		}
+		delay := computeBackoffDelay(try, maxBackoffMS)
+		timer := time.NewTimer(time.Duration(delay) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return outcome, lastErr
+		case <-timer.C:
+		}
 	}
-	return "ready"
+	return outcome, lastErr
 }
 
 func overlayRefineSettings(base AttemptSettings, agent config.RefineAgentConfig) AttemptSettings {

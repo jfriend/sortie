@@ -13,9 +13,6 @@ var ErrTargetBranchInvalid = errors.New("invalid target branch declaration")
 // ErrTargetBranchAmbiguous reports two distinct declared target branches.
 var ErrTargetBranchAmbiguous = errors.New("ambiguous target branch declaration")
 
-// TargetBranchErrorKind names the kind of a target-branch declaration
-// error for logging, without the declared value. It returns "" for any
-// other error.
 // TargetBranchErrorForKind returns the sentinel declaration error for
 // a kind named by [TargetBranchErrorKind]; an unknown kind reads as
 // invalid, so a hold never carries a nil error.
@@ -26,6 +23,9 @@ func TargetBranchErrorForKind(kind string) error {
 	return ErrTargetBranchInvalid
 }
 
+// TargetBranchErrorKind names the kind of a target-branch declaration
+// error for logging, without the declared value. It returns "" for any
+// other error.
 func TargetBranchErrorKind(err error) string {
 	switch {
 	case errors.Is(err, ErrTargetBranchAmbiguous):

@@ -400,14 +400,14 @@ One row per comment the `tracker_comment` destination posted, written after the 
 | Column       | Type    | Notes                                                                 |
 | ------------ | ------- | --------------------------------------------------------------------- |
 | `issue_id`   | TEXT PK | Tracker-internal issue ID                                            |
-| `status`     | TEXT    | `started`, `refined`, `open_question`, `failed`, `parked`, or `released`. `released` means a person removed the park label and the gate no longer holds the issue |
+| `status`     | TEXT    | `started`, `refined`, `open_question`, `failed`, `parked`, `in_progress`, `checkout_failed`, or `released`. `released` means a person removed the park label and the gate no longer holds the issue. `checkout_failed` means the scratch checkout exhausted its retries before any session ran; no pass is consumed and removing the park label retries the same stage |
 | `detail`     | TEXT    | The question, the failure, or what was still missing; empty when none |
 | `spec`       | TEXT    | The refined-spec comment body; empty when the pass produced none     |
 | `updated_at` | TEXT    | RFC 3339 timestamp in UTC                                             |
 | `current_stage` | TEXT | The multi-stage pipeline stage in flight or next; empty outside a pipeline |
 | `completed_stages_json` | TEXT | JSON list of completed stages (name, kind, verdict, summary, gaps); `'[]'` by default |
 
-One row per issue, ever. The row is written with status `started` before the refinement session starts, so a restart cannot start a second one. A later write replaces the status, detail, and spec. Nothing deletes a row.
+At most one row per issue. The row is written with status `started` before the refinement session starts, so a restart cannot start a second one. A later write replaces the status, detail, and spec. A dispatch whose scratch checkout never starts a session restores the pre-dispatch row instead — deleting it when no row predated the dispatch — so a cancelled or `checkout_failed` dispatch leaves the pass unconsumed with earlier completed stages intact.
 
 `run_history.job_kind` is `refinement` for a legacy refinement session, `spec_eval` or `spec_refine` for a readiness stage run, and empty for every other run. The row counts as an agent session the same way any other run does. Each row also records its stage telemetry -- `stage_kind`, `stage_name`, `provider`, and `billing_mode`, each a bounded normalized value with an empty default -- so a multi-stage pass stores one row per stage (spec evaluation, each refinement round, implementation) under its own dispatch ID. `run_history` and its child tables are append-only and non-destructive by default: no retention, pruning, or TTL removes their rows, and `run_events` pruning never cascades to them. A row stored before the stage columns existed reads its stage kind from `job_kind`.
 
