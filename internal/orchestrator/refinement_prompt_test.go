@@ -173,7 +173,7 @@ func TestRefinementPromptRendersTheConfiguredBaseBranch(t *testing.T) {
 	t.Parallel()
 
 	out := renderRefinementPromptBranch(t, "", "t", "b", "develop")
-	if !strings.Contains(out, "merge origin/develop into the branch") {
+	if !strings.Contains(out, "merge origin/develop into the branch") || !strings.Contains(out, "cut from develop") {
 		t.Fatalf("prompt = %q, want the configured base branch", out)
 	}
 	if strings.Contains(out, "origin/main") {

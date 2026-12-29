@@ -649,16 +649,107 @@ func TestAppendRefinedSpec(t *testing.T) {
 	t.Parallel()
 
 	spec := readiness.RenderSpecComment("body")
-	if !strings.Contains(appendRefinedSpec("prompt", spec), readiness.RefinedMarker) {
+	if !strings.Contains(appendRefinedSpec("prompt", spec, "main"), readiness.RefinedMarker) {
 		t.Fatal("spec was not appended")
 	}
-	if strings.Count(appendRefinedSpec("prompt\n"+spec, spec), readiness.RefinedMarker) != 1 {
+	if strings.Count(appendRefinedSpec("prompt\n"+spec, spec, "main"), readiness.RefinedMarker) != 1 {
 		t.Fatal("spec was appended twice")
 	}
 	dirty := readiness.RenderSpecComment("## Acceptance criteria\n- rebase on the latest origin/main\n")
-	cleaned := appendRefinedSpec("prompt", dirty)
+	cleaned := appendRefinedSpec("prompt", dirty, "main")
 	if strings.Contains(strings.ToLower(cleaned), "rebase on the latest origin/main") || !strings.Contains(cleaned, readiness.RemovedHistoryNote) {
 		t.Fatalf("appended spec = %s", cleaned)
+	}
+}
+
+func TestTargetBranchInvalidDeclarationHoldsBeforeHooks(t *testing.T) {
+	t.Parallel()
+
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
+	env.issue.Description = "body\nTarget branch: epic/x;rm\n"
+	markerDir := t.TempDir()
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	wm.mu.Lock()
+	wm.config.Hooks.TimeoutMS = 5000
+	wm.config.Hooks.AfterCreate = "touch " + filepath.Join(markerDir, "after_create")
+	wm.config.Hooks.BeforeRun = "touch " + filepath.Join(markerDir, "before_run")
+	wm.mu.Unlock()
+
+	env.tick(t)
+	if entry := env.running(); entry != nil {
+		t.Fatalf("running = %+v, want no dispatch for an invalid declaration", entry)
+	}
+	if _, ok := env.record(); ok {
+		t.Fatal("invalid declaration consumed a refinement pass")
+	}
+	if len(env.prompts) != 0 {
+		t.Fatalf("prompts = %q, want no session", env.prompts)
+	}
+	for _, marker := range []string{"after_create", "before_run"} {
+		if _, err := os.Stat(filepath.Join(markerDir, marker)); !os.IsNotExist(err) {
+			t.Errorf("hook marker %q exists (stat err %v), want no hook run", marker, err)
+		}
+	}
+}
+
+func TestTargetBranchDeclarationIgnoredWhenSettingOff(t *testing.T) {
+	t.Parallel()
+
+	env := newGateEnv(t, config.DefaultReadinessGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
+	env.issue.Description = "body\nTarget branch: epic/x;rm\n"
+	env.tick(t)
+	entry := env.running()
+	if entry == nil || entry.AgentKind != "mock" {
+		t.Fatalf("running = %+v, want the lane agent (declaration ignored)", entry)
+	}
+	env.finish(t)
+}
+
+func TestTargetBranchDeclaredReachesRefinementAndCodingHooks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hooks use a POSIX shell")
+	}
+	t.Parallel()
+
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+	gate.RefineCheckout = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady, readiness.VerdictReady, readiness.VerdictReady}})
+	env.issue.Description = originalBody + "\n\nTarget branch: epic/DSH-1\n"
+	outDir := t.TempDir()
+	refineEnvOut := filepath.Join(outDir, "refine-target.txt")
+	codingEnvOut := filepath.Join(outDir, "coding-target.txt")
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	wm.mu.Lock()
+	wm.config.Hooks.TimeoutMS = 5000
+	wm.config.Hooks.AfterCreate = "mkdir -p src && printf \"%s\" \"$SORTIE_TARGET_BRANCH\" > " + refineEnvOut
+	wm.config.Hooks.BeforeRun = "printf \"%s\" \"$SORTIE_TARGET_BRANCH\" > " + codingEnvOut
+	wm.mu.Unlock()
+
+	env.tick(t)
+	entry := env.running()
+	if entry == nil || entry.JobKind != storage.SpecRefineJobKind {
+		t.Fatalf("running = %+v, want a refinement session", entry)
+	}
+	env.finish(t)
+	if data, err := os.ReadFile(refineEnvOut); err != nil || string(data) != "epic/DSH-1" {
+		t.Fatalf("refinement hook target = %q (err %v), want epic/DSH-1", data, err)
+	}
+	if len(env.prompts) == 0 || !strings.Contains(env.prompts[0], "cut from epic/DSH-1") || !strings.Contains(env.prompts[0], "merge origin/epic/DSH-1 into the branch") {
+		t.Fatalf("refinement prompt does not name the declared branch:\n%v", env.prompts)
+	}
+
+	env.tick(t)
+	lane := env.running()
+	if lane == nil || lane.AgentKind != "mock" {
+		t.Fatalf("second dispatch = %+v, want the lane agent", lane)
+	}
+	env.finish(t)
+	if data, err := os.ReadFile(codingEnvOut); err != nil || string(data) != "epic/DSH-1" {
+		t.Fatalf("coding hook target = %q (err %v), want epic/DSH-1", data, err)
 	}
 }
 

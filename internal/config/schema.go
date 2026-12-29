@@ -157,6 +157,7 @@ var knownFieldsRegistry = map[string]SectionSchema{
 				{Name: "park_label", Type: FieldString},
 				{Name: "refine_checkout", Type: FieldBool},
 				{Name: "base_branch", Type: FieldString},
+				{Name: "target_branch_from_issue_body", Type: FieldBool},
 				{Name: "refine_agent", Type: FieldMap, Nested: []FieldDef{
 					{Name: "kind", Type: FieldString},
 					{Name: "model", Type: FieldString},

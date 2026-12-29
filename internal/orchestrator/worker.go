@@ -891,6 +891,31 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		deps.OnExit(issue.ID, result)
 	}
 
+	// Resolve the dispatch's target branch before any hook or session.
+	// Dispatch planning refuses an invalid declaration the same way;
+	// this guards dispatches that bypass planning (reactions).
+	targetBranch, targetErr := effectiveTargetBranch(cfg, issue)
+	if targetErr != nil {
+		logger.Warn("target branch declaration invalid, refusing dispatch",
+			slog.String("error_kind", domain.TargetBranchErrorKind(targetErr)),
+		)
+		report(WorkerResult{
+			IssueID:          issue.ID,
+			Identifier:       issue.Identifier,
+			ExitKind:         WorkerExitError,
+			Error:            fmt.Errorf("target branch declaration: %w", targetErr),
+			AgentAdapter:     agentKind,
+			Attempt:          attempt,
+			SSHHost:          deps.SSHHost,
+			Usage:            localUsage,
+			UsageMeasured:    localMeasured,
+			UnaccountedTurns: localUnaccounted,
+			ModelName:        localModelName,
+			APIRequestCount:  localRequestCount,
+		})
+		return
+	}
+
 	if tmpl == nil {
 		logger.Error("prompt template lookup returned nil",
 			slog.String("template_id", deps.TemplateID),
@@ -1077,16 +1102,18 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		wsResult = workspace.PrepareResult(ensureResult)
 	} else {
 		wsResult, err = workspace.Prepare(ctx, workspace.PrepareParams{
-			Root:          cfg.Workspace.Root,
-			Identifier:    issue.Identifier,
-			IssueID:       issue.ID,
-			Attempt:       attemptInt,
-			AfterCreate:   cfg.Hooks.AfterCreate,
-			BeforeRun:     cfg.Hooks.BeforeRun,
-			HookTimeoutMS: cfg.Hooks.TimeoutMS,
-			Logger:        logger,
-			SSHHost:       deps.SSHHost,
-			RuleName:      deps.RuleName,
+			Root:                 cfg.Workspace.Root,
+			Identifier:           issue.Identifier,
+			IssueID:              issue.ID,
+			Attempt:              attemptInt,
+			AfterCreate:          cfg.Hooks.AfterCreate,
+			BeforeRun:            cfg.Hooks.BeforeRun,
+			HookTimeoutMS:        cfg.Hooks.TimeoutMS,
+			Logger:               logger,
+			SSHHost:              deps.SSHHost,
+			RuleName:             deps.RuleName,
+			TargetBranch:         targetBranch,
+			ConfiguredBaseBranch: configuredBaseBranch(cfg),
 			PreRunFunc: func(wsPath string) {
 				workspace.CleanupStatusFile(wsPath, logger)
 			},
@@ -1135,6 +1162,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			SSHHost:       deps.SSHHost,
 			RuleName:      deps.RuleName,
 			RunOutcome:    string(outcome),
+			TargetBranch:  targetBranch,
 		})
 	}
 
@@ -1535,7 +1563,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		}
 
 		issueMap := issue.ToTemplateMap()
-		refineOpts := refinementRenderOptions(cfg, deps.TemplateID)
+		refineOpts := []prompt.RenderOption{prompt.WithBaseBranch(targetBranch)}
 		if deps.Readiness != nil {
 			refineOpts = append(refineOpts, prompt.WithReadiness(*deps.Readiness))
 		}
@@ -1575,7 +1603,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		}
 		rendered, placed, err := commentfeed.Place(renderTurn, sel)
 		if err == nil {
-			rendered = appendRefinedSpec(rendered, deps.SpecAppend)
+			rendered = appendRefinedSpec(rendered, deps.SpecAppend, targetBranch)
 		}
 		cancelledAtEnding = ctx.Err() != nil
 		if err != nil {

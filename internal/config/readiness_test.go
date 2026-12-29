@@ -211,6 +211,32 @@ func TestReadinessGateRefineCheckout(t *testing.T) {
 	}
 }
 
+func TestReadinessGateTargetBranchFromIssueBody(t *testing.T) {
+	t.Parallel()
+
+	build := func(gate map[string]any) (ServiceConfig, error) {
+		return NewServiceConfig(map[string]any{"readiness": map[string]any{"gate": gate}})
+	}
+	def, err := NewServiceConfig(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Readiness.Gate.TargetBranchFromIssueBody {
+		t.Error("target_branch_from_issue_body default = true, want false")
+	}
+	on, err := build(map[string]any{"target_branch_from_issue_body": true})
+	if err != nil || !on.Readiness.Gate.TargetBranchFromIssueBody {
+		t.Errorf("target_branch_from_issue_body true: got %v err = %v", on.Readiness.Gate.TargetBranchFromIssueBody, err)
+	}
+	off, err := build(map[string]any{"target_branch_from_issue_body": false})
+	if err != nil || off.Readiness.Gate.TargetBranchFromIssueBody {
+		t.Errorf("target_branch_from_issue_body false: got %v err = %v", off.Readiness.Gate.TargetBranchFromIssueBody, err)
+	}
+	if _, err := build(map[string]any{"target_branch_from_issue_body": "yes"}); err == nil || !strings.Contains(err.Error(), "readiness.gate.target_branch_from_issue_body") {
+		t.Errorf("a non-bool target_branch_from_issue_body error = %v", err)
+	}
+}
+
 func TestRefineAgentPromptAndArgs(t *testing.T) {
 	t.Parallel()
 

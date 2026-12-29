@@ -185,11 +185,23 @@ func gateApplies(cfg config.ServiceConfig, resolution DispatchResolution) bool {
 // planRefinement decides the gate for one issue that has passed the lane's
 // own dispatch checks. refineNone means the gate does not apply.
 func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, resolution DispatchResolution, cfg config.ServiceConfig, log *slog.Logger) refinePlan {
-	if !gateApplies(cfg, resolution) {
-		return refinePlan{Action: refineNone}
-	}
 	if log == nil {
 		log = logging.WithIssue(o.logger, issue.ID, issue.Identifier)
+	}
+	// A malformed target-branch declaration fails closed before any
+	// hook or session and consumes no refinement pass, whether or not
+	// the gate applies to this lane.
+	if cfg.Readiness.Gate.TargetBranchFromIssueBody {
+		if _, err := effectiveTargetBranch(cfg, issue); err != nil {
+			log.Warn("target branch declaration invalid, holding issue",
+				slog.String("kind", jobKindRefinement),
+				slog.String("error_kind", domain.TargetBranchErrorKind(err)),
+			)
+			return refinePlan{Action: refineHold}
+		}
+	}
+	if !gateApplies(cfg, resolution) {
+		return refinePlan{Action: refineNone}
 	}
 	gate := cfg.Readiness.Gate
 	rec, found, err := o.store.GetRefinement(ctx, issue.ID)
@@ -859,7 +871,7 @@ func (o *Orchestrator) finishRefinementStage(ctx context.Context, done refinemen
 		o.parkRefinement(ctx, done.Issue, rec, "open_question", parsed.Questions, log)
 		return "open_question"
 	case readiness.OutcomeSpec:
-		spec := readiness.RenderSpecComment(o.sanitizeRefinementOutput(parsed.Spec, log))
+		spec := readiness.RenderSpecComment(o.sanitizeRefinementOutput(parsed.Spec, resolvedTargetBranchOrConfigured(cfg, done.Issue), log))
 		rec.IssueID = done.Issue.ID
 		rec.Spec = spec
 		rec.Detail = ""
@@ -1203,15 +1215,17 @@ func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue 
 	case strings.TrimSpace(sshHost) != "":
 		return "remote_host_unsupported"
 	}
+	targetBranch := resolvedTargetBranchOrConfigured(cfg, issue)
 	err := workspace.PopulateRefineScratch(ctx, workspace.RefineCheckoutParams{
-		Path:       path,
-		IssueID:    issue.ID,
-		Identifier: issue.Identifier,
-		Attempt:    attempt,
-		RuleName:   ruleName,
-		Script:     cfg.Hooks.AfterCreate,
-		TimeoutMS:  cfg.Hooks.TimeoutMS,
-		Logger:     logger,
+		Path:         path,
+		IssueID:      issue.ID,
+		Identifier:   issue.Identifier,
+		Attempt:      attempt,
+		RuleName:     ruleName,
+		TargetBranch: targetBranch,
+		Script:       cfg.Hooks.AfterCreate,
+		TimeoutMS:    cfg.Hooks.TimeoutMS,
+		Logger:       logger,
 	})
 	if err != nil {
 		logger.Warn("refinement checkout failed, the session runs without one",
@@ -1269,8 +1283,8 @@ func overlayRefineSettings(base AttemptSettings, agent config.RefineAgentConfig)
 	return base
 }
 
-func appendRefinedSpec(promptText, spec string) string {
-	spec, _ = readiness.SanitizeSpec(spec)
+func appendRefinedSpec(promptText, spec, branch string) string {
+	spec, _ = readiness.SanitizeSpecForBranch(spec, branch)
 	if strings.TrimSpace(spec) == "" || strings.Contains(promptText, readiness.RefinedMarker) {
 		return promptText
 	}
@@ -1280,8 +1294,8 @@ func appendRefinedSpec(promptText, spec string) string {
 // sanitizeRefinementOutput removes branch-history instructions before the
 // spec is posted, stored, or re-scored. A clean spec is returned unchanged
 // and logs nothing.
-func (o *Orchestrator) sanitizeRefinementOutput(spec string, log *slog.Logger) string {
-	cleaned, n := readiness.SanitizeSpec(spec)
+func (o *Orchestrator) sanitizeRefinementOutput(spec, branch string, log *slog.Logger) string {
+	cleaned, n := readiness.SanitizeSpecForBranch(spec, branch)
 	if n == 0 {
 		return cleaned
 	}
@@ -1310,7 +1324,7 @@ Deterministic readiness found these gaps (score {{ .readiness.score }}, {{ .read
 {{ end }}{{ end }}{{ if .readiness.current_spec }}An earlier stage drafted this spec. Keep what is sound and fix what is not:
 {{ .readiness.current_spec }}
 {{ end }}
-Your working directory holds a read-only checkout of the repository, cut from the default branch. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so, and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
+Your working directory holds a read-only checkout of the repository, cut from {{ .base_branch }}. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so, and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
 
 Use the checkout to ground the spec. Verify that every path, function, and type you name exists. Find the existing behaviour in the touched code that must stay intact. Find the production entry point that new tests must exercise.
 
@@ -1387,7 +1401,7 @@ Deterministic readiness score: {{ .readiness.score }} ({{ .readiness.verdict }})
 {{ if .readiness.prior_gaps }}Prior stage gaps:
 {{ range .readiness.prior_gaps }}- {{ .category }} ({{ .severity }}): {{ .description }}
 {{ end }}{{ end }}
-Your working directory holds a read-only checkout of the repository, cut from the default branch. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so in the summary and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
+Your working directory holds a read-only checkout of the repository, cut from {{ .base_branch }}. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so in the summary and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
 
 Verify that every path, function, and type the issue names exists. Check that the acceptance criteria are verifiable, the named files match the work, the test plan names a runnable check, and the scope is one change. Decide whether the design is settled: an open-ended investigation or an undecided fix approach is a gap, not a pass.
 
@@ -1409,17 +1423,32 @@ Answer with exactly one JSON object and nothing else, in this shape:
 
 Use "pass" only when a builder could implement from the issue and the checkout without guessing. Use "refine" when a spec pass could fix the gaps. Use "park" when a human must decide something first. A "refine" or "park" verdict must list its gaps or explain itself in the summary.`
 
-// refinementRenderOptions supplies base_branch to the refinement prompt.
-// Other templates do not receive the key.
-func refinementRenderOptions(cfg config.ServiceConfig, templateID string) []prompt.RenderOption {
-	if templateID != refinementTemplateID && templateID != specEvalTemplateID {
-		return nil
-	}
+// configuredBaseBranch is the static fallback target branch.
+func configuredBaseBranch(cfg config.ServiceConfig) string {
 	branch := strings.TrimSpace(cfg.Readiness.Gate.BaseBranch)
 	if branch == "" {
-		branch = config.DefaultBaseBranch
+		return config.DefaultBaseBranch
 	}
-	return []prompt.RenderOption{prompt.WithBaseBranch(branch)}
+	return branch
+}
+
+// effectiveTargetBranch resolves the target branch for one dispatch:
+// the issue's declared branch when the operator opted in, else the
+// configured base branch.
+func effectiveTargetBranch(cfg config.ServiceConfig, issue domain.Issue) (string, error) {
+	return domain.EffectiveTargetBranch(issue, configuredBaseBranch(cfg), cfg.Readiness.Gate.TargetBranchFromIssueBody)
+}
+
+// resolvedTargetBranchOrConfigured is effectiveTargetBranch with the
+// configured branch substituted when resolution fails. It serves only
+// cosmetic callers (the sanitizer note) that run after dispatch
+// validation has already refused an invalid declaration.
+func resolvedTargetBranchOrConfigured(cfg config.ServiceConfig, issue domain.Issue) string {
+	branch, err := effectiveTargetBranch(cfg, issue)
+	if err != nil {
+		return configuredBaseBranch(cfg)
+	}
+	return branch
 }
 
 // stageTemplate returns the compiled prompt for one stage: its

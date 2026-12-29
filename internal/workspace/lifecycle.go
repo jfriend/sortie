@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/sortie-ai/sortie/internal/agent/procutil"
 	"github.com/sortie-ai/sortie/internal/workspacekit"
@@ -17,6 +18,10 @@ import (
 // after_create for this workspace. An existing directory without it has
 // not completed population unless it is already a usable work tree.
 const afterCreateMarker = "after_create"
+
+// targetBranchMarker is the file under .sortie that records the target
+// branch a workspace was prepared for.
+const targetBranchMarker = "target-branch"
 
 // logHookLeftovers logs the INFO record naming a hook that exited on
 // its own and left a process of its tree behind, when the reap's
@@ -34,7 +39,9 @@ func logHookLeftovers(ctx context.Context, logger *slog.Logger, hook, workspaceP
 // a zero or negative attempt is rendered as "0". When sshHost is
 // non-empty, SORTIE_SSH_HOST is included in the returned map. When
 // ruleName, the second optional argument after sshHost, is non-empty,
-// SORTIE_RULE_NAME is included as well.
+// SORTIE_RULE_NAME is included as well. When a third optional argument
+// is present, SORTIE_TARGET_BRANCH is set to it (even when empty), so
+// an inherited parent value never overrides the resolved target.
 func HookEnv(issueID, identifier, workspacePath string, attempt int, sshHostAndRuleName ...string) map[string]string {
 	if attempt < 0 {
 		attempt = 0
@@ -50,6 +57,9 @@ func HookEnv(issueID, identifier, workspacePath string, attempt int, sshHostAndR
 	}
 	if len(sshHostAndRuleName) > 1 && sshHostAndRuleName[1] != "" {
 		env["SORTIE_RULE_NAME"] = sshHostAndRuleName[1]
+	}
+	if len(sshHostAndRuleName) > 2 {
+		env["SORTIE_TARGET_BRANCH"] = sshHostAndRuleName[2]
 	}
 	return env
 }
@@ -89,6 +99,16 @@ type PrepareParams struct {
 	// RuleName is the dispatch rule the run was dispatched under. When
 	// non-empty, hooks receive SORTIE_RULE_NAME in their environment.
 	RuleName string
+
+	// TargetBranch is the dispatch's resolved target branch, exported
+	// to hooks as SORTIE_TARGET_BRANCH and recorded in the workspace.
+	// Empty leaves recorded-target enforcement off (legacy callers).
+	TargetBranch string
+
+	// ConfiguredBaseBranch is the configured fallback target. An
+	// existing workspace with no target record is accepted only when
+	// TargetBranch equals it.
+	ConfiguredBaseBranch string
 
 	// PreRunFunc is an optional callback invoked after directory creation
 	// (and the after_create hook, if applicable) but before the before_run
@@ -145,7 +165,11 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 		return PrepareResult{}, err
 	}
 
-	env := HookEnv(params.IssueID, params.Identifier, wsResult.Path, params.Attempt, params.SSHHost, params.RuleName)
+	env := HookEnv(params.IssueID, params.Identifier, wsResult.Path, params.Attempt, params.SSHHost, params.RuleName, params.TargetBranch)
+
+	if err := checkTargetBranchRecord(wsResult, params.TargetBranch, params.ConfiguredBaseBranch); err != nil {
+		return PrepareResult{}, err
+	}
 
 	runAfterCreate := params.AfterCreate != "" && shouldRunAfterCreate(wsResult)
 	if runAfterCreate && !wsResult.CreatedNow {
@@ -198,6 +222,14 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 		if markErr := markAfterCreate(wsResult.Path); markErr != nil {
 			logger.WarnContext(ctx, "after_create marker write failed",
 				slog.String("workspace", wsResult.Path), slog.Any("error", markErr))
+		}
+	}
+
+	if params.TargetBranch != "" && !targetBranchRecordExists(wsResult.Path) &&
+		(params.AfterCreate != "" || params.BeforeRun != "" || populationValid(wsResult.Path)) {
+		if recErr := writeTargetBranchRecord(wsResult.Path, params.TargetBranch); recErr != nil {
+			logger.WarnContext(ctx, "target branch record write failed",
+				slog.String("workspace", wsResult.Path), slog.Any("error", recErr))
 		}
 	}
 
@@ -307,6 +339,58 @@ func markAfterCreate(path string) error {
 	return workspacekit.ReplaceFile(dir, afterCreateMarker, nil)
 }
 
+// TargetBranchRecord returns the target branch recorded for the
+// workspace at path, or "" when no record exists or it cannot be read.
+func TargetBranchRecord(path string) string {
+	data, err := workspacekit.ReadSortieFile(path, targetBranchMarker, 4096)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func targetBranchRecordExists(path string) bool {
+	fi, err := os.Lstat(filepath.Join(path, workspacekit.SortieDir, targetBranchMarker))
+	if err != nil {
+		return false
+	}
+	return fi.Mode().IsRegular()
+}
+
+func writeTargetBranchRecord(path, branch string) error {
+	dir, err := workspacekit.OpenSortieDir(path, true)
+	if err != nil {
+		return err
+	}
+	defer dir.Close() //nolint:errcheck // the directory handle is not needed once the marker is written
+	if err := workspacekit.ReplaceFile(dir, ".gitignore", []byte("*\n")); err != nil {
+		return err
+	}
+	return workspacekit.ReplaceFile(dir, targetBranchMarker, []byte(branch))
+}
+
+// checkTargetBranchRecord enforces the recorded target before any hook
+// runs. A directory created by this call has nothing recorded and is
+// accepted. An existing workspace whose record names a different
+// branch is refused untouched. An existing workspace with no record is
+// accepted only when the effective target equals the configured base
+// branch. An empty target disables the check (legacy callers).
+func checkTargetBranchRecord(wsResult EnsureResult, target, configuredBase string) error {
+	if target == "" || wsResult.CreatedNow {
+		return nil
+	}
+	if !targetBranchRecordExists(wsResult.Path) {
+		if target == configuredBase || !populationValid(wsResult.Path) {
+			return nil
+		}
+		return fmt.Errorf("workspace has no recorded target branch and the effective target differs from the configured base branch; refusing to reuse it")
+	}
+	if recorded := TargetBranchRecord(wsResult.Path); recorded != target {
+		return fmt.Errorf("workspace target branch mismatch: recorded %q, effective %q; refusing to reuse it", recorded, target)
+	}
+	return nil
+}
+
 // FinishParams holds the inputs for post-agent-run hook execution.
 type FinishParams struct {
 	// Path is the absolute workspace directory path.
@@ -349,6 +433,10 @@ type FinishParams struct {
 	// RunOutcome is how the attempt ended, exported to the hook as
 	// SORTIE_RUN_OUTCOME: "succeeded", "stopped", "failed", or "cancelled".
 	RunOutcome string
+
+	// TargetBranch is the dispatch's resolved target branch, exported
+	// to the hook as SORTIE_TARGET_BRANCH.
+	TargetBranch string
 }
 
 // Finish runs the after_run hook if configured. Failure is logged and
@@ -369,7 +457,7 @@ func Finish(ctx context.Context, params FinishParams) {
 	}
 
 	detachedCtx := context.WithoutCancel(ctx)
-	env := HookEnv(params.IssueID, params.Identifier, params.Path, params.Attempt, params.SSHHost, params.RuleName)
+	env := HookEnv(params.IssueID, params.Identifier, params.Path, params.Attempt, params.SSHHost, params.RuleName, params.TargetBranch)
 
 	reviewStatus := params.SelfReviewStatus
 	if reviewStatus == "" {
@@ -437,6 +525,11 @@ type CleanupParams struct {
 	// RuleName is the dispatch rule the run was dispatched under. When
 	// non-empty, hooks receive SORTIE_RULE_NAME in their environment.
 	RuleName string
+
+	// TargetBranch is the resolved target branch, exported to the hook
+	// as SORTIE_TARGET_BRANCH. Empty falls back to the workspace's
+	// recorded target branch.
+	TargetBranch string
 }
 
 // Cleanup removes a workspace directory for the given issue, running
@@ -466,7 +559,11 @@ func Cleanup(ctx context.Context, params CleanupParams) error {
 	}
 
 	detachedCtx := context.WithoutCancel(ctx)
-	env := HookEnv(params.IssueID, params.Identifier, pathResult.Path, params.Attempt, params.SSHHost, params.RuleName)
+	target := params.TargetBranch
+	if target == "" {
+		target = TargetBranchRecord(pathResult.Path)
+	}
+	env := HookEnv(params.IssueID, params.Identifier, pathResult.Path, params.Attempt, params.SSHHost, params.RuleName, target)
 
 	if params.BeforeRemove != "" {
 		logger.InfoContext(ctx, "running hook", slog.String("hook", "before_remove"), slog.String("workspace", pathResult.Path))
@@ -530,6 +627,11 @@ type CleanupByPathParams struct {
 	// RuleName is the dispatch rule the run was dispatched under. When
 	// non-empty, hooks receive SORTIE_RULE_NAME in their environment.
 	RuleName string
+
+	// TargetBranch is the resolved target branch, exported to the hook
+	// as SORTIE_TARGET_BRANCH. Empty falls back to the workspace's
+	// recorded target branch.
+	TargetBranch string
 }
 
 // CleanupByPath removes a workspace directory at the given absolute path,
@@ -575,7 +677,11 @@ func CleanupByPath(ctx context.Context, params CleanupByPathParams) error {
 	}
 
 	detachedCtx := context.WithoutCancel(ctx)
-	env := HookEnv(params.IssueID, params.Identifier, params.Path, params.Attempt, params.SSHHost, params.RuleName)
+	target := params.TargetBranch
+	if target == "" {
+		target = TargetBranchRecord(params.Path)
+	}
+	env := HookEnv(params.IssueID, params.Identifier, params.Path, params.Attempt, params.SSHHost, params.RuleName, target)
 
 	if params.BeforeRemove != "" {
 		logger.InfoContext(ctx, "running hook", slog.String("hook", "before_remove"), slog.String("workspace", params.Path))

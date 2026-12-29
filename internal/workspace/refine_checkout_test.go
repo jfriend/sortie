@@ -27,8 +27,9 @@ func TestPopulateRefineScratchRunsTheHookInTheScratchDirectory(t *testing.T) {
 	dir := newScratch(t)
 	err := PopulateRefineScratch(context.Background(), RefineCheckoutParams{
 		Path: dir, IssueID: "id-1", Identifier: "PROJ-1", Attempt: 2,
-		Script:    "pwd -P > where.txt\nprintf '%s|%s|%s|%s|%s' \"$SORTIE_REFINE\" \"$SORTIE_ISSUE_ID\" \"$SORTIE_ISSUE_IDENTIFIER\" \"$SORTIE_ATTEMPT\" \"$SORTIE_WORKSPACE\" > env.txt\nmkdir src && echo package main > src/main.go\n",
-		TimeoutMS: 10000,
+		Script:       "pwd -P > where.txt\nprintf '%s|%s|%s|%s|%s|%s' \"$SORTIE_REFINE\" \"$SORTIE_ISSUE_ID\" \"$SORTIE_ISSUE_IDENTIFIER\" \"$SORTIE_ATTEMPT\" \"$SORTIE_WORKSPACE\" \"$SORTIE_TARGET_BRANCH\" > env.txt\nmkdir src && echo package main > src/main.go\n",
+		TargetBranch: "epic/PROJ-1",
+		TimeoutMS:    10000,
 	})
 	if err != nil {
 		t.Fatalf("PopulateRefineScratch: %v", err)
@@ -39,7 +40,7 @@ func TestPopulateRefineScratchRunsTheHookInTheScratchDirectory(t *testing.T) {
 		t.Errorf("hook cwd = %q, want %q", where, wantDir)
 	}
 	env, _ := os.ReadFile(filepath.Join(dir, "env.txt"))
-	if want := "1|id-1|PROJ-1|2|" + dir; string(env) != want {
+	if want := "1|id-1|PROJ-1|2|" + dir + "|epic/PROJ-1"; string(env) != want {
 		t.Errorf("hook env = %q, want %q", env, want)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "src", "main.go")); err != nil {

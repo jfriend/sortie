@@ -2983,6 +2983,7 @@ var contractAnchorSortieDirSites = []contractSiteEntry{
 	{importPath: "github.com/sortie-ai/sortie/internal/workspace", name: "handoffEvidencePathspecs", reason: "Git pathspec"},
 	{importPath: "github.com/sortie-ai/sortie/internal/workspace", name: "afterCreateMarked", reason: "completion marker"},
 	{importPath: "github.com/sortie-ai/sortie/internal/workspace", name: "populationValid", reason: "population check"},
+	{importPath: "github.com/sortie-ai/sortie/internal/workspace", name: "targetBranchRecordExists", reason: "target record"},
 	{importPath: "github.com/sortie-ai/sortie/internal/orchestrator", name: "GenerateMCPConfig", reason: "returned path"},
 	{importPath: "github.com/sortie-ai/sortie/internal/agent/mcpconfig", name: "Parse", reason: "location check"},
 	{importPath: "github.com/sortie-ai/sortie/internal/orchestrator", name: "RunWorkerAttempt", reason: "exported summary path"},

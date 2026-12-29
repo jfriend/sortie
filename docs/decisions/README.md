@@ -55,3 +55,4 @@ This directory contains architecturally significant decisions for Sortie, docume
 | [0047](0047-scope-a-run-to-named-issues.md) | Scope a Run to Named Issues | Accepted |
 | [0048](0048-opt-in-issue-refinement-gate.md) | Opt-In Pre-Dispatch Issue Refinement Gate | Accepted |
 | [0049](0049-grant-one-issue-extra-budget.md) | Grant One Issue Extra Sessions | Accepted |
+| [0050](0050-let-an-issue-body-declare-its-target-branch.md) | Let an Issue Body Declare Its Target Branch | Accepted |

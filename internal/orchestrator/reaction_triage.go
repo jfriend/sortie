@@ -264,7 +264,7 @@ func RunReactionTriage(
 		return finish(triageFallbackOutcome(triageFallbackStartFailed, 0), "")
 	}
 
-	env := workspace.HookEnv(req.IssueID, req.Identifier, pathResult.Path, req.Attempt, req.SSHHost, req.RuleName)
+	env := workspace.HookEnv(req.IssueID, req.Identifier, pathResult.Path, req.Attempt, req.SSHHost, req.RuleName, workspace.TargetBranchRecord(pathResult.Path))
 	env["SORTIE_REACTION_KIND"] = req.Kind
 	env["SORTIE_REACTION_INPUT"] = inputPath
 	env["SORTIE_REACTION_RESULT"] = resultPath

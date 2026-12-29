@@ -44,9 +44,16 @@ type ReadinessGate struct {
 	// has no after_create hook.
 	RefineCheckout bool
 
-	// BaseBranch is the branch the refinement prompt tells the builder to
-	// merge, rendered as {{ .base_branch }}. Default is [DefaultBaseBranch].
+	// BaseBranch is the default target branch: the branch prompts name
+	// as {{ .base_branch }} and hooks receive as SORTIE_TARGET_BRANCH
+	// when an issue declares none. Default is [DefaultBaseBranch].
 	BaseBranch string
+
+	// TargetBranchFromIssueBody, when true, lets a `Target branch:`
+	// declaration in the issue description override BaseBranch as the
+	// dispatch's target branch. Off by default; declarations are then
+	// ignored entirely.
+	TargetBranchFromIssueBody bool
 }
 
 // RefineAgentConfig is the agent that runs the one refinement pass.
@@ -372,7 +379,7 @@ func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
 	if !ok {
 		return &ConfigError{Field: "readiness.gate", Message: fmt.Sprintf("expected map, got %T", v)}
 	}
-	if err := rejectUnknownKeys("readiness.gate", g, "enabled", "lanes", "trigger", "park_label", "refine_checkout", "base_branch", "refine_agent", "stages"); err != nil {
+	if err := rejectUnknownKeys("readiness.gate", g, "enabled", "lanes", "trigger", "park_label", "refine_checkout", "base_branch", "target_branch_from_issue_body", "refine_agent", "stages"); err != nil {
 		return err
 	}
 	enabled, err := boolField(g, "enabled", "readiness.gate.enabled", false)
@@ -423,6 +430,10 @@ func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
 		}
 		branch = s
 	}
+	targetFromBody, err := boolField(g, "target_branch_from_issue_body", "readiness.gate.target_branch_from_issue_body", cfg.Gate.TargetBranchFromIssueBody)
+	if err != nil {
+		return err
+	}
 	_, hasRefineAgent := g["refine_agent"]
 	if v, ok := g["refine_agent"]; ok && v == nil {
 		hasRefineAgent = false
@@ -464,8 +475,9 @@ func fillReadinessGate(m map[string]any, cfg *ReadinessConfig) error {
 		RefineAgent: agent,
 		Stages:      stages,
 
-		RefineCheckout: checkout,
-		BaseBranch:     branch,
+		RefineCheckout:            checkout,
+		BaseBranch:                branch,
+		TargetBranchFromIssueBody: targetFromBody,
 	}
 	return nil
 }
