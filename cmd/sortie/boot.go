@@ -245,7 +245,8 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 		workflow.WithAgentKindProbe(registry.Agents.Has),
 		workflow.WithRetiredAgents(registry.RetiredAgentOf),
 		workflow.WithLiteralSettings(registry.LiteralSettingsOf),
-		workflow.WithAdvisoryFunc(workflowAdvisories))
+		workflow.WithAdvisoryFunc(workflowAdvisories),
+		workflow.WithRestartOnlyShadowed(restartOnlyShadowedKeys(portFlagSet, hostFlagSet, logLevelSet, logFormatSet)...))
 	if err != nil {
 		fmt.Fprintf(p.stderr, "sortie: %s\n", err) //nolint:errcheck // stderr write failure is unrecoverable
 		return bootResult{}, 1
@@ -275,6 +276,11 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 	}
 
 	cfg := mgr.Config()
+	// The adapters below are built from this exact snapshot, so reseed
+	// the restart-only baseline from it: a reload that landed while the
+	// watcher was already running must not linger as a startup
+	// difference a later reload would name again.
+	mgr.SetRestartOnlyBaseline(cfg)
 
 	var needResetup bool
 	if !logLevelSet {

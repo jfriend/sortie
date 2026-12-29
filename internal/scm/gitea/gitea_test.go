@@ -939,10 +939,11 @@ func TestFetchCandidateIssues(t *testing.T) {
 			t.Fatalf("received %d queries, want %d", i, fetches)
 		}
 
-		if len(a.queryFilter) != 1 {
-			t.Errorf("queryFilter has %d keys after concurrent fetches, want 1 (must remain unchanged)", len(a.queryFilter))
+		stored := a.currentQueryFilter()
+		if len(stored) != 1 {
+			t.Errorf("queryFilter has %d keys after concurrent fetches, want 1 (must remain unchanged)", len(stored))
 		}
-		if got := a.queryFilter["assigned_by"]; len(got) != 1 || got[0] != "hermes-bot" {
+		if got := stored["assigned_by"]; len(got) != 1 || got[0] != "hermes-bot" {
 			t.Errorf("queryFilter[assigned_by] = %v, want [hermes-bot] after concurrent fetches", got)
 		}
 	})

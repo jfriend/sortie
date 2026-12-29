@@ -133,7 +133,7 @@ func runValidate(_ context.Context, args []string, stdout io.Writer, stderr io.W
 		workflow.WithLiteralSettings(registry.LiteralSettingsOf),
 		workflow.WithAdvisoryFunc(workflowAdvisories))
 	if err != nil {
-		emitDiags(stdout, stderr, *format, mapManagerError(err), warningDiags, renders)
+		emitDiags(stdout, stderr, *format, mapManagerErrorWithQueryFilterDetail(cfg, err), warningDiags, renders)
 		return 1
 	}
 
@@ -338,6 +338,31 @@ func mapManagerError(err error) []validateDiag {
 	}
 
 	return []validateDiag{{Severity: "error", Check: "workflow_load", Message: err.Error()}}
+}
+
+// mapManagerErrorWithQueryFilterDetail maps a manager load error like
+// [mapManagerError], except that a tracker.query_filter rejection
+// carries the adapter's detailed diagnostic instead of the promotion
+// gate's fixed runtime message: this command is the offline surface
+// the fixed message points to, so it must show the detail itself. The
+// check name and the single-diagnostic shape are preserved; runtime
+// logs and health output keep the generic message. Any other error
+// keeps the plain mapping.
+func mapManagerErrorWithQueryFilterDetail(cfg config.ServiceConfig, err error) []validateDiag {
+	var ce *config.ConfigError
+	if !errors.As(err, &ce) || ce.Check != "tracker.query_filter.invalid" {
+		return mapManagerError(err)
+	}
+	meta, ok := registry.Trackers.Meta(cfg.Tracker.Kind)
+	if !ok || meta.ValidateTrackerConfig == nil {
+		return mapManagerError(err)
+	}
+	for _, d := range meta.ValidateTrackerConfig(orchestrator.TrackerConfigFields(cfg)) {
+		if d.Check == "tracker.query_filter.invalid" && d.Severity != "warning" {
+			return []validateDiag{{Severity: "error", Check: d.Check, Message: d.Message}}
+		}
+	}
+	return mapManagerError(err)
 }
 
 func mapPreflightErrors(errs []orchestrator.PreflightError) []validateDiag {

@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -45,6 +46,7 @@ var (
 	_ domain.TrackerAdapter      = (*JiraAdapter)(nil)
 	_ domain.CommentChangeReader = (*JiraAdapter)(nil)
 	_ domain.ProjectLinker       = (*JiraAdapter)(nil)
+	_ domain.QueryFilterUpdater  = (*JiraAdapter)(nil)
 )
 
 // searchFields is the comma-separated list of Jira fields requested
@@ -69,7 +71,7 @@ type JiraAdapter struct {
 	client      *httpkit.Client
 	project     string
 	endpoint    string
-	queryFilter string
+	queryFilter atomic.Pointer[string]
 	apiVersion  string
 	basePath    string
 	metrics     domain.Metrics // nil-safe: check before calling
@@ -159,15 +161,33 @@ func NewJiraAdapter(config map[string]any) (domain.TrackerAdapter, error) {
 		userAgent = "sortie/dev"
 	}
 
-	return &JiraAdapter{
+	adapter := &JiraAdapter{
 		StateSource: issuekit.NewStateSource(states),
 		client:      newJiraClient(endpoint, authHeader, userAgent),
 		project:     project,
 		endpoint:    endpoint,
-		queryFilter: queryFilter,
 		apiVersion:  apiVersion,
 		basePath:    basePath(apiVersion),
-	}, nil
+	}
+	adapter.queryFilter.Store(&queryFilter)
+	return adapter, nil
+}
+
+// SetQueryFilter replaces the JQL fragment ANDed into candidate and
+// by-states searches. The value is a raw JQL fragment with nothing to
+// parse, so publication cannot fail.
+func (a *JiraAdapter) SetQueryFilter(raw string) error {
+	filter := raw
+	a.queryFilter.Store(&filter)
+	return nil
+}
+
+// currentQueryFilter returns the filter snapshot a fetch runs under.
+func (a *JiraAdapter) currentQueryFilter() string {
+	if filter := a.queryFilter.Load(); filter != nil {
+		return *filter
+	}
+	return ""
 }
 
 // ProjectURL returns the web address of the configured project, the
@@ -351,7 +371,7 @@ func (a *JiraAdapter) FetchCandidateIssues(ctx context.Context) ([]domain.Issue,
 	issues := make([]domain.Issue, 0)
 	err := trackermetrics.Track(a.metrics, "fetch_candidates", func() error {
 		var fetchErr error
-		jql := buildCandidateJQL(a.project, active, a.queryFilter)
+		jql := buildCandidateJQL(a.project, active, a.currentQueryFilter())
 		issues, fetchErr = a.paginatedSearch(ctx, jql, searchFields)
 		return fetchErr
 	})
@@ -408,7 +428,7 @@ func (a *JiraAdapter) FetchIssuesByStates(ctx context.Context, states []string) 
 	issues := make([]domain.Issue, 0)
 	err := trackermetrics.Track(a.metrics, "fetch_by_states", func() error {
 		var fetchErr error
-		jql := buildStatesFetchJQL(a.project, states, a.queryFilter)
+		jql := buildStatesFetchJQL(a.project, states, a.currentQueryFilter())
 		issues, fetchErr = a.paginatedSearch(ctx, jql, searchFields)
 		return fetchErr
 	})

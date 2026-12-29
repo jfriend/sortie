@@ -236,6 +236,20 @@ type CommentUpdater interface {
 	UpdateComment(ctx context.Context, commentID string, text string) error
 }
 
+// QueryFilterUpdater is the optional capability a tracker adapter
+// implements when its candidate filter can be replaced on the live
+// instance, so a workflow reload applies the new tracker.query_filter
+// without a restart.
+type QueryFilterUpdater interface {
+	// SetQueryFilter replaces the adapter's candidate filter with the
+	// parsed form of raw, the resolved tracker.query_filter value. It
+	// parses fully before publishing: on error the current filter stays
+	// in force and the error is returned. Implementations must be safe
+	// for concurrent use with fetches, and each fetch must use one
+	// filter snapshot for all of its pages.
+	SetQueryFilter(raw string) error
+}
+
 // ProjectLinker is the optional capability a tracker adapter implements
 // when the project it reads has a web page a person can open.
 type ProjectLinker interface {

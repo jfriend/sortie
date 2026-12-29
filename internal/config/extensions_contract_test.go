@@ -29,7 +29,11 @@ const extensionsConfigImportPath = "github.com/sortie-ai/sortie/internal/config"
 // lookupExtensionValue indexes only a local variable named current,
 // never extensions itself, so it can never trip the rule below, but it
 // stays listed because it is the function the field's own godoc names
-// as an owner of kind-scoped reads.
+// as an owner of kind-scoped reads. RestartOnlySnapshot owns the
+// identifier form for one read: it fingerprints the tracker kind's
+// extension block, chosen by the configured kind value rather than a
+// literal, so the literal-name accessors cannot serve it; it exposes
+// only a fingerprint, never the section itself.
 var extensionsIndexAllowlist = map[string]bool{
 	"ExtensionSection":        true,
 	"ExtensionValue":          true,
@@ -39,6 +43,7 @@ var extensionsIndexAllowlist = map[string]bool{
 	"resolveExtensionEnvRefs": true,
 	"rewriteRetiredGroup":     true,
 	"NewServiceConfig":        true,
+	"RestartOnlySnapshot":     true,
 }
 
 // extensionsViolation describes one place a file breaks the closed

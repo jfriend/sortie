@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sortie-ai/sortie/internal/adaptertest"
@@ -33,8 +34,13 @@ type recordedCall struct {
 // paginated operation queues one response per page. It records every call so
 // tests can assert the query, the cursor, and the variables sent.
 type fakeGraphQLClient struct {
+	mu        sync.Mutex
 	responses map[string][]fakeResponse
 	calls     []recordedCall
+	// onExecute, when set before any call, runs inside Execute after the
+	// call is recorded. It lets a test flip adapter state deterministically
+	// mid-fetch. It must not call back into the fake.
+	onExecute func(query string)
 }
 
 var _ graphQLClient = (*fakeGraphQLClient)(nil)
@@ -46,12 +52,16 @@ func newFakeClient() *fakeGraphQLClient {
 
 // queueBody appends a successful response body for queries containing key.
 func (f *fakeGraphQLClient) queueBody(key string, body []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.responses[key] = append(f.responses[key], fakeResponse{body: body})
 }
 
 // queueResponse appends an arbitrary response (body, headers, or error) for
 // queries containing key.
 func (f *fakeGraphQLClient) queueResponse(key string, resp fakeResponse) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.responses[key] = append(f.responses[key], resp)
 }
 
@@ -59,8 +69,17 @@ func (f *fakeGraphQLClient) queueResponse(key string, resp fakeResponse) {
 // the next queued response. An unmatched or exhausted query fails the test
 // indirectly by returning a payload error.
 func (f *fakeGraphQLClient) Execute(_ context.Context, query string, variables map[string]any) ([]byte, http.Header, error) {
+	f.mu.Lock()
 	f.calls = append(f.calls, recordedCall{query: query, variables: cloneVars(variables)})
+	hook := f.onExecute
+	f.mu.Unlock()
 
+	if hook != nil {
+		hook(query)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for key, queued := range f.responses {
 		if !strings.Contains(query, key) || len(queued) == 0 {
 			continue
@@ -78,6 +97,8 @@ func (f *fakeGraphQLClient) Execute(_ context.Context, query string, variables m
 
 // callsFor returns the recorded calls whose query contains key.
 func (f *fakeGraphQLClient) callsFor(key string) []recordedCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var matched []recordedCall
 	for _, call := range f.calls {
 		if strings.Contains(call.query, key) {

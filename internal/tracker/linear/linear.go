@@ -20,6 +20,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -42,6 +43,7 @@ func init() {
 var _ domain.TrackerAdapter = (*LinearAdapter)(nil)
 var _ domain.CommentChangeReader = (*LinearAdapter)(nil)
 var _ domain.ProjectLinker = (*LinearAdapter)(nil)
+var _ domain.QueryFilterUpdater = (*LinearAdapter)(nil)
 
 // defaultEndpoint is the Linear GraphQL endpoint used when the config omits it.
 const defaultEndpoint = "https://api.linear.app/graphql"
@@ -60,14 +62,16 @@ const commentUpdateLookback = 30 * time.Second
 const stateBatchChunkSize = 50
 
 // LinearAdapter implements [domain.TrackerAdapter] against Linear. All fields
-// except metrics and the state source are set once at construction and never
-// mutated, so the adapter is safe for concurrent use.
+// except metrics, the state source, and the query filter are set once at
+// construction and never mutated, so the adapter is safe for concurrent use.
+// The query filter is published atomically as a whole parsed map that is
+// never mutated after publication.
 type LinearAdapter struct {
 	*issuekit.StateSource
 	client      graphQLClient
 	project     string
 	projectURL  string // team page from the preflight; "" when absent
-	queryFilter map[string]any
+	queryFilter atomic.Pointer[map[string]any]
 	casingCache map[string]string
 	log         *slog.Logger
 	metrics     domain.Metrics
@@ -153,15 +157,37 @@ func newAdapter(client graphQLClient, project string, states domain.TrackerState
 		return nil, err
 	}
 
-	return &LinearAdapter{
+	adapter := &LinearAdapter{
 		StateSource: issuekit.NewStateSource(states),
 		client:      client,
 		project:     project,
 		projectURL:  projectURL,
-		queryFilter: queryFilter,
 		casingCache: casingCache,
 		log:         log,
-	}, nil
+	}
+	adapter.queryFilter.Store(&queryFilter)
+	return adapter, nil
+}
+
+// SetQueryFilter replaces the operator filter merged into fetch filters.
+// The raw JSON parses fully before publication; on error the current
+// filter stays in force.
+func (a *LinearAdapter) SetQueryFilter(raw string) error {
+	filter, err := parseQueryFilter(raw)
+	if err != nil {
+		return err
+	}
+	a.queryFilter.Store(&filter)
+	return nil
+}
+
+// currentQueryFilter returns the filter snapshot a fetch runs under: the
+// published parsed map, which callers must not mutate.
+func (a *LinearAdapter) currentQueryFilter() map[string]any {
+	if filter := a.queryFilter.Load(); filter != nil {
+		return *filter
+	}
+	return nil
 }
 
 // ProjectURL returns the web address of the configured team, or "" when the
@@ -308,7 +334,7 @@ func buildFetchFilter(teamKey string, states []string, operatorFilter map[string
 // normalizing each node with Comments left nil.
 func (a *LinearAdapter) fetchIssues(ctx context.Context, query string, states []string) ([]domain.Issue, error) {
 	variables := map[string]any{
-		"filter": buildFetchFilter(a.project, states, a.queryFilter),
+		"filter": buildFetchFilter(a.project, states, a.currentQueryFilter()),
 		"first":  topLevelPageSize,
 	}
 

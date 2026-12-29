@@ -1040,6 +1040,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		TrackerAdapter:                    br.trackerAdapter,
 		TrackerKind:                       br.cfg.Tracker.Kind,
 		TrackerProject:                    br.cfg.Tracker.Project,
+		TrackerQueryFilter:                br.cfg.Tracker.QueryFilter,
 		Router:                            route.NewRouter(br.trackerAdapter, store, registry.Notifiers, br.logger),
 		AgentAdapter:                      agentAdapter,
 		AgentAdapterByKind:                agentAdapterByKind,

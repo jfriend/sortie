@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +38,24 @@ type ManagerOption func(*Manager)
 // promotion. See [ValidateFunc] for the contract.
 func WithValidateFunc(fn ValidateFunc) ManagerOption {
 	return func(m *Manager) { m.validateFunc = fn }
+}
+
+// WithRestartOnlyShadowed names settings an explicit CLI flag shadows,
+// so their workflow values never participate in the restart-only
+// reload comparison: the CLI-resolved value applies whatever the
+// workflow says, and a workflow edit to such a setting changes nothing
+// at runtime. Keys are dotted setting names as
+// [config.RestartOnlyDifferences] reports them.
+func WithRestartOnlyShadowed(keys ...string) ManagerOption {
+	return func(m *Manager) {
+		if len(keys) == 0 {
+			return
+		}
+		m.restartOnlyShadowed = make(map[string]bool, len(keys))
+		for _, key := range keys {
+			m.restartOnlyShadowed[key] = true
+		}
+	}
 }
 
 // AdvisoryFunc computes advisories from a loaded configuration beyond
@@ -124,6 +143,9 @@ type Manager struct {
 	loadNotifier         func()
 	loadGeneration       uint64
 	promotedDigest       [sha256.Size]byte
+	startupRestartOnly   map[string]string
+	restartOnlyShadowed  map[string]bool
+	warnedRestartOnly    []string
 
 	watcher *fsnotify.Watcher
 	done    chan struct{}
@@ -170,6 +192,7 @@ func NewManager(path string, logger *slog.Logger, opts ...ManagerOption) (*Manag
 	m.currentPrompt = tmpl
 	m.currentTemplateIndex = index
 	m.currentRates = rates
+	m.startupRestartOnly = cfg.RestartOnlySnapshotExcluding(m.restartOnlyShadowed)
 	m.mu.Lock()
 	m.recordLoadLocked(nil)
 	m.countPromotionLocked(wf.digest)
@@ -377,10 +400,58 @@ func (m *Manager) load() (rejected bool, err error) {
 	m.countPromotionLocked(wf.digest)
 	m.mu.Unlock()
 
+	m.warnRestartOnlyDifferences(cfg)
+
 	if m.downloader != nil {
 		m.downloader.Want(rates.Downloads())
 	}
 	return false, nil
+}
+
+// warnRestartOnlyDifferences logs one WARN when the set of restart-only
+// settings whose effective values differ from the ones the process
+// started with changes from the set last warned about. Reverting every
+// differing setting to its startup value empties the set and clears the
+// difference silently, so the next change warns again. The record names
+// settings only; values never reach the log. A manager whose baseline
+// was never taken (constructed without NewManager) takes the current
+// configuration as its baseline instead of warning.
+func (m *Manager) warnRestartOnlyDifferences(cfg config.ServiceConfig) {
+	current := cfg.RestartOnlySnapshotExcluding(m.restartOnlyShadowed)
+
+	m.mu.Lock()
+	if m.startupRestartOnly == nil {
+		m.startupRestartOnly = current
+		m.mu.Unlock()
+		return
+	}
+	diff := config.RestartOnlyDifferences(m.startupRestartOnly, current)
+	changed := !slices.Equal(diff, m.warnedRestartOnly)
+	if changed {
+		m.warnedRestartOnly = diff
+	}
+	m.mu.Unlock()
+
+	if changed && len(diff) > 0 {
+		m.currentLogger().Warn("workflow reload changed restart-only settings; restart required to apply them",
+			slog.Any("settings", diff))
+	}
+}
+
+// SetRestartOnlyBaseline reseeds the restart-only comparison baseline
+// from cfg and clears the remembered warning set. Boot calls it with
+// the exact configuration the startup adapters are built from: a
+// reload landing between manager construction and adapter
+// construction would otherwise leave the initial-load baseline in
+// force, and a later reload would re-name settings the running
+// adapters already hold. Safe for concurrent use.
+func (m *Manager) SetRestartOnlyBaseline(cfg config.ServiceConfig) {
+	snapshot := cfg.RestartOnlySnapshotExcluding(m.restartOnlyShadowed)
+
+	m.mu.Lock()
+	m.startupRestartOnly = snapshot
+	m.warnedRestartOnly = nil
+	m.mu.Unlock()
 }
 
 func (m *Manager) recordFailure(err error) {

@@ -1,9 +1,11 @@
 package linear
 
 import (
+	"errors"
 	"os"
 	"strings"
 
+	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/registry"
 	"github.com/sortie-ai/sortie/internal/typeutil"
 )
@@ -24,8 +26,32 @@ func validateConfig(fields registry.TrackerConfigFields) []registry.ValidationDi
 	diags = append(diags, registry.DiagStateLabelElements("tracker.active_states", fields.ActiveStates, registry.SeverityError)...)
 	diags = append(diags, registry.DiagStateLabelElements("tracker.terminal_states", fields.TerminalStates, registry.SeverityError)...)
 	diags = append(diags, registry.DiagStateOverlap(fields)...)
+	diags = append(diags, validateQueryFilter(fields.QueryFilter)...)
 
 	return diags
+}
+
+// validateQueryFilter checks the shape of tracker.query_filter by reusing
+// [parseQueryFilter], the same grammar [NewLinearAdapter] enforces at
+// construction, so the offline verdict cannot drift from the construction
+// verdict and an invalid filter rejects a workflow reload before it can
+// reach the running adapter.
+func validateQueryFilter(raw string) []registry.ValidationDiag {
+	_, err := parseQueryFilter(raw)
+	if err == nil {
+		return nil
+	}
+
+	message := err.Error()
+	if trackerErr, ok := errors.AsType[*domain.TrackerError](err); ok {
+		message = trackerErr.Message
+	}
+
+	return []registry.ValidationDiag{{
+		Severity: "error",
+		Check:    "tracker.query_filter.invalid",
+		Message:  message,
+	}}
 }
 
 // validateEndpoint checks the shape of tracker.endpoint when present.

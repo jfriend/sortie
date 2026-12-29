@@ -575,8 +575,8 @@ func TestNewGitLabAdapter(t *testing.T) {
 		if a == nil {
 			t.Fatal("adapter is nil, want a constructed adapter")
 		}
-		if ga := a.(*GitLabAdapter); ga.queryFilter != nil {
-			t.Errorf("queryFilter = %v, want nil", ga.queryFilter)
+		if ga := a.(*GitLabAdapter); ga.currentQueryFilter() != nil {
+			t.Errorf("queryFilter = %v, want nil", ga.currentQueryFilter())
 		}
 	})
 
@@ -1084,8 +1084,8 @@ func TestFetchCandidateIssues(t *testing.T) {
 			"state": "opened", "issue_type": "issue", "scope": "all",
 			"per_page": "100", "order_by": "created_at", "sort": "asc",
 		})
-		if a.queryFilter != nil {
-			t.Errorf("queryFilter = %v, want nil", a.queryFilter)
+		if a.currentQueryFilter() != nil {
+			t.Errorf("queryFilter = %v, want nil", a.currentQueryFilter())
 		}
 	})
 
@@ -1101,7 +1101,7 @@ func TestFetchCandidateIssues(t *testing.T) {
 		})
 		a := mustAdapterWithConfig(t, s, map[string]any{"query_filter": "scope=assigned_to_me&not[labels]=needs-triage"})
 
-		before := maps.Clone(a.queryFilter)
+		before := maps.Clone(a.currentQueryFilter())
 
 		if _, err := a.FetchCandidateIssues(context.Background()); err != nil {
 			t.Fatalf("FetchCandidateIssues (first): %v", err)
@@ -1116,8 +1116,8 @@ func TestFetchCandidateIssues(t *testing.T) {
 		if !maps.EqualFunc(queries[0], queries[1], slices.Equal) {
 			t.Errorf("sequential fetches produced different queries: %v vs %v", queries[0], queries[1])
 		}
-		if !maps.EqualFunc(a.queryFilter, before, slices.Equal) {
-			t.Errorf("queryFilter mutated across fetches: got %v, want %v", a.queryFilter, before)
+		if !maps.EqualFunc(a.currentQueryFilter(), before, slices.Equal) {
+			t.Errorf("queryFilter mutated across fetches: got %v, want %v", a.currentQueryFilter(), before)
 		}
 	})
 }

@@ -5,6 +5,7 @@ package orchestrator
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -140,19 +141,27 @@ type unaccountedTurnsMsg struct {
 // OrchestratorParams holds the construction-time dependencies for
 // [NewOrchestrator]. All fields are required unless documented otherwise.
 type OrchestratorParams struct {
-	State           *State
-	Logger          *slog.Logger
-	TrackerAdapter  domain.TrackerAdapter
-	TrackerKind     string
-	TrackerProject  string
-	AgentAdapter    domain.AgentAdapter
-	WorkflowManager WorkflowManager
-	Store           OrchestratorStore
-	PreflightParams PreflightParams
-	Observers       []Observer
-	Metrics         domain.Metrics
-	ToolRegistry    *domain.ToolRegistry
-	HostPool        *HostPool
+	State          *State
+	Logger         *slog.Logger
+	TrackerAdapter domain.TrackerAdapter
+	TrackerKind    string
+	TrackerProject string
+
+	// TrackerQueryFilter is the tracker.query_filter value the tracker
+	// adapter was actually constructed with. The poll tick seeds its
+	// applied-filter tracking from this value, never from a later
+	// manager read: the workflow watcher is already running while the
+	// adapter is built, so a reload landing in that window must still
+	// reach the adapter on the first tick.
+	TrackerQueryFilter string
+	AgentAdapter       domain.AgentAdapter
+	WorkflowManager    WorkflowManager
+	Store              OrchestratorStore
+	PreflightParams    PreflightParams
+	Observers          []Observer
+	Metrics            domain.Metrics
+	ToolRegistry       *domain.ToolRegistry
+	HostPool           *HostPool
 
 	// Rates are the rates in force at startup. Nil prices nothing.
 	Rates *pricing.Rates
@@ -297,17 +306,24 @@ type Orchestrator struct {
 	state  *State
 	logger *slog.Logger
 
-	trackerAdapter     domain.TrackerAdapter
-	trackerKind        string
-	trackerProject     string
-	router             *route.Router
-	agentAdapter       domain.AgentAdapter
-	agentAdapterByKind func(kind string) (domain.AgentAdapter, error)
-	workflowManager    WorkflowManager
-	store              OrchestratorStore
-	grantBounds        storage.GrantBounds
-	runEventRetry      *RunEventRetry
-	metrics            domain.Metrics
+	trackerAdapter domain.TrackerAdapter
+	trackerKind    string
+	trackerProject string
+	// appliedQueryFilter is the tracker.query_filter value the adapter
+	// was last successfully set to, and attemptedQueryFilter the last
+	// value a reload offered that the adapter rejected. Both are owned
+	// by the event loop, which applies a changed filter each tick after
+	// reading the in-force configuration.
+	appliedQueryFilter   string
+	attemptedQueryFilter string
+	router               *route.Router
+	agentAdapter         domain.AgentAdapter
+	agentAdapterByKind   func(kind string) (domain.AgentAdapter, error)
+	workflowManager      WorkflowManager
+	store                OrchestratorStore
+	grantBounds          storage.GrantBounds
+	runEventRetry        *RunEventRetry
+	metrics              domain.Metrics
 
 	// readinessPosted remembers the last readiness comment body per issue
 	// so an unchanged score skips the tracker call. readinessScorer, when
@@ -543,8 +559,9 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 	handoffParkingLabel := defaultHandoffParkingLabel
 	var ciTriage config.ReactionTriageConfig
 	if params.WorkflowManager != nil {
-		handoffParkingLabel = resolveHandoffParkingLabel(params.WorkflowManager.Config().Reactions)
-		ciTriage = params.WorkflowManager.Config().CIFeedback.Triage
+		startCfg := params.WorkflowManager.Config()
+		handoffParkingLabel = resolveHandoffParkingLabel(startCfg.Reactions)
+		ciTriage = startCfg.CIFeedback.Triage
 	}
 
 	o := &Orchestrator{
@@ -553,6 +570,8 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 		trackerAdapter:                    params.TrackerAdapter,
 		trackerKind:                       params.TrackerKind,
 		trackerProject:                    params.TrackerProject,
+		appliedQueryFilter:                params.TrackerQueryFilter,
+		attemptedQueryFilter:              params.TrackerQueryFilter,
 		router:                            params.Router,
 		agentAdapter:                      params.AgentAdapter,
 		agentAdapterByKind:                agentAdapterByKind,
@@ -1246,6 +1265,40 @@ func (o *Orchestrator) reactionWatchWindows(cfg config.ServiceConfig) map[string
 	return windows
 }
 
+// applyQueryFilter pushes a changed tracker.query_filter into the live
+// tracker adapter, when the adapter supports it. It runs on the event
+// loop after the in-force configuration is read (the last-known-good one
+// after a failed reload, so a rejected reload leaves the applied filter
+// untouched) and before candidates are fetched. An unchanged value makes
+// no setter call, and a value the adapter already rejected is not retried
+// until it changes again. A rejection is logged with the setting name
+// and the error kind only, never the filter value.
+func (o *Orchestrator) applyQueryFilter(raw string) {
+	if raw == o.appliedQueryFilter {
+		o.attemptedQueryFilter = raw
+		return
+	}
+	if raw == o.attemptedQueryFilter {
+		return
+	}
+	updater, ok := o.trackerAdapter.(domain.QueryFilterUpdater)
+	if !ok {
+		return
+	}
+	o.attemptedQueryFilter = raw
+	if err := updater.SetQueryFilter(raw); err != nil {
+		kind := ""
+		if trackerErr, isTrackerErr := errors.AsType[*domain.TrackerError](err); isTrackerErr {
+			kind = string(trackerErr.Kind)
+		}
+		o.logger.Warn("tracker query_filter rejected; keeping previous filter",
+			slog.String("setting", "tracker.query_filter"),
+			slog.String("error_kind", kind))
+		return
+	}
+	o.appliedQueryFilter = raw
+}
+
 // handleTick executes a single poll-and-dispatch cycle: preflight, config
 // read, reconcile, fetch, sort, dispatch.
 //
@@ -1270,6 +1323,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 
 	// On reload failure the workflow manager retains last-known-good config.
 	cfg := o.workflowManager.Config()
+	o.applyQueryFilter(cfg.Tracker.QueryFilter)
 	o.updateRouter(cfg)
 	o.state.Rates = o.workflowManager.Rates()
 
