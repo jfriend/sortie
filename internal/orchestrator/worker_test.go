@@ -242,6 +242,7 @@ type mockTrackerAdapter struct {
 	transitionIssueFn func(ctx context.Context, issueID, targetState string) error
 	transitionCalls   []transitionIssueCall
 	commentIssueFn    func(ctx context.Context, issueID, text string) error
+	addLabelFn        func(ctx context.Context, issueID, label string) error
 	fetchIssueByIDFn  func(ctx context.Context, id string) (domain.Issue, error)
 	fetchCommentsFn   func(ctx context.Context, id string) ([]domain.Comment, error)
 
@@ -355,10 +356,13 @@ type labelCall struct {
 	Label   string
 }
 
-func (m *mockTrackerAdapter) AddLabel(_ context.Context, issueID string, label string) error {
+func (m *mockTrackerAdapter) AddLabel(ctx context.Context, issueID string, label string) error {
 	m.commentMu.Lock()
 	m.labelCalls = append(m.labelCalls, labelCall{IssueID: issueID, Label: label})
 	m.commentMu.Unlock()
+	if m.addLabelFn != nil {
+		return m.addLabelFn(ctx, issueID, label)
+	}
 	return nil
 }
 

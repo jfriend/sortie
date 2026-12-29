@@ -203,7 +203,7 @@ func (o *Orchestrator) parkRefinementCheckoutFailure(ctx context.Context, entry 
 // bounded backoff, so the scratch clone does not rerun on every poll.
 func (o *Orchestrator) holdRefinementCheckout(ctx context.Context, entry *RunningEntry) {
 	log := logging.WithIssue(o.logger, entry.Issue.ID, entry.Issue.Identifier)
-	o.restoreRefinementSnapshot(ctx, entry)
+	o.restoreRefinementSnapshot(context.WithoutCancel(ctx), entry)
 	if o.refineCheckoutHoldUntil == nil {
 		o.refineCheckoutHoldUntil = make(map[string]time.Time)
 		o.refineCheckoutHoldCount = make(map[string]int)
@@ -424,6 +424,19 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 		return refinePlan{Action: refineHold}
 	}
 	label := parkLabelOf(gate)
+	// A parked record whose label was never confirmed applied is not
+	// a person removing the label. Hold the issue and retry the label
+	// alone: no checkout reruns and no second park comment posts,
+	// however many polls the tracker refuses the label for. Once the
+	// label is present (applied by the retry, or applied despite an
+	// earlier error), the marker is rewritten away and the ordinary
+	// label-present hold applies from the next poll on.
+	if found {
+		if base, pending := storage.LabelPendingStatus(rec.Status); pending && refinementParked(base) {
+			o.retryPendingParkLabel(ctx, issue, rec, base, label, log)
+			return refinePlan{Action: refineHold}
+		}
+	}
 	// A checkout_failed park consumes no pass: removing the park
 	// label retries the same stage instead of releasing the gate.
 	// Normalize the record back to its pre-dispatch shape first:
@@ -875,7 +888,8 @@ func specOverride(spec string) *dispatchOverride {
 // A checkout_failed park is included for completeness; planning
 // normalizes it away before this check when the label is absent.
 func refinementParked(status string) bool {
-	switch status {
+	base, _ := storage.LabelPendingStatus(status)
+	switch base {
 	case storage.RefinementParked, storage.RefinementOpenQuestion, storage.RefinementFailed, storage.RefinementCheckoutFailed:
 		return true
 	default:
@@ -931,7 +945,8 @@ func issueWithSpec(issue domain.Issue, spec string, branch string) domain.Issue 
 }
 
 func parkReason(rec storage.RefinementRecord) string {
-	switch rec.Status {
+	base, _ := storage.LabelPendingStatus(rec.Status)
+	switch base {
 	case storage.RefinementOpenQuestion:
 		return "open_question"
 	case storage.RefinementCheckoutFailed:
@@ -944,7 +959,8 @@ func parkReason(rec storage.RefinementRecord) string {
 }
 
 func parkDetail(rec storage.RefinementRecord, report readiness.Report) []string {
-	if rec.Detail != "" && (rec.Status == storage.RefinementOpenQuestion || rec.Status == storage.RefinementFailed || rec.Status == storage.RefinementCheckoutFailed) {
+	base, _ := storage.LabelPendingStatus(rec.Status)
+	if rec.Detail != "" && (base == storage.RefinementOpenQuestion || base == storage.RefinementFailed || base == storage.RefinementCheckoutFailed) {
 		return splitDetail(rec.Detail)
 	}
 	var gaps []string
@@ -975,6 +991,10 @@ func (o *Orchestrator) parkRefinement(ctx context.Context, issue domain.Issue, r
 	if log == nil {
 		log = logging.WithIssue(o.logger, issue.ID, issue.Identifier)
 	}
+	// The record writes below must land even when the caller's context
+	// was cancelled, or a cancelled dispatch could leave the record
+	// in started. Tracker calls derive their own timeout from it.
+	ctx = context.WithoutCancel(ctx)
 	cfg := o.workflowManager.Config()
 	label := parkLabelOf(cfg.Readiness.Gate)
 	switch reason {
@@ -990,12 +1010,21 @@ func (o *Orchestrator) parkRefinement(ctx context.Context, issue domain.Issue, r
 	rec.IssueID = issue.ID
 	rec.Detail = strings.Join(detail, "\n")
 	rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	// Until the label call below succeeds, the record carries the
+	// label-pending marker: planning must not read the missing label
+	// as a person removing it. That misread would rerun the parked
+	// work and post another park comment on every poll. Planning
+	// retries the label alone while the marker stands. With no
+	// tracker there is no label to apply, so the plain status stands.
+	if o.trackerAdapter != nil {
+		rec.Status = storage.WithLabelPending(rec.Status)
+	}
 	if err := o.store.PutRefinement(ctx, rec); err != nil {
 		log.Warn("refinement park record failed", slog.String("kind", jobKindRefinement), slog.Any("error", err))
 	}
 	body := readiness.RenderParkComment(label, reason, detail)
 	if o.trackerAdapter != nil {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readinessCommentTimeout)
+		cctx, cancel := context.WithTimeout(ctx, readinessCommentTimeout)
 		defer cancel()
 		id, err := o.trackerAdapter.CommentIssue(cctx, issue.ID, body)
 		if err != nil {
@@ -1007,6 +1036,16 @@ func (o *Orchestrator) parkRefinement(ctx context.Context, issue domain.Issue, r
 		}
 		if err := o.trackerAdapter.AddLabel(cctx, issue.ID, label); err != nil {
 			log.Warn("refinement park label failed", slog.String("kind", jobKindRefinement), slog.String("label", label), slog.Any("error", err))
+		} else {
+			// The label is applied: confirm the plain parked status.
+			// A failed confirm heals next poll, when planning sees
+			// the label present and rewrites the marker away.
+			base, _ := storage.LabelPendingStatus(rec.Status)
+			rec.Status = base
+			rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			if err := o.store.PutRefinement(ctx, rec); err != nil {
+				log.Warn("refinement park label confirmation failed", slog.String("kind", jobKindRefinement), slog.Any("error", err))
+			}
 		}
 	}
 	if o.metrics != nil {
@@ -1048,6 +1087,37 @@ func (o *Orchestrator) publishRefinementPark(ctx context.Context, issue domain.I
 		IssueURL: issue.URL,
 	}))
 	deliverDetached(ctx, &o.state.TrackerOpsWg, delivery, log, nil)
+}
+
+// retryPendingParkLabel makes one poll-paced attempt to apply the
+// park label for a parked record still carrying the label-pending
+// marker, and rewrites the marker away once the label is known
+// applied: either read back on the issue, or accepted by the tracker
+// on this attempt. A label call that errors but actually applied is
+// harmless: the next poll reads it back and confirms. Failures leave
+// the marker standing, so the next poll retries the label again.
+func (o *Orchestrator) retryPendingParkLabel(ctx context.Context, issue domain.Issue, rec storage.RefinementRecord, base, label string, log *slog.Logger) {
+	confirm := func() {
+		rec.Status = base
+		rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if err := o.store.PutRefinement(context.WithoutCancel(ctx), rec); err != nil {
+			log.Warn("refinement park label confirmation failed", slog.String("kind", jobKindRefinement), slog.Any("error", err))
+		}
+	}
+	if hasLabel(issue.Labels, label) {
+		confirm()
+		return
+	}
+	if o.trackerAdapter == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readinessCommentTimeout)
+	defer cancel()
+	if err := o.trackerAdapter.AddLabel(cctx, issue.ID, label); err != nil {
+		log.Warn("refinement park label retry failed", slog.String("kind", jobKindRefinement), slog.String("label", label), slog.Any("error", err))
+		return
+	}
+	confirm()
 }
 
 // releaseRefinement records that a person removed the park label. The

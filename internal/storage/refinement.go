@@ -1,6 +1,9 @@
 package storage
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // Refinement statuses. One issue has at most one row.
 const (
@@ -22,6 +25,31 @@ const (
 	// label retries the same stage instead of releasing the gate.
 	RefinementCheckoutFailed = "checkout_failed"
 )
+
+// RefinementLabelPendingSuffix marks a parked status whose park label
+// has not been confirmed applied on the tracker yet. The marker rides
+// in the status value itself, so no schema change is needed and a
+// record written before the marker existed (a plain parked status)
+// still reads exactly as before.
+const RefinementLabelPendingSuffix = "|label_pending"
+
+// WithLabelPending returns the parked status carrying the
+// label-pending marker.
+func WithLabelPending(status string) string {
+	if _, pending := LabelPendingStatus(status); pending {
+		return status
+	}
+	return status + RefinementLabelPendingSuffix
+}
+
+// LabelPendingStatus splits a parked status into its base status and
+// whether the label-pending marker is present.
+func LabelPendingStatus(status string) (string, bool) {
+	if base, ok := strings.CutSuffix(status, RefinementLabelPendingSuffix); ok {
+		return base, true
+	}
+	return status, false
+}
 
 // StageGap is one structured gap a completed readiness stage reported.
 type StageGap struct {

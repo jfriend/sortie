@@ -400,7 +400,7 @@ One row per comment the `tracker_comment` destination posted, written after the 
 | Column       | Type    | Notes                                                                 |
 | ------------ | ------- | --------------------------------------------------------------------- |
 | `issue_id`   | TEXT PK | Tracker-internal issue ID                                            |
-| `status`     | TEXT    | `started`, `refined`, `open_question`, `failed`, `parked`, `in_progress`, `checkout_failed`, or `released`. `released` means a person removed the park label and the gate no longer holds the issue. `checkout_failed` means the scratch checkout exhausted its retries before any session ran; no pass is consumed and removing the park label retries the same stage |
+| `status`     | TEXT    | `started`, `refined`, `open_question`, `failed`, `parked`, `in_progress`, `checkout_failed`, or `released`. `released` means a person removed the park label and the gate no longer holds the issue. `checkout_failed` means the scratch checkout exhausted its retries before any session ran; no pass is consumed and removing the park label retries the same stage. Any parked status may carry the `|label_pending` suffix while its park label has not been confirmed applied on the tracker; planning then holds the issue and retries the label alone, once per poll, without rerunning the parked work or posting another park comment |
 | `detail`     | TEXT    | The question, the failure, or what was still missing; empty when none |
 | `spec`       | TEXT    | The refined-spec comment body; empty when the pass produced none     |
 | `updated_at` | TEXT    | RFC 3339 timestamp in UTC                                             |
