@@ -53,6 +53,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -80,6 +81,7 @@ var _ domain.CommentChangeReader = (*GitLabAdapter)(nil)
 var _ domain.CommentAuthorKindReader = (*GitLabAdapter)(nil)
 var _ domain.CommentAuthorAccessReader = (*GitLabAdapter)(nil)
 var _ domain.ProjectLinker = (*GitLabAdapter)(nil)
+var _ domain.QueryFilterUpdater = (*GitLabAdapter)(nil)
 
 // maxPages is the upper bound on paginated fetches. At 100 items per page
 // this allows up to 20,000 results before the adapter stops and returns
@@ -111,8 +113,9 @@ type GitLabAdapter struct {
 	access      *scmcore.WriteAccessCache
 
 	// queryFilter holds the validated tracker.query_filter parameters, or
-	// nil when the key is unset. Never mutated after construction.
-	queryFilter url.Values
+	// nil when the key is unset. The published value is never mutated;
+	// SetQueryFilter swaps in a freshly parsed one.
+	queryFilter atomic.Pointer[url.Values]
 
 	// issueTypes holds the validated tracker.issue_types, only "issue" when
 	// the key is unset. Never mutated after construction.
@@ -469,10 +472,10 @@ func NewGitLabAdapter(config map[string]any) (domain.TrackerAdapter, error) {
 		log:              log,
 		bots:             newBotFlags(client),
 		kinds:            newAuthorKinds(),
-		queryFilter:      queryFilter,
 		issueTypes:       types,
 		stateLabelCasing: stateLabelCasing,
 	}
+	adapter.queryFilter.Store(&queryFilter)
 	adapter.access = scmcore.NewWriteAccessCache(adapter.lookupWriteAccess)
 	adapter.warnUnresolvedFilterLabels(context.Background())
 	return adapter, nil
@@ -481,6 +484,27 @@ func NewGitLabAdapter(config map[string]any) (domain.TrackerAdapter, error) {
 // ProjectURL returns the web address of the configured project.
 func (a *GitLabAdapter) ProjectURL() string {
 	return a.projectURL
+}
+
+// SetQueryFilter replaces the candidate filter parameters. The raw value
+// parses and validates fully before publication; on error the current
+// filter stays in force.
+func (a *GitLabAdapter) SetQueryFilter(raw string) error {
+	filter, err := parseQueryFilter(raw)
+	if err != nil {
+		return err
+	}
+	a.queryFilter.Store(&filter)
+	return nil
+}
+
+// currentQueryFilter returns the filter snapshot a fetch runs under: the
+// published parsed value, which callers must not mutate.
+func (a *GitLabAdapter) currentQueryFilter() url.Values {
+	if filter := a.queryFilter.Load(); filter != nil {
+		return *filter
+	}
+	return nil
 }
 
 // projectWebURL returns the project's page under the instance's web base. A
@@ -549,8 +573,9 @@ func (a *GitLabAdapter) warnUnresolvedFilterLabels(ctx context.Context) {
 		raw     string
 		negated bool
 	}
+	filter := a.currentQueryFilter()
 	var keys []labelsKey
-	for key := range a.queryFilter {
+	for key := range filter {
 		canonical, negated, ok := classifyFilterKey(key)
 		if ok && canonical == "labels" {
 			keys = append(keys, labelsKey{raw: key, negated: negated})
@@ -577,7 +602,7 @@ func (a *GitLabAdapter) warnUnresolvedFilterLabels(ctx context.Context) {
 	}
 	warned := make(map[warnedName]struct{})
 	for _, k := range keys {
-		for _, segment := range filterValueSegments(a.queryFilter[k.raw]) {
+		for _, segment := range filterValueSegments(filter[k.raw]) {
 			if !k.negated {
 				switch strings.ToLower(segment) {
 				case "none", "any":
@@ -715,6 +740,7 @@ func parseIID(raw string) (int, bool) {
 func (a *GitLabAdapter) listIssues(ctx context.Context, s issuekit.LabelStates, nativeState string, applyFilter bool) ([]domain.Issue, error) {
 	path := "/projects/" + a.projectPath + "/issues"
 	types := a.issueTypes.ordered()
+	filter := a.currentQueryFilter()
 	var out []domain.Issue
 	for _, issueType := range types {
 		params := url.Values{
@@ -725,8 +751,8 @@ func (a *GitLabAdapter) listIssues(ctx context.Context, s issuekit.LabelStates, 
 			"order_by":   {"created_at"},
 			"sort":       {"asc"},
 		}
-		if applyFilter && len(a.queryFilter) > 0 {
-			for key, vals := range a.queryFilter {
+		if applyFilter && len(filter) > 0 {
+			for key, vals := range filter {
 				params[key] = slices.Clone(vals)
 			}
 		}

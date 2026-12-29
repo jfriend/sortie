@@ -146,8 +146,8 @@ func TestNewJiraAdapter_QueryFilter(t *testing.T) {
 	config := validConfig("https://x.atlassian.net")
 	config["query_filter"] = "component = 'api'"
 	a := mustAdapter(t, config)
-	if a.queryFilter != "component = 'api'" {
-		t.Errorf("queryFilter = %q, want %q", a.queryFilter, "component = 'api'")
+	if got := a.currentQueryFilter(); got != "component = 'api'" {
+		t.Errorf("queryFilter = %q, want %q", got, "component = 'api'")
 	}
 }
 
@@ -155,8 +155,8 @@ func TestNewJiraAdapter_QueryFilter_Absent(t *testing.T) {
 	t.Parallel()
 
 	a := mustAdapter(t, validConfig("https://x.atlassian.net"))
-	if a.queryFilter != "" {
-		t.Errorf("queryFilter = %q, want empty", a.queryFilter)
+	if got := a.currentQueryFilter(); got != "" {
+		t.Errorf("queryFilter = %q, want empty", got)
 	}
 }
 

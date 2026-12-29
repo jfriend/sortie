@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -52,6 +53,7 @@ var _ domain.TrackerAdapter = (*GiteaAdapter)(nil)
 var _ domain.CommentChangeReader = (*GiteaAdapter)(nil)
 var _ domain.CommentAuthorAccessReader = (*GiteaAdapter)(nil)
 var _ domain.ProjectLinker = (*GiteaAdapter)(nil)
+var _ domain.QueryFilterUpdater = (*GiteaAdapter)(nil)
 
 // maxPages is the upper bound on paginated fetches. At 50 items per page this
 // allows up to 10,000 results before the adapter stops and returns what it has.
@@ -60,7 +62,9 @@ const maxPages = 200
 // GiteaAdapter implements [domain.TrackerAdapter] against the Gitea REST API v1.
 // All fields except metrics are set once at construction and never mutated, so
 // the adapter is safe for concurrent use. The embedded state source supplies the
-// workflow's state lists, which an operation reads once at its start.
+// workflow's state lists, which an operation reads once at its start. The
+// query filter is the one replaceable field: it is published atomically as a
+// whole parsed value that is never mutated after publication.
 type GiteaAdapter struct {
 	*issuekit.StateSource
 	client      *httpkit.Client
@@ -68,7 +72,7 @@ type GiteaAdapter struct {
 	repo        string
 	projectURL  string
 	model       *issuekit.LabelStateModel
-	queryFilter url.Values // parsed tracker.query_filter; nil or empty when unset
+	queryFilter atomic.Pointer[url.Values]
 	log         *slog.Logger
 	metrics     domain.Metrics
 	access      *scmcore.WriteAccessCache
@@ -176,9 +180,9 @@ func NewGiteaAdapter(config map[string]any) (domain.TrackerAdapter, error) {
 		repo:        repo,
 		projectURL:  strings.TrimSuffix(parsedEndpoint.Base, "/api/v1") + "/" + owner + "/" + repo,
 		model:       issuekit.NewLabelStateModel(source, slog.Default()),
-		queryFilter: filter,
 		log:         slog.Default(),
 	}
+	adapter.queryFilter.Store(&filter)
 	adapter.access = scmcore.NewWriteAccessCache(adapter.lookupWriteAccess)
 
 	warnUnrecognizedFilterKeys(adapter.log, filter)
@@ -198,6 +202,26 @@ func NewGiteaAdapter(config map[string]any) (domain.TrackerAdapter, error) {
 // ProjectURL returns the web address of the configured repository.
 func (a *GiteaAdapter) ProjectURL() string {
 	return a.projectURL
+}
+
+// SetQueryFilter replaces the candidate filter. The raw value parses
+// fully before publication; on error the current filter stays in force.
+func (a *GiteaAdapter) SetQueryFilter(raw string) error {
+	filter, err := parseGiteaQueryFilter(raw)
+	if err != nil {
+		return err
+	}
+	a.queryFilter.Store(&filter)
+	return nil
+}
+
+// currentQueryFilter returns the filter snapshot a fetch runs under: the
+// published parsed value, which callers must not mutate.
+func (a *GiteaAdapter) currentQueryFilter() url.Values {
+	if filter := a.queryFilter.Load(); filter != nil {
+		return *filter
+	}
+	return nil
 }
 
 // parseGiteaQueryFilter parses the operator tracker.query_filter into url.Values.
@@ -532,8 +556,9 @@ func (a *GiteaAdapter) listIssues(ctx context.Context, nativeState string, state
 		"type":  {"issues"},
 		"limit": {"50"},
 	}
-	if applyFilter && len(a.queryFilter) > 0 {
-		params = mergeQueryParams(params, a.queryFilter)
+	filter := a.currentQueryFilter()
+	if applyFilter && len(filter) > 0 {
+		params = mergeQueryParams(params, filter)
 	}
 
 	raw, err := a.paginateIssues(ctx, path, params)

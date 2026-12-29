@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,6 +125,8 @@ type Manager struct {
 	loadNotifier         func()
 	loadGeneration       uint64
 	promotedDigest       [sha256.Size]byte
+	startupRestartOnly   map[string]string
+	warnedRestartOnly    []string
 
 	watcher *fsnotify.Watcher
 	done    chan struct{}
@@ -170,6 +173,7 @@ func NewManager(path string, logger *slog.Logger, opts ...ManagerOption) (*Manag
 	m.currentPrompt = tmpl
 	m.currentTemplateIndex = index
 	m.currentRates = rates
+	m.startupRestartOnly = cfg.RestartOnlySnapshot()
 	m.mu.Lock()
 	m.recordLoadLocked(nil)
 	m.countPromotionLocked(wf.digest)
@@ -377,10 +381,42 @@ func (m *Manager) load() (rejected bool, err error) {
 	m.countPromotionLocked(wf.digest)
 	m.mu.Unlock()
 
+	m.warnRestartOnlyDifferences(cfg)
+
 	if m.downloader != nil {
 		m.downloader.Want(rates.Downloads())
 	}
 	return false, nil
+}
+
+// warnRestartOnlyDifferences logs one WARN when the set of restart-only
+// settings whose effective values differ from the ones the process
+// started with changes from the set last warned about. Reverting every
+// differing setting to its startup value empties the set and clears the
+// difference silently, so the next change warns again. The record names
+// settings only; values never reach the log. A manager whose baseline
+// was never taken (constructed without NewManager) takes the current
+// configuration as its baseline instead of warning.
+func (m *Manager) warnRestartOnlyDifferences(cfg config.ServiceConfig) {
+	current := cfg.RestartOnlySnapshot()
+
+	m.mu.Lock()
+	if m.startupRestartOnly == nil {
+		m.startupRestartOnly = current
+		m.mu.Unlock()
+		return
+	}
+	diff := config.RestartOnlyDifferences(m.startupRestartOnly, current)
+	changed := !slices.Equal(diff, m.warnedRestartOnly)
+	if changed {
+		m.warnedRestartOnly = diff
+	}
+	m.mu.Unlock()
+
+	if changed && len(diff) > 0 {
+		m.currentLogger().Warn("workflow reload changed restart-only settings; restart required to apply them",
+			slog.Any("settings", diff))
+	}
 }
 
 func (m *Manager) recordFailure(err error) {

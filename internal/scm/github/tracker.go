@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/httpkit"
@@ -51,6 +52,7 @@ var (
 	_ domain.CommentAuthorAccessReader = (*GitHubAdapter)(nil)
 	_ domain.ProjectLinker             = (*GitHubAdapter)(nil)
 	_ domain.BlockerReader             = (*GitHubAdapter)(nil)
+	_ domain.QueryFilterUpdater        = (*GitHubAdapter)(nil)
 )
 
 // maxPages is the upper bound on paginated fetches. At 50 items per
@@ -65,7 +67,7 @@ type GitHubAdapter struct {
 	client      *httpkit.Client
 	owner       string
 	repo        string
-	queryFilter string
+	queryFilter atomic.Pointer[string]
 	projectURL  string
 	metrics     domain.Metrics
 	etagCache   *etagCache
@@ -166,13 +168,29 @@ func NewGitHubAdapter(config map[string]any) (domain.TrackerAdapter, error) {
 		client:      newGitHubClient(endpoint, apiKey, userAgent),
 		owner:       owner,
 		repo:        repo,
-		queryFilter: queryFilter,
 		projectURL:  webBase(endpoint) + "/" + owner + "/" + repo,
 		etagCache:   newETagCache(etagCacheSize),
 		model:       issuekit.NewLabelStateModel(source, slog.Default()),
 	}
 	adapter.access = scmcore.NewWriteAccessCache(adapter.lookupWriteAccess)
+	adapter.queryFilter.Store(&queryFilter)
 	return adapter, nil
+}
+
+// SetQueryFilter replaces the candidate search fragment. The value is a
+// raw search fragment with nothing to parse, so publication cannot fail.
+func (a *GitHubAdapter) SetQueryFilter(raw string) error {
+	filter := raw
+	a.queryFilter.Store(&filter)
+	return nil
+}
+
+// currentQueryFilter returns the filter snapshot a fetch runs under.
+func (a *GitHubAdapter) currentQueryFilter() string {
+	if filter := a.queryFilter.Load(); filter != nil {
+		return *filter
+	}
+	return ""
 }
 
 // ProjectURL returns the web address of the configured repository.
@@ -193,14 +211,15 @@ func (a *GitHubAdapter) FetchCandidateIssues(ctx context.Context) ([]domain.Issu
 		return issues, nil
 	}
 
+	filter := a.currentQueryFilter()
 	err := trackermetrics.Track(a.metrics, "fetch_candidates", func() error {
 		a.model.CheckActiveLabels(ctx, states, func(ctx context.Context) ([]string, error) {
 			return readRepositoryLabelNames(ctx, a.client, a.owner, a.repo)
 		})
 
 		var fetchErr error
-		if a.queryFilter != "" {
-			issues, fetchErr = a.fetchCandidatesViaSearch(ctx, states)
+		if filter != "" {
+			issues, fetchErr = a.fetchCandidatesViaSearch(ctx, states, filter)
 			return fetchErr
 		}
 		issues, fetchErr = a.fetchCandidatesViaIssues(ctx, states)
@@ -255,8 +274,8 @@ func (a *GitHubAdapter) fetchCandidatesViaIssues(ctx context.Context, states iss
 	return a.model.Candidates(states, open), nil
 }
 
-func (a *GitHubAdapter) fetchCandidatesViaSearch(ctx context.Context, states issuekit.LabelStates) ([]domain.Issue, error) {
-	q := fmt.Sprintf("repo:%s/%s type:issue state:open %s", a.owner, a.repo, a.queryFilter)
+func (a *GitHubAdapter) fetchCandidatesViaSearch(ctx context.Context, states issuekit.LabelStates, queryFilter string) ([]domain.Issue, error) {
+	q := fmt.Sprintf("repo:%s/%s type:issue state:open %s", a.owner, a.repo, queryFilter)
 	params := url.Values{
 		"q":        {q},
 		"sort":     {"created"},
