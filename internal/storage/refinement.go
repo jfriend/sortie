@@ -16,6 +16,11 @@ const (
 	// stage and is between stages. It is distinct from "started" so the
 	// transition between stages is not mistaken for a crashed pass.
 	RefinementInProgress = "in_progress"
+	// RefinementCheckoutFailed means the refinement scratch checkout
+	// failed its bounded retries before any session ran. No stage is
+	// recorded complete and no pass is consumed: removing the park
+	// label retries the same stage instead of releasing the gate.
+	RefinementCheckoutFailed = "checkout_failed"
 )
 
 // StageGap is one structured gap a completed readiness stage reported.

@@ -107,8 +107,9 @@ func RenderSpecComment(spec string) string {
 }
 
 // RenderParkComment is the comment posted with the park label.
-// reason is "not_ready", "open_question", or "failed". detail is what
-// is still missing, the questions, or the failure.
+// reason is "not_ready", "open_question", "failed", or
+// "checkout_failed". detail is what is still missing, the questions,
+// or the failure.
 func RenderParkComment(label, reason string, detail []string) string {
 	var b strings.Builder
 	b.WriteString(ParkMarker)
@@ -116,6 +117,8 @@ func RenderParkComment(label, reason string, detail []string) string {
 	switch reason {
 	case "open_question":
 		b.WriteString("Sortie did not dispatch this issue. The refinement pass found an open question and did not guess.\n\n")
+	case "checkout_failed":
+		b.WriteString("Sortie did not dispatch this issue. The refinement checkout could not be prepared, so no refinement session ran. This is an infrastructure failure, not an open question.\n\n")
 	case "failed":
 		b.WriteString("Sortie did not dispatch this issue. The refinement pass failed and will not be run again.\n\n")
 	default:
@@ -136,6 +139,10 @@ func RenderParkComment(label, reason string, detail []string) string {
 	}
 	b.WriteString("Remove the ")
 	b.WriteString(label)
-	b.WriteString(" label after this is resolved. Sortie will score the issue again and will not run another refinement.\n")
+	if reason == "checkout_failed" {
+		b.WriteString(" label to retry the same refinement stage. Sortie will not dispatch the coding lane for this issue while the label is present.\n")
+	} else {
+		b.WriteString(" label after this is resolved. Sortie will score the issue again and will not run another refinement.\n")
+	}
 	return b.String()
 }
