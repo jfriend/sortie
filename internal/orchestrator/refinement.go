@@ -166,27 +166,50 @@ func (o *Orchestrator) holdRefinementCheckout(ctx context.Context, entry *Runnin
 	if o.refineCheckoutHoldUntil == nil {
 		o.refineCheckoutHoldUntil = make(map[string]time.Time)
 		o.refineCheckoutHoldCount = make(map[string]int)
+		o.refineCheckoutHoldFP = make(map[string]string)
 	}
 	o.refineCheckoutHoldCount[entry.Issue.ID]++
 	delay := computeBackoffDelay(o.refineCheckoutHoldCount[entry.Issue.ID], o.workflowManager.Config().Agent.MaxRetryBackoffMS)
 	o.refineCheckoutHoldUntil[entry.Issue.ID] = time.Now().Add(time.Duration(delay) * time.Millisecond)
+	o.refineCheckoutHoldFP[entry.Issue.ID] = declarationFingerprint(entry.Issue.Description, entry.TargetBranch)
 	log.Warn("refinement checkout failed for the declared target branch, holding issue", slog.String("kind", jobKindRefinement))
 }
 
-// clearRefineCheckoutHold drops the checkout backoff for an issue
-// after a successful refinement dispatch.
+// declarationFingerprint identifies one issue body's declaration for
+// backoff invalidation: editing or removing the declaration changes
+// it, so the next poll tries the new declaration instead of waiting
+// out the old one's backoff.
+func declarationFingerprint(description, branch string) string {
+	sum := sha256.Sum256([]byte(description))
+	return hex.EncodeToString(sum[:])[:16] + "|" + branch
+}
+
+// clearRefineCheckoutHold drops the checkout backoff for an issue.
+// It runs only after a successful checkout, when the declaration
+// changes, or when the issue leaves the candidate set; planning a
+// dispatch never clears it, so repeated failures keep growing it.
 func (o *Orchestrator) clearRefineCheckoutHold(issueID string) {
 	delete(o.refineCheckoutHoldUntil, issueID)
 	delete(o.refineCheckoutHoldCount, issueID)
+	delete(o.refineCheckoutHoldFP, issueID)
 }
 
-// targetBranchOrEmpty returns branch when the setting enforces it,
-// else the empty value that leaves workspace preparation untouched.
-func targetBranchOrEmpty(branch string, enforced bool) string {
-	if enforced {
-		return branch
+// pruneRefineCheckoutHolds drops backoff state for issues outside
+// the current candidate set, so the hold maps stay bounded by the
+// issues Sortie is actively considering.
+func (o *Orchestrator) pruneRefineCheckoutHolds(candidates []domain.Issue) {
+	if len(o.refineCheckoutHoldUntil) == 0 {
+		return
 	}
-	return ""
+	active := make(map[string]struct{}, len(candidates))
+	for _, issue := range candidates {
+		active[issue.ID] = struct{}{}
+	}
+	for issueID := range o.refineCheckoutHoldUntil {
+		if _, ok := active[issueID]; !ok {
+			o.clearRefineCheckoutHold(issueID)
+		}
+	}
 }
 
 func resolveTargetBranchPlan(gate config.ReadinessGate, issue domain.Issue) targetBranchPlan {
@@ -394,6 +417,12 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 		return refinePlan{Action: refineLane, Override: specOverride(rec.Spec)}
 	}
 
+	// An edited or removed declaration invalidates a checkout
+	// backoff taken for the previous declaration, so the new one is
+	// tried on this poll.
+	if fp, held := o.refineCheckoutHoldFP[issue.ID]; held && fp != declarationFingerprint(issue.Description, tbPlan.Branch) {
+		o.clearRefineCheckoutHold(issue.ID)
+	}
 	// A declared-branch checkout failure holds the issue with a
 	// bounded backoff (set when the failed attempt exited) so the
 	// scratch clone does not rerun on every poll. The hold precedes
@@ -501,7 +530,6 @@ func (o *Orchestrator) planStageDispatch(ctx context.Context, issue domain.Issue
 		log.Warn("refinement record write failed, holding issue", slog.Any("error", err))
 		return refinePlan{Action: refineHold}
 	}
-	o.clearRefineCheckoutHold(issue.ID)
 	if o.metrics != nil {
 		o.metrics.IncRefinement("started")
 	}

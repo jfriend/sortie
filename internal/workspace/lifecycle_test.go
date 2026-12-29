@@ -2042,7 +2042,7 @@ func TestPrepare_TargetBranchRecord(t *testing.T) {
 		params := PrepareParams{
 			Root: root, Identifier: "TB-1", IssueID: "id-tb-1", Attempt: 1,
 			AfterCreate:   "mkdir -p src && echo x > src/file.go",
-			HookTimeoutMS: 5000, TargetBranch: "epic/TB-1", ConfiguredBaseBranch: "main",
+			HookTimeoutMS: 5000, TargetBranch: "epic/TB-1", EnforceTargetBranch: true, ConfiguredBaseBranch: "main",
 		}
 		if _, err := Prepare(ctx, params); err != nil {
 			t.Fatalf("Prepare() error: %v", err)
@@ -2065,7 +2065,7 @@ func TestPrepare_TargetBranchRecord(t *testing.T) {
 		params := PrepareParams{
 			Root: root, Identifier: "TB-2", IssueID: "id-tb-2", Attempt: 1,
 			AfterCreate:   "mkdir -p src && echo original > src/file.go",
-			HookTimeoutMS: 5000, TargetBranch: "epic/TB-2", ConfiguredBaseBranch: "main",
+			HookTimeoutMS: 5000, TargetBranch: "epic/TB-2", EnforceTargetBranch: true, ConfiguredBaseBranch: "main",
 		}
 		result, err := Prepare(ctx, params)
 		if err != nil {
@@ -2112,6 +2112,7 @@ func TestPrepare_TargetBranchRecord(t *testing.T) {
 		}
 		second := first
 		second.TargetBranch = "epic/TB-3"
+		second.EnforceTargetBranch = true
 		second.ConfiguredBaseBranch = "main"
 		if _, err := Prepare(ctx, second); err == nil {
 			t.Fatal("Prepare() on unrecorded populated workspace error = nil, want refusal")
@@ -2139,6 +2140,7 @@ func TestPrepare_TargetBranchEnvOverridesParent(t *testing.T) {
 		BeforeRun:            `printf "%s" "$SORTIE_TARGET_BRANCH" > "` + out + `"`,
 		HookTimeoutMS:        5000,
 		TargetBranch:         "epic/TB-4",
+		EnforceTargetBranch:  true,
 		ConfiguredBaseBranch: "main",
 	}); err != nil {
 		t.Fatalf("Prepare() error: %v", err)
@@ -2180,6 +2182,7 @@ func TestPrepare_TargetBranchRecordWriteFailureStopsBeforeBeforeRun(t *testing.T
 		BeforeRun:            "touch before_run_ran",
 		HookTimeoutMS:        5000,
 		TargetBranch:         "epic/TB-5",
+		EnforceTargetBranch:  true,
 		ConfiguredBaseBranch: "main",
 	})
 	if err == nil {

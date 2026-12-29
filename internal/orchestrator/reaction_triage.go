@@ -60,7 +60,13 @@ const (
 	triageFallbackResultTooLarge       = "result_too_large"
 	triageFallbackMalformedResult      = "malformed_result"
 	triageFallbackUnknownDisposition   = "unknown_disposition"
+	triageFallbackTargetBranchHeld     = "target_branch_held"
 )
+
+// reactionTriageFetchTimeout bounds the issue read that resolves the
+// target branch for a triage run. It is the fetch's own deadline,
+// independent of the triage command's timeout.
+const reactionTriageFetchTimeout = 10 * time.Second
 
 // ReactionTriageOutcome is one completed triage run. It holds no
 // captured output: the tail belongs to the completion log record that
@@ -499,21 +505,37 @@ func startReactionTriage(
 		defer state.TriageInFlight.Add(-1)
 		// Resolve the target branch from the tracker issue here,
 		// never from the agent-writable workspace record. A failed
-		// fetch or an invalid declaration falls back to the
-		// configured base branch.
+		// fetch falls back to the configured base branch. An invalid
+		// declaration never substitutes the configured branch: the
+		// command does not run, and the run completes as a
+		// dispatch-agent fallback so the continuation dispatch hits
+		// the worker's typed hold and the reaction is not lost.
+		outcome := ReactionTriageOutcome{}
+		held := false
 		if req.TargetBranch == "" && tracker != nil {
-			timeout := time.Duration(max(cfg.TimeoutMS, 1)) * time.Millisecond
-			fetchCtx, fetchCancel := context.WithTimeout(runCtx, timeout)
-			if issue, fetchErr := tracker.FetchIssueByID(fetchCtx, req.IssueID); fetchErr == nil {
+			fetchCtx, fetchCancel := context.WithTimeout(runCtx, reactionTriageFetchTimeout)
+			issue, fetchErr := tracker.FetchIssueByID(fetchCtx, req.IssueID)
+			fetchCancel()
+			if fetchErr == nil {
 				plan := resolveTargetBranchPlan(gate, issue)
-				req.TargetBranch = plan.Branch
-				if req.TargetBranch == "" {
+				switch {
+				case plan.Err != nil:
+					held = true
+					outcome = triageFallbackOutcome(triageFallbackTargetBranchHeld, 0)
+					log.Warn("reaction triage held by an invalid target branch declaration",
+						slog.String("reaction_kind", req.Kind),
+						slog.String("error_kind", domain.TargetBranchErrorKind(plan.Err)),
+					)
+				case plan.Branch != "":
+					req.TargetBranch = plan.Branch
+				default:
 					req.TargetBranch = plan.Configured
 				}
 			}
-			fetchCancel()
 		}
-		outcome := RunReactionTriage(runCtx, cfg, req, log)
+		if !held {
+			outcome = RunReactionTriage(runCtx, cfg, req, log)
+		}
 		run.Outcome = &outcome
 		close(done)
 		cancel()

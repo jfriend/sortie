@@ -54,7 +54,8 @@ var targetBranchValuePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$
 // markers and backticks around the value, and no trailing tokens or
 // whitespace. A line that presents the label and a colon in a looser
 // form (empty value, trailing tokens, tabs, non-breaking spaces, a
-// byte-order mark, irregular spacing) is malformed and fails with
+// byte-order mark, irregular spacing, a space before the colon) is
+// malformed and fails with
 // [ErrTargetBranchInvalid] rather than being ignored. One leading
 // `origin/` or `refs/heads/` prefix is stripped. Repeated identical
 // declarations are allowed; distinct ones are ambiguous. The returned
@@ -67,19 +68,21 @@ func ParseTargetBranch(description, identifier string) (string, bool, error) {
 	var fence *fenceRun
 	inComment := false
 	for line := range strings.SplitSeq(text, "\n") {
-		cleaned, stripped := stripHTMLComments(line, inComment)
-		inComment = stripped
-		trimmed := strings.TrimSpace(cleaned)
-		if run, rest, ok := parseFenceRun(trimmed); ok {
-			switch {
-			case fence == nil:
-				fence = &run
-			case run.char == fence.char && run.length >= fence.length && strings.TrimSpace(rest) == "":
+		// Fences are tracked on the raw line before HTML comments are
+		// stripped, so a comment marker inside a fence never opens a
+		// comment that hides a later real declaration.
+		if fence != nil {
+			if run, rest, ok := parseFenceRun(strings.TrimSpace(line)); ok &&
+				run.char == fence.char && run.length >= fence.length && strings.TrimSpace(rest) == "" {
 				fence = nil
 			}
 			continue
 		}
-		if fence != nil {
+		cleaned, stripped := stripHTMLComments(line, inComment)
+		inComment = stripped
+		trimmed := strings.TrimSpace(cleaned)
+		if run, _, ok := parseFenceRun(trimmed); ok {
+			fence = &run
 			continue
 		}
 		if strings.HasPrefix(trimmed, ">") {
@@ -202,7 +205,13 @@ func targetBranchCandidate(line string) bool {
 	if first != "target" && first != "base" {
 		return false
 	}
-	return second == "branch:" || strings.HasPrefix(second, "branch:")
+	if second == "branch:" || strings.HasPrefix(second, "branch:") {
+		return true
+	}
+	// A colon separated by whitespace ("Target branch : name") still
+	// presents the label, so the line is a candidate and the strict
+	// pattern rejects it as malformed instead of ignoring it.
+	return second == "branch" && len(fields) > 2 && strings.HasPrefix(fields[2], ":")
 }
 
 var targetBranchBulletPattern = regexp.MustCompile(`^(?:[-*+]|\d+[.)])?\s*`)

@@ -118,6 +118,12 @@ type WorkerResult struct {
 	// record and holds the issue with a bounded backoff.
 	RefinementCheckoutFailed bool
 
+	// RefinementCheckoutOutcome is the refinement scratch checkout
+	// result ("ready" or "empty" when a checkout ran and succeeded);
+	// empty on every other path. A successful outcome clears the
+	// issue's checkout backoff when its exit is handled.
+	RefinementCheckoutOutcome string
+
 	// Error is the cause of an abnormal exit. Nil for normal exits and
 	// for a cancellation that interrupted no failing operation.
 	Error error
@@ -890,6 +896,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	targetDeclared := false
 	targetEnforced := false
 	targetConfigured := configuredBaseBranch(cfg)
+	refinementCheckoutOutcome := ""
 	var targetErr error
 	if deps.TargetBranchResolved {
 		targetBranch = deps.TargetBranch
@@ -938,6 +945,9 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		}
 		if result.TargetBranch == "" {
 			result.TargetBranch = targetBranch
+		}
+		if result.RefinementCheckoutOutcome == "" {
+			result.RefinementCheckoutOutcome = refinementCheckoutOutcome
 		}
 		result.SessionID = acceptedSessionID
 		if !sessionStarted {
@@ -1161,6 +1171,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		workspace.CleanupStatusFile(ensureResult.Path, logger)
 		if scratchPath != "" {
 			o := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, deps.RuleName, ensureResult.Path, logger, deps.RefineCheckout, targetBranch)
+			refinementCheckoutOutcome = o
 			logger.Info("refinement checkout", slog.String("result", o), slog.String("workspace", ensureResult.Path))
 			// With the setting on and a branch declared, a failed
 			// checkout may have left the clone's default branch in
@@ -1200,10 +1211,13 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			Logger:        logger,
 			SSHHost:       deps.SSHHost,
 			RuleName:      deps.RuleName,
-			// The workspace record is written and enforced only
-			// while the setting is on; with it off, preparation
-			// behaves exactly as it did before the setting existed.
-			TargetBranch:         targetBranchOrEmpty(targetBranch, targetEnforced),
+			// Hooks always receive the resolved branch. Only the
+			// workspace record write and check are gated on the
+			// setting, so with it off preparation behaves exactly
+			// as it did before the setting existed apart from the
+			// exported value.
+			TargetBranch:         targetBranch,
+			EnforceTargetBranch:  targetEnforced,
 			ConfiguredBaseBranch: targetConfigured,
 			PreRunFunc: func(wsPath string) {
 				workspace.CleanupStatusFile(wsPath, logger)

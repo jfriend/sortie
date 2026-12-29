@@ -1113,6 +1113,51 @@ func TestStartReactionTriage_ResolvesTargetBranchFromIssue(t *testing.T) {
 	}
 }
 
+// TestStartReactionTriage_InvalidDeclarationHolds verifies an invalid
+// target-branch declaration never runs the triage command with the
+// configured branch substituted: the run completes as a
+// dispatch-agent fallback so the continuation's worker hold applies
+// and the reaction is not lost.
+func TestStartReactionTriage_InvalidDeclarationHolds(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("the env capture script is unix-only")
+	}
+	identifier := "ISS-INVALID"
+	root := mustTriageWorkspace(t, identifier)
+	captured := filepath.Join(t.TempDir(), "branch.txt")
+	script := fmt.Sprintf("printf '%%s' \"$SORTIE_TARGET_BRANCH\" > %s\n%s", captured, triageVerdictScript("handled"))
+	cfg := config.ReactionTriageConfig{Script: writeHookScript(t, script), TimeoutMS: 5000}
+	tracker := &runTracker{mockTrackerAdapter: &mockTrackerAdapter{}, issues: map[string]domain.Issue{
+		"ISS-INVALID-ID": {ID: "ISS-INVALID-ID", Identifier: identifier, Description: "body\nTarget branch: epic/x;rm\n"},
+	}}
+	gate := config.DefaultReadinessGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+
+	state := NewState(1000, 5, 0, nil, AgentTotals{})
+	req := ReactionTriageRequest{
+		Kind:          "ci",
+		WorkspaceRoot: root,
+		IssueID:       "ISS-INVALID-ID",
+		Identifier:    identifier,
+		Fingerprint:   "fp-invalid",
+	}
+	run := startReactionTriage(state, context.Background(), cfg, req, discardLogger(), tracker, gate)
+	if run == nil {
+		t.Fatal("startReactionTriage() = nil, want a started run")
+	}
+	waittest.Receive(t, run.Done, "triage run to finish")
+
+	if _, err := os.Stat(captured); !os.IsNotExist(err) {
+		t.Errorf("triage script ran with an invalid declaration (stat err %v), want no command run", err)
+	}
+	outcome := run.Outcome
+	if outcome == nil || outcome.Disposition != TriageDispatchAgent || outcome.Fallback != "target_branch_held" {
+		t.Fatalf("outcome = %+v, want a dispatch-agent fallback named target_branch_held", outcome)
+	}
+}
+
 // lockedWriter serializes writes from concurrent goroutines onto a
 // shared buffer, needed because the completion record is written from
 // the runner goroutine while the test goroutine may read the buffer.

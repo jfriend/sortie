@@ -101,10 +101,17 @@ type PrepareParams struct {
 	// non-empty, hooks receive SORTIE_RULE_NAME in their environment.
 	RuleName string
 
-	// TargetBranch is the dispatch's resolved target branch, exported
-	// to hooks as SORTIE_TARGET_BRANCH and recorded in the workspace.
-	// Empty leaves recorded-target enforcement off (legacy callers).
+	// TargetBranch is the dispatch's resolved target branch, always
+	// exported to hooks as SORTIE_TARGET_BRANCH, whether or not
+	// enforcement is on. Empty leaves the variable empty.
 	TargetBranch string
+
+	// EnforceTargetBranch gates the workspace target record: only
+	// when true is the record written (when absent) and an existing
+	// mismatching record refused. When false, preparation behaves
+	// exactly as it did before target recording existed, apart from
+	// the exported hook value.
+	EnforceTargetBranch bool
 
 	// ConfiguredBaseBranch is the configured fallback target. An
 	// existing workspace with no target record is accepted only when
@@ -168,8 +175,10 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 
 	env := HookEnv(params.IssueID, params.Identifier, wsResult.Path, params.Attempt, params.SSHHost, params.RuleName, params.TargetBranch)
 
-	if err := checkTargetBranchRecord(wsResult, params.TargetBranch, params.ConfiguredBaseBranch); err != nil {
-		return PrepareResult{}, err
+	if params.EnforceTargetBranch {
+		if err := checkTargetBranchRecord(wsResult, params.TargetBranch, params.ConfiguredBaseBranch); err != nil {
+			return PrepareResult{}, err
+		}
 	}
 
 	runAfterCreate := params.AfterCreate != "" && shouldRunAfterCreate(wsResult)
@@ -226,7 +235,7 @@ func Prepare(ctx context.Context, params PrepareParams) (PrepareResult, error) {
 		}
 	}
 
-	if params.TargetBranch != "" && !targetBranchRecordExists(wsResult.Path) &&
+	if params.EnforceTargetBranch && params.TargetBranch != "" && !targetBranchRecordExists(wsResult.Path) &&
 		(params.AfterCreate != "" || params.BeforeRun != "" || populationValid(wsResult.Path)) {
 		if recErr := writeTargetBranchRecord(wsResult.Path, params.TargetBranch); recErr != nil {
 			// Without the record, a later attempt cannot tell which

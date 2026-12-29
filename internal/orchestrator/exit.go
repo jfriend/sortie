@@ -157,6 +157,10 @@ type HandleWorkerExitParams struct {
 	// per issue and error kind until it changes. Nil logs nothing.
 	OnTargetBranchHold func(issue domain.Issue, kind string)
 
+	// OnRefinementCheckoutOK clears an issue's checkout backoff
+	// after a refinement checkout succeeded. Nil clears nothing.
+	OnRefinementCheckoutOK func(issueID string)
+
 	// Router selects the destinations of the session events the exit
 	// publishes. Nil routes nothing.
 	Router *route.Router
@@ -314,6 +318,15 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 			params.OnRefinementHold(ctx, entry)
 		}
 		return ""
+	}
+
+	// A refinement checkout that succeeded clears the issue's
+	// checkout backoff. Clearing at dispatch time would reset the
+	// backoff before the checkout runs, so repeated failures would
+	// never grow it.
+	if (workerResult.RefinementCheckoutOutcome == "ready" || workerResult.RefinementCheckoutOutcome == "empty") &&
+		params.OnRefinementCheckoutOK != nil {
+		params.OnRefinementCheckoutOK(workerResult.IssueID)
 	}
 
 	// Prefer workerResult.SessionID (authoritative from the adapter) over

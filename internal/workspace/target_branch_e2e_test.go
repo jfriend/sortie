@@ -133,7 +133,7 @@ func TestExampleHooksHonourTheTargetBranch(t *testing.T) {
 	params := PrepareParams{
 		Root: root, Identifier: "TB-1", IssueID: "id-tb-1", Attempt: 1,
 		AfterCreate: afterCreate, BeforeRun: beforeRun, HookTimeoutMS: 60000,
-		TargetBranch: "epic/TB-1", ConfiguredBaseBranch: "main",
+		TargetBranch: "epic/TB-1", EnforceTargetBranch: true, ConfiguredBaseBranch: "main",
 	}
 	var hookLogs bytes.Buffer
 	params.Logger = slog.New(slog.NewTextHandler(&hookLogs, nil))
@@ -187,5 +187,37 @@ func TestExampleHooksHonourTheTargetBranch(t *testing.T) {
 	})
 	if err == nil {
 		t.Error("PopulateRefineScratch with a missing target branch error = nil, want the hook to fail")
+	}
+}
+
+// TestExampleHooksRunWithSettingOffEnv runs the shipped sample hooks
+// with the value the worker exports while the setting is off (the
+// configured branch), proving the updated hooks are safe by default.
+func TestExampleHooksRunWithSettingOffEnv(t *testing.T) {
+	bare, _ := targetBranchBareRepo(t)
+	mainTip := targetBranchGit(t, bare, "rev-parse", "main")
+	ws := t.TempDir()
+	env := append(os.Environ(),
+		"SORTIE_REPO_URL="+bare,
+		"SORTIE_TARGET_BRANCH=main",
+		"SORTIE_REFINE=",
+		"SORTIE_ISSUE_IDENTIFIER=TB-1",
+	)
+	run := func(script string) {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Dir = ws
+		cmd.Env = env
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("hook failed: %v\n%s\nscript:\n%s", err, output, script)
+		}
+	}
+	run(targetBranchExampleHook(t, "after_create"))
+	run(targetBranchExampleHook(t, "before_run"))
+	if branch := targetBranchGit(t, ws, "branch", "--show-current"); branch != "sortie/TB-1" {
+		t.Errorf("current branch = %q, want sortie/TB-1 cut from the configured branch", branch)
+	}
+	if head := targetBranchGit(t, ws, "rev-parse", "HEAD"); head != mainTip {
+		t.Errorf("HEAD = %s, want main tip %s", head, mainTip)
 	}
 }

@@ -168,3 +168,26 @@ func TestEffectiveTargetBranch(t *testing.T) {
 		t.Errorf("kind = %q, want invalid", kind)
 	}
 }
+
+// TestParseTargetBranchSpaceBeforeColonAndCommentMarkerInFence covers
+// two fail-closed edges: a space before the colon is malformed, and an
+// unterminated HTML comment inside a fence does not hide a later real
+// declaration.
+func TestParseTargetBranchSpaceBeforeColonAndCommentMarkerInFence(t *testing.T) {
+	t.Parallel()
+	for _, desc := range []string{
+		"Target branch : epic/x\n",
+		"Target branch\t: epic/x\n",
+		"body\n\nBase branch : epic/x\n",
+	} {
+		if _, _, err := ParseTargetBranch(desc, "PROJ-1"); !errors.Is(err, ErrTargetBranchInvalid) {
+			t.Errorf("ParseTargetBranch(%q) err = %v, want ErrTargetBranchInvalid", desc, err)
+		}
+	}
+
+	desc := "```text\n<!--\n```\nTarget branch: epic/REAL-1\n"
+	got, ok, err := ParseTargetBranch(desc, "PROJ-1")
+	if err != nil || !ok || got != "epic/REAL-1" {
+		t.Errorf("comment marker inside fence hid a later declaration: got (%q, %v, %v), want (epic/REAL-1, true, nil)", got, ok, err)
+	}
+}

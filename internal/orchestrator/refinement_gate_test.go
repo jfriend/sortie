@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -945,6 +946,7 @@ func TestTargetBranchRecordIgnoredWhenSettingOff(t *testing.T) {
 		AfterCreate:          "mkdir -p src && echo x > src/file.go",
 		HookTimeoutMS:        5000,
 		TargetBranch:         "epic/OLD",
+		EnforceTargetBranch:  true,
 		ConfiguredBaseBranch: "main",
 	})
 	if err != nil {
@@ -981,6 +983,7 @@ func TestTargetBranchRecordOnOffOnStaleRecordBlocksWrongBranch(t *testing.T) {
 		AfterCreate:          "mkdir -p src && echo x > src/file.go",
 		HookTimeoutMS:        5000,
 		TargetBranch:         "epic/OLD",
+		EnforceTargetBranch:  true,
 		ConfiguredBaseBranch: "main",
 	})
 	if err != nil {
@@ -1079,6 +1082,131 @@ func TestTargetBranchDeclaredCheckoutFailureHoldsWithoutSession(t *testing.T) {
 	}
 	if len(data) != 1 {
 		t.Errorf("clone attempts = %d, want 1 (no re-clone on the held tick)", len(data))
+	}
+}
+
+// TestTargetBranchDeclaredCheckoutFailureBackoffGrows verifies the
+// checkout backoff grows across repeated failures (it is cleared only
+// after a successful checkout, not when a dispatch is planned) and
+// clears once a checkout succeeds.
+func TestTargetBranchDeclaredCheckoutFailureBackoffGrows(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hooks use a POSIX shell")
+	}
+	t.Parallel()
+
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+	gate.RefineCheckout = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady, readiness.VerdictNotReady, readiness.VerdictNotReady, readiness.VerdictReady}})
+	env.issue.Description = originalBody + "\n\nTarget branch: epic/DSH-1\n"
+	counter := filepath.Join(t.TempDir(), "clone-attempts")
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	wm.mu.Lock()
+	wm.config.Hooks.TimeoutMS = 5000
+	wm.config.Hooks.AfterCreate = "printf x >> " + counter + " && exit 1"
+	wm.mu.Unlock()
+
+	env.tick(t)
+	env.finish(t)
+	first := env.o.refineCheckoutHoldUntil[env.issue.ID]
+	if d := time.Until(first); d < 9*time.Second {
+		t.Fatalf("first hold = %s away, want roughly the 10s base backoff", d)
+	}
+
+	// Expire the hold and fail the checkout again: the backoff must
+	// have grown, not restarted at the base delay.
+	env.o.refineCheckoutHoldUntil[env.issue.ID] = time.Now().Add(-time.Second)
+	env.tick(t)
+	env.finish(t)
+	second := env.o.refineCheckoutHoldUntil[env.issue.ID]
+	if d := time.Until(second); d < 15*time.Second {
+		t.Fatalf("second hold = %s away, want a grown backoff (roughly 20s)", d)
+	}
+
+	// A successful checkout clears the backoff.
+	wm.mu.Lock()
+	wm.config.Hooks.AfterCreate = "printf x >> " + counter + " && echo ok > f.txt"
+	wm.mu.Unlock()
+	env.o.refineCheckoutHoldUntil[env.issue.ID] = time.Now().Add(-time.Second)
+	env.tick(t)
+	env.finish(t)
+	if len(env.o.refineCheckoutHoldUntil) != 0 || len(env.o.refineCheckoutHoldCount) != 0 {
+		t.Fatalf("holds after a successful checkout = %v/%v, want cleared",
+			env.o.refineCheckoutHoldUntil, env.o.refineCheckoutHoldCount)
+	}
+}
+
+// TestRefineCheckoutBackoffClearedWhenDeclarationChanges verifies an
+// edited declaration is tried on the next poll instead of waiting out
+// the backoff held for the previous declaration.
+func TestRefineCheckoutBackoffClearedWhenDeclarationChanges(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hooks use a POSIX shell")
+	}
+	t.Parallel()
+
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+	gate.RefineCheckout = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady, readiness.VerdictNotReady, readiness.VerdictReady}})
+	env.issue.Description = originalBody + "\n\nTarget branch: epic/DSH-1\n"
+	counter := filepath.Join(t.TempDir(), "clone-attempts")
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	wm.mu.Lock()
+	wm.config.Hooks.TimeoutMS = 5000
+	wm.config.Hooks.AfterCreate = "printf x >> " + counter + " && exit 1"
+	wm.mu.Unlock()
+
+	env.tick(t)
+	env.finish(t)
+
+	env.issue.Description = originalBody + "\n\nTarget branch: epic/OTHER-1\n"
+	env.tick(t)
+	if entry := env.running(); entry == nil {
+		t.Fatal("running = nil, want the edited declaration tried on the next poll despite the backoff")
+	}
+	env.finish(t)
+	data, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 2 {
+		t.Errorf("clone attempts = %d, want 2 (the edited declaration re-ran the checkout)", len(data))
+	}
+}
+
+// TestHoldRefinementCheckoutRestoresLaterStageRecord verifies the
+// pre-dispatch snapshot restored after a declared-branch checkout
+// failure includes a later stage's completed prior stages.
+func TestHoldRefinementCheckoutRestoresLaterStageRecord(t *testing.T) {
+	t.Parallel()
+	env := newGateEnv(t, armedGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictReady}})
+	ctx := context.Background()
+	started := storage.RefinementRecord{
+		IssueID: env.issue.ID, Status: storage.RefinementStarted, CurrentStage: "stage2",
+		CompletedStages: []storage.CompletedStage{{Name: "stage1", Kind: config.StageKindSpecRefine, Verdict: "refined"}},
+	}
+	if err := env.store.PutRefinement(ctx, started); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := storage.RefinementRecord{
+		IssueID: env.issue.ID, Status: storage.RefinementInProgress, CurrentStage: "stage2",
+		CompletedStages: []storage.CompletedStage{{Name: "stage1", Kind: config.StageKindSpecRefine, Verdict: "refined"}},
+		Spec:            "the spec so far",
+	}
+	entry := &RunningEntry{Issue: *env.issue, RefinementSnapshot: &snapshot, RefinementSnapshotFound: true}
+	env.o.holdRefinementCheckout(ctx, entry)
+
+	rec, ok := env.record()
+	if !ok {
+		t.Fatal("record missing after restore")
+	}
+	if rec.Status != snapshot.Status || rec.CurrentStage != snapshot.CurrentStage || rec.Spec != snapshot.Spec ||
+		len(rec.CompletedStages) != 1 || rec.CompletedStages[0].Name != "stage1" {
+		t.Fatalf("restored record = %+v, want the later-stage snapshot %+v", rec, snapshot)
 	}
 }
 

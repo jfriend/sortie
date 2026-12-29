@@ -321,10 +321,12 @@ type Orchestrator struct {
 	targetBranchHoldLogged map[string]string
 	// refineCheckoutHoldUntil holds an issue out of planning until
 	// the deadline after a declared-branch refinement checkout
-	// failure; refineCheckoutHoldCount is the backoff step per issue.
-	// The event loop owns both.
+	// failure; refineCheckoutHoldCount is the backoff step per issue,
+	// and refineCheckoutHoldFP is the declaration fingerprint the
+	// backoff was taken for. The event loop owns all three.
 	refineCheckoutHoldUntil map[string]time.Time
 	refineCheckoutHoldCount map[string]int
+	refineCheckoutHoldFP    map[string]string
 	// OnStageResult, when set, receives one typed result per completed
 	// readiness stage. It is the seam stage telemetry exports through;
 	// nil reports nothing.
@@ -820,6 +822,7 @@ func (o *Orchestrator) handleWorkerExit(ctx context.Context, workerExit WorkerRe
 			Metrics:                o.metrics,
 			OnRefinement:           func(done refinementExit) { o.finishRefinement(ctx, done) },
 			OnRefinementHold:       o.holdRefinementCheckout,
+			OnRefinementCheckoutOK: o.clearRefineCheckoutHold,
 			OnTargetBranchHold: func(issue domain.Issue, kind string) {
 				o.logTargetBranchHold(logging.WithIssue(o.logger, issue.ID, issue.Identifier), issue, kind)
 			},
@@ -1408,6 +1411,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	issues = o.issues.FilterIssues(issues)
 	sorted := SortForDispatch(issues)
 	o.once.setCandidates(sorted)
+	o.pruneRefineCheckoutHolds(sorted)
 	input := o.once.dispatchInput(sorted)
 
 	o.rebuildBudgetExhausted(ctx, cfg, sorted)
@@ -3099,6 +3103,7 @@ func (o *Orchestrator) drainRunningWorkers() {
 				Metrics:                o.metrics,
 				OnRefinement:           func(done refinementExit) { o.finishRefinement(drainCtx, done) },
 				OnRefinementHold:       o.holdRefinementCheckout,
+				OnRefinementCheckoutOK: o.clearRefineCheckoutHold,
 				OnTargetBranchHold: func(issue domain.Issue, kind string) {
 					o.logTargetBranchHold(logging.WithIssue(o.logger, issue.ID, issue.Identifier), issue, kind)
 				},

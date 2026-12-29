@@ -22,7 +22,7 @@ workspace:
 hooks:
   after_create: |
     git clone --depth 1 "$SORTIE_REPO_URL" .
-    git fetch origin "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
+    git fetch origin --depth=1 "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
     if [ "${SORTIE_REFINE:-}" = "1" ]; then git checkout --detach "origin/${SORTIE_TARGET_BRANCH}" || exit 1; fi
     go mod download
   before_run: |

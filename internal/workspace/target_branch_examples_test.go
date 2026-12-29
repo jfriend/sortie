@@ -27,6 +27,7 @@ func TestExampleHooksFetchOnlyTargetAndWorkBranch(t *testing.T) {
 	paths = append(paths, filepath.Join("..", "..", "docs", "workflow-reference.md"))
 
 	targetFetch := `git fetch origin "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1`
+	shallowTargetFetch := `git fetch origin --depth=1 "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1`
 	workFetch := `git fetch origin "+refs/heads/sortie/${SORTIE_ISSUE_IDENTIFIER}:refs/remotes/origin/sortie/${SORTIE_ISSUE_IDENTIFIER}" || true`
 
 	checked := 0
@@ -50,6 +51,9 @@ func TestExampleHooksFetchOnlyTargetAndWorkBranch(t *testing.T) {
 		checked++
 		if !strings.Contains(text, targetFetch) {
 			t.Errorf("%s does not fetch only the target branch with a fatal missing-target failure", path)
+		}
+		if !strings.Contains(text, shallowTargetFetch) {
+			t.Errorf("%s does not keep the initial (after_create) target fetch shallow", path)
 		}
 		if !strings.Contains(text, workFetch) {
 			t.Errorf("%s does not fetch only the work branch for retry reuse", path)
