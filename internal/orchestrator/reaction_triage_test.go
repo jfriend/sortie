@@ -1044,7 +1044,7 @@ func TestStartReactionTriage_UnconsumedRun_StillLogsCompletion(t *testing.T) {
 	}
 	req.WorkspaceRoot = root
 
-	run := startReactionTriage(state, context.Background(), probeTriageConfig(t), req, logger)
+	run := startReactionTriage(state, context.Background(), probeTriageConfig(t), req, logger, nil, config.ReadinessGate{})
 	if run == nil {
 		t.Fatal("startReactionTriage() = nil, want a started run")
 	}
@@ -1059,6 +1059,102 @@ func TestStartReactionTriage_UnconsumedRun_StillLogsCompletion(t *testing.T) {
 	}
 	if !strings.Contains(output, "fp-unconsumed") {
 		t.Errorf("log output missing the run's fingerprint; got:\n%s", output)
+	}
+}
+
+// TestStartReactionTriage_ResolvesTargetBranchFromIssue verifies the
+// triage command sees the branch resolved from the tracker issue, not
+// the agent-writable workspace record.
+func TestStartReactionTriage_ResolvesTargetBranchFromIssue(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("the env capture script is unix-only")
+	}
+	identifier := "ISS-TARGET"
+	root := mustTriageWorkspace(t, identifier)
+	sortieDir := filepath.Join(root, identifier, ".sortie")
+	if err := os.MkdirAll(sortieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sortieDir, "target-branch"), []byte("evil/x;rm\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	captured := filepath.Join(t.TempDir(), "branch.txt")
+	script := fmt.Sprintf("printf '%%s' \"$SORTIE_TARGET_BRANCH\" > %s\n%s", captured, triageVerdictScript("handled"))
+	cfg := config.ReactionTriageConfig{Script: writeHookScript(t, script), TimeoutMS: 5000}
+	tracker := &runTracker{mockTrackerAdapter: &mockTrackerAdapter{}, issues: map[string]domain.Issue{
+		"ISS-TARGET-ID": {ID: "ISS-TARGET-ID", Identifier: identifier, Description: "body\nTarget branch: epic/TRI-1\n"},
+	}}
+	gate := config.DefaultReadinessGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+
+	state := NewState(1000, 5, 0, nil, AgentTotals{})
+	req := ReactionTriageRequest{
+		Kind:          "ci",
+		WorkspaceRoot: root,
+		IssueID:       "ISS-TARGET-ID",
+		Identifier:    identifier,
+		Fingerprint:   "fp-target",
+	}
+	run := startReactionTriage(state, context.Background(), cfg, req, discardLogger(), tracker, gate)
+	if run == nil {
+		t.Fatal("startReactionTriage() = nil, want a started run")
+	}
+	waittest.Receive(t, run.Done, "triage run to finish")
+
+	data, err := os.ReadFile(captured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "epic/TRI-1" {
+		t.Errorf("SORTIE_TARGET_BRANCH = %q, want the resolved declaration %q", data, "epic/TRI-1")
+	}
+}
+
+// TestStartReactionTriage_InvalidDeclarationHolds verifies an invalid
+// target-branch declaration never runs the triage command with the
+// configured branch substituted: the run completes as a
+// dispatch-agent fallback so the continuation's worker hold applies
+// and the reaction is not lost.
+func TestStartReactionTriage_InvalidDeclarationHolds(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("the env capture script is unix-only")
+	}
+	identifier := "ISS-INVALID"
+	root := mustTriageWorkspace(t, identifier)
+	captured := filepath.Join(t.TempDir(), "branch.txt")
+	script := fmt.Sprintf("printf '%%s' \"$SORTIE_TARGET_BRANCH\" > %s\n%s", captured, triageVerdictScript("handled"))
+	cfg := config.ReactionTriageConfig{Script: writeHookScript(t, script), TimeoutMS: 5000}
+	tracker := &runTracker{mockTrackerAdapter: &mockTrackerAdapter{}, issues: map[string]domain.Issue{
+		"ISS-INVALID-ID": {ID: "ISS-INVALID-ID", Identifier: identifier, Description: "body\nTarget branch: epic/x;rm\n"},
+	}}
+	gate := config.DefaultReadinessGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+
+	state := NewState(1000, 5, 0, nil, AgentTotals{})
+	req := ReactionTriageRequest{
+		Kind:          "ci",
+		WorkspaceRoot: root,
+		IssueID:       "ISS-INVALID-ID",
+		Identifier:    identifier,
+		Fingerprint:   "fp-invalid",
+	}
+	run := startReactionTriage(state, context.Background(), cfg, req, discardLogger(), tracker, gate)
+	if run == nil {
+		t.Fatal("startReactionTriage() = nil, want a started run")
+	}
+	waittest.Receive(t, run.Done, "triage run to finish")
+
+	if _, err := os.Stat(captured); !os.IsNotExist(err) {
+		t.Errorf("triage script ran with an invalid declaration (stat err %v), want no command run", err)
+	}
+	outcome := run.Outcome
+	if outcome == nil || outcome.Disposition != TriageDispatchAgent || outcome.Fallback != "target_branch_held" {
+		t.Fatalf("outcome = %+v, want a dispatch-agent fallback named target_branch_held", outcome)
 	}
 }
 

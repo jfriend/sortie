@@ -315,6 +315,18 @@ type Orchestrator struct {
 	// or an error. The event loop owns both.
 	readinessPosted *readinessCache
 	readinessScorer readiness.Scorer
+	// targetBranchHoldLogged fingerprints the last logged target-branch
+	// hold per issue, so an unchanged held declaration logs once per
+	// poll run instead of on every poll. The event loop owns it.
+	targetBranchHoldLogged map[string]string
+	// refineCheckoutHoldUntil holds an issue out of planning until
+	// the deadline after a declared-branch refinement checkout
+	// failure; refineCheckoutHoldCount is the backoff step per issue,
+	// and refineCheckoutHoldFP is the declaration fingerprint the
+	// backoff was taken for. The event loop owns all three.
+	refineCheckoutHoldUntil map[string]time.Time
+	refineCheckoutHoldCount map[string]int
+	refineCheckoutHoldFP    map[string]string
 	// OnStageResult, when set, receives one typed result per completed
 	// readiness stage. It is the seam stage telemetry exports through;
 	// nil reports nothing.
@@ -786,29 +798,34 @@ func (o *Orchestrator) handleWorkerExit(ctx context.Context, workerExit WorkerRe
 	o.updateRouter(cfg)
 	for _, result := range exits {
 		outcome := HandleWorkerExit(o.state, result, HandleWorkerExitParams{
-			Rates:                             rates,
-			AgentProvider:                     cfg.Agent.Provider,
-			AgentBillingMode:                  cfg.Agent.BillingMode,
-			ConfiguredAgentKind:               cfg.Agent.Kind,
-			Store:                             o.store,
-			RunEventRetry:                     o.runEventRetry,
-			MaxRetryBackoffMS:                 cfg.Agent.MaxRetryBackoffMS,
-			ReleaseHeld:                       o.once != nil,
-			MaxConsecutiveAbsences:            cfg.Agent.MaxConsecutiveAbsences,
-			HandoffParkingLabel:               o.handoffParkingLabel,
-			OnRetryFire:                       o.onRetryFire,
-			Ctx:                               ctx,
-			Logger:                            o.logger,
-			BeforeRemoveHook:                  cfg.Hooks.BeforeRemove,
-			HookTimeoutMS:                     cfg.Hooks.TimeoutMS,
-			TrackerAdapter:                    o.trackerAdapter,
-			HandoffState:                      cfg.Tracker.HandoffState,
-			NoChangeState:                     cfg.Tracker.NoChangeState,
-			Dispatch:                          cfg.Dispatch,
-			ActiveStates:                      cfg.Tracker.ActiveStates,
-			TerminalStates:                    cfg.Tracker.TerminalStates,
-			Metrics:                           o.metrics,
-			OnRefinement:                      func(done refinementExit) { o.finishRefinement(ctx, done) },
+			Rates:                  rates,
+			AgentProvider:          cfg.Agent.Provider,
+			AgentBillingMode:       cfg.Agent.BillingMode,
+			ConfiguredAgentKind:    cfg.Agent.Kind,
+			Store:                  o.store,
+			RunEventRetry:          o.runEventRetry,
+			MaxRetryBackoffMS:      cfg.Agent.MaxRetryBackoffMS,
+			ReleaseHeld:            o.once != nil,
+			MaxConsecutiveAbsences: cfg.Agent.MaxConsecutiveAbsences,
+			HandoffParkingLabel:    o.handoffParkingLabel,
+			OnRetryFire:            o.onRetryFire,
+			Ctx:                    ctx,
+			Logger:                 o.logger,
+			BeforeRemoveHook:       cfg.Hooks.BeforeRemove,
+			HookTimeoutMS:          cfg.Hooks.TimeoutMS,
+			TrackerAdapter:         o.trackerAdapter,
+			HandoffState:           cfg.Tracker.HandoffState,
+			NoChangeState:          cfg.Tracker.NoChangeState,
+			Dispatch:               cfg.Dispatch,
+			ActiveStates:           cfg.Tracker.ActiveStates,
+			TerminalStates:         cfg.Tracker.TerminalStates,
+			Metrics:                o.metrics,
+			OnRefinement:           func(done refinementExit) { o.finishRefinement(ctx, done) },
+			OnRefinementHold:       o.holdRefinementCheckout,
+			OnRefinementCheckoutOK: o.clearRefineCheckoutHold,
+			OnTargetBranchHold: func(issue domain.Issue, kind string) {
+				o.logTargetBranchHold(logging.WithIssue(o.logger, issue.ID, issue.Identifier), issue, kind)
+			},
 			HostPool:                          o.hostPool,
 			HostPools:                         o.pools,
 			Router:                            o.router,
@@ -1290,6 +1307,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	// dispatch is skipped.
 	ReconcileRunningIssues(o.state, ReconcileParams{
 		TrackerAdapter:                    o.trackerAdapter,
+		ReadinessGate:                     cfg.Readiness.Gate,
 		Router:                            o.router,
 		ActiveStates:                      cfg.Tracker.ActiveStates,
 		TerminalStates:                    cfg.Tracker.TerminalStates,
@@ -1393,6 +1411,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	issues = o.issues.FilterIssues(issues)
 	sorted := SortForDispatch(issues)
 	o.once.setCandidates(sorted)
+	o.pruneRefineCheckoutHolds(sorted)
 	input := o.once.dispatchInput(sorted)
 
 	o.rebuildBudgetExhausted(ctx, cfg, sorted)
@@ -1670,6 +1689,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 				attemptSettings = plan.Settings
 			}
 		}
+		dispatchCtx = withTargetBranchPlan(dispatchCtx, plan.TargetBranchPlan)
 		DispatchIssue(dispatchCtx, o.state, issue, nil, host, o.makeWorkerFn(resumeSessionID, host, resolution.RuleName, resolution.AgentKind, resolution.TemplateID, "", adapter, attemptSettings))
 		o.once.drop(issue.ID)
 		if entry := o.state.Running[issue.ID]; entry != nil {
@@ -1682,6 +1702,9 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 			} else {
 				entry.Provider, entry.BillingMode = inheritConfiguredTelemetry(resolution.AgentKind, cfg.Agent.Kind, cfg.Agent.Provider, cfg.Agent.BillingMode)
 			}
+			entry.TargetBranch = plan.TargetBranchPlan.Branch
+			entry.RefinementSnapshot = plan.RefinementSnapshot
+			entry.RefinementSnapshotFound = plan.RefinementSnapshotFound
 			entry.ContinuationContext = seed
 			entry.WorkflowFile = o.workflowFile()
 			entry.AgentKind = resolution.AgentKind
@@ -1883,6 +1906,11 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKin
 			refineCheckout = ov.Checkout
 		}
 
+		// The target-branch resolution frozen at planning time rides
+		// the dispatch context into the worker, so execution uses the
+		// same branch planning saw.
+		tbPlan, tbResolved := targetBranchPlanFrom(ctx)
+
 		deps := WorkerDeps{
 			TrackerAdapter:         o.trackerAdapter,
 			Router:                 o.router,
@@ -1897,6 +1925,12 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKin
 			SpecAppend:             spec,
 			TemplateID:             templateID,
 			AgentKind:              agentKind,
+			TargetBranch:           tbPlan.Branch,
+			TargetBranchResolved:   tbResolved,
+			TargetBranchDeclared:   tbPlan.Declared,
+			TargetBranchEnforced:   tbPlan.Enforced,
+			TargetBranchConfigured: tbPlan.Configured,
+			TargetBranchHoldKind:   domain.TargetBranchErrorKind(tbPlan.Err),
 			UsageArrival:           attemptSettings.UsageArrival,
 			AgentSettings:          attemptSettings.Settings,
 			UsageLimitNotified:     usageLimitNotifiedFrom(ctx),
@@ -3047,27 +3081,32 @@ func (o *Orchestrator) drainRunningWorkers() {
 			rates := o.workflowManager.Rates()
 			o.updateRouter(cfg)
 			outcome := HandleWorkerExit(o.state, workerExit, HandleWorkerExitParams{
-				Rates:                             rates,
-				AgentProvider:                     cfg.Agent.Provider,
-				AgentBillingMode:                  cfg.Agent.BillingMode,
-				ConfiguredAgentKind:               cfg.Agent.Kind,
-				Store:                             o.store,
-				MaxRetryBackoffMS:                 cfg.Agent.MaxRetryBackoffMS,
-				ReleaseHeld:                       o.once != nil,
-				MaxConsecutiveAbsences:            cfg.Agent.MaxConsecutiveAbsences,
-				OnRetryFire:                       func(string) {}, // no-op: prevent retry fire events from reaching the event loop during drain
-				Ctx:                               drainCtx,
-				Logger:                            o.logger,
-				BeforeRemoveHook:                  cfg.Hooks.BeforeRemove,
-				HookTimeoutMS:                     cfg.Hooks.TimeoutMS,
-				TrackerAdapter:                    o.trackerAdapter,
-				HandoffState:                      cfg.Tracker.HandoffState,
-				NoChangeState:                     cfg.Tracker.NoChangeState,
-				Dispatch:                          cfg.Dispatch,
-				ActiveStates:                      cfg.Tracker.ActiveStates,
-				TerminalStates:                    cfg.Tracker.TerminalStates,
-				Metrics:                           o.metrics,
-				OnRefinement:                      func(done refinementExit) { o.finishRefinement(drainCtx, done) },
+				Rates:                  rates,
+				AgentProvider:          cfg.Agent.Provider,
+				AgentBillingMode:       cfg.Agent.BillingMode,
+				ConfiguredAgentKind:    cfg.Agent.Kind,
+				Store:                  o.store,
+				MaxRetryBackoffMS:      cfg.Agent.MaxRetryBackoffMS,
+				ReleaseHeld:            o.once != nil,
+				MaxConsecutiveAbsences: cfg.Agent.MaxConsecutiveAbsences,
+				OnRetryFire:            func(string) {}, // no-op: prevent retry fire events from reaching the event loop during drain
+				Ctx:                    drainCtx,
+				Logger:                 o.logger,
+				BeforeRemoveHook:       cfg.Hooks.BeforeRemove,
+				HookTimeoutMS:          cfg.Hooks.TimeoutMS,
+				TrackerAdapter:         o.trackerAdapter,
+				HandoffState:           cfg.Tracker.HandoffState,
+				NoChangeState:          cfg.Tracker.NoChangeState,
+				Dispatch:               cfg.Dispatch,
+				ActiveStates:           cfg.Tracker.ActiveStates,
+				TerminalStates:         cfg.Tracker.TerminalStates,
+				Metrics:                o.metrics,
+				OnRefinement:           func(done refinementExit) { o.finishRefinement(drainCtx, done) },
+				OnRefinementHold:       o.holdRefinementCheckout,
+				OnRefinementCheckoutOK: o.clearRefineCheckoutHold,
+				OnTargetBranchHold: func(issue domain.Issue, kind string) {
+					o.logTargetBranchHold(logging.WithIssue(o.logger, issue.ID, issue.Identifier), issue, kind)
+				},
 				HostPool:                          o.hostPool,
 				HostPools:                         o.pools,
 				Router:                            o.router,

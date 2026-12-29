@@ -7,6 +7,7 @@ Inputs to prompt rendering:
 - `workflow.prompt_template`
 - normalized `issue` object
 - optional `attempt` integer (retry/continuation metadata)
+- `base_branch` string: the resolved target branch for the issue — the branch a `Target branch:` or `Base branch:` line in the issue description declares when `readiness.gate.target_branch_from_issue_body` is on, otherwise the configured `readiness.gate.base_branch`. The key is present on every render of every template, empty when no branch context applies, so a template that references `.base_branch` never fails under strict `missingkey=error` evaluation; the analyzer treats it as a known core key on every template kind.
 - `run` object: `turn_number`, `max_turns`, `is_continuation`
 - `stage` object: `current`, `previous`, `previous_outcome`, all strings. It is present on every render of every turn, including the first turn, the seeded first turn, continuation turns, and per-rule templates, and each field is the empty string when it does not apply, so a template that references `.stage.previous` never fails under strict `missingkey=error` evaluation. The renderer seeds the three fields itself, ahead of any option, rather than relying on a caller to supply them.
   - `current`: the selected rule's name when that rule carries a stage label, computed at each dispatch from the configuration in force; empty otherwise, and for a dispatch that selects no rule or selects `dispatch.default`.

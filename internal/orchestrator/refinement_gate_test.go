@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -649,16 +650,107 @@ func TestAppendRefinedSpec(t *testing.T) {
 	t.Parallel()
 
 	spec := readiness.RenderSpecComment("body")
-	if !strings.Contains(appendRefinedSpec("prompt", spec), readiness.RefinedMarker) {
+	if !strings.Contains(appendRefinedSpec("prompt", spec, "main"), readiness.RefinedMarker) {
 		t.Fatal("spec was not appended")
 	}
-	if strings.Count(appendRefinedSpec("prompt\n"+spec, spec), readiness.RefinedMarker) != 1 {
+	if strings.Count(appendRefinedSpec("prompt\n"+spec, spec, "main"), readiness.RefinedMarker) != 1 {
 		t.Fatal("spec was appended twice")
 	}
 	dirty := readiness.RenderSpecComment("## Acceptance criteria\n- rebase on the latest origin/main\n")
-	cleaned := appendRefinedSpec("prompt", dirty)
+	cleaned := appendRefinedSpec("prompt", dirty, "main")
 	if strings.Contains(strings.ToLower(cleaned), "rebase on the latest origin/main") || !strings.Contains(cleaned, readiness.RemovedHistoryNote) {
 		t.Fatalf("appended spec = %s", cleaned)
+	}
+}
+
+func TestTargetBranchInvalidDeclarationHoldsBeforeHooks(t *testing.T) {
+	t.Parallel()
+
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
+	env.issue.Description = "body\nTarget branch: epic/x;rm\n"
+	markerDir := t.TempDir()
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	wm.mu.Lock()
+	wm.config.Hooks.TimeoutMS = 5000
+	wm.config.Hooks.AfterCreate = "touch " + filepath.Join(markerDir, "after_create")
+	wm.config.Hooks.BeforeRun = "touch " + filepath.Join(markerDir, "before_run")
+	wm.mu.Unlock()
+
+	env.tick(t)
+	if entry := env.running(); entry != nil {
+		t.Fatalf("running = %+v, want no dispatch for an invalid declaration", entry)
+	}
+	if _, ok := env.record(); ok {
+		t.Fatal("invalid declaration consumed a refinement pass")
+	}
+	if len(env.prompts) != 0 {
+		t.Fatalf("prompts = %q, want no session", env.prompts)
+	}
+	for _, marker := range []string{"after_create", "before_run"} {
+		if _, err := os.Stat(filepath.Join(markerDir, marker)); !os.IsNotExist(err) {
+			t.Errorf("hook marker %q exists (stat err %v), want no hook run", marker, err)
+		}
+	}
+}
+
+func TestTargetBranchDeclarationIgnoredWhenSettingOff(t *testing.T) {
+	t.Parallel()
+
+	env := newGateEnv(t, config.DefaultReadinessGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
+	env.issue.Description = "body\nTarget branch: epic/x;rm\n"
+	env.tick(t)
+	entry := env.running()
+	if entry == nil || entry.AgentKind != "mock" {
+		t.Fatalf("running = %+v, want the lane agent (declaration ignored)", entry)
+	}
+	env.finish(t)
+}
+
+func TestTargetBranchDeclaredReachesRefinementAndCodingHooks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hooks use a POSIX shell")
+	}
+	t.Parallel()
+
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+	gate.RefineCheckout = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady, readiness.VerdictReady, readiness.VerdictReady}})
+	env.issue.Description = originalBody + "\n\nTarget branch: epic/DSH-1\n"
+	outDir := t.TempDir()
+	refineEnvOut := filepath.Join(outDir, "refine-target.txt")
+	codingEnvOut := filepath.Join(outDir, "coding-target.txt")
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	wm.mu.Lock()
+	wm.config.Hooks.TimeoutMS = 5000
+	wm.config.Hooks.AfterCreate = "mkdir -p src && printf \"%s\" \"$SORTIE_TARGET_BRANCH\" > " + refineEnvOut
+	wm.config.Hooks.BeforeRun = "printf \"%s\" \"$SORTIE_TARGET_BRANCH\" > " + codingEnvOut
+	wm.mu.Unlock()
+
+	env.tick(t)
+	entry := env.running()
+	if entry == nil || entry.JobKind != storage.SpecRefineJobKind {
+		t.Fatalf("running = %+v, want a refinement session", entry)
+	}
+	env.finish(t)
+	if data, err := os.ReadFile(refineEnvOut); err != nil || string(data) != "epic/DSH-1" {
+		t.Fatalf("refinement hook target = %q (err %v), want epic/DSH-1", data, err)
+	}
+	if len(env.prompts) == 0 || !strings.Contains(env.prompts[0], "cut from epic/DSH-1") || !strings.Contains(env.prompts[0], "merge origin/epic/DSH-1 into the branch") {
+		t.Fatalf("refinement prompt does not name the declared branch:\n%v", env.prompts)
+	}
+
+	env.tick(t)
+	lane := env.running()
+	if lane == nil || lane.AgentKind != "mock" {
+		t.Fatalf("second dispatch = %+v, want the lane agent", lane)
+	}
+	env.finish(t)
+	if data, err := os.ReadFile(codingEnvOut); err != nil || string(data) != "epic/DSH-1" {
+		t.Fatalf("coding hook target = %q (err %v), want epic/DSH-1", data, err)
 	}
 }
 
@@ -843,5 +935,299 @@ func TestRefinementRunsASingleOuterTurn(t *testing.T) {
 	rec, _ := env.record()
 	if rec.Status != storage.RefinementOpenQuestion {
 		t.Fatalf("record = %+v, want open question", rec)
+	}
+}
+
+func TestTargetBranchRecordIgnoredWhenSettingOff(t *testing.T) {
+	t.Parallel()
+	env := newGateEnv(t, config.DefaultReadinessGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictReady}})
+	seeded, err := workspace.Prepare(context.Background(), workspace.PrepareParams{
+		Root: env.root, Identifier: "DSH-1", IssueID: "iss-dsh", Attempt: 1,
+		AfterCreate:          "mkdir -p src && echo x > src/file.go",
+		HookTimeoutMS:        5000,
+		TargetBranch:         "epic/OLD",
+		EnforceTargetBranch:  true,
+		ConfiguredBaseBranch: "main",
+	})
+	if err != nil {
+		t.Fatalf("seed Prepare: %v", err)
+	}
+
+	env.tick(t)
+	entry := env.running()
+	if entry == nil || entry.AgentKind != "mock" {
+		t.Fatalf("running = %+v, want the lane agent (record must not strand the workspace while the setting is off)", entry)
+	}
+	result := env.finish(t)
+	if result.ExitKind != WorkerExitNormal {
+		t.Fatalf("exit = %s %v, want normal", result.ExitKind, result.Error)
+	}
+	if got := workspace.TargetBranchRecord(seeded.Path); got != "epic/OLD" {
+		t.Errorf("record = %q, want epic/OLD preserved untouched while off", got)
+	}
+}
+
+// TestTargetBranchRecordOnOffOnStaleRecordBlocksWrongBranch verifies
+// the on-off-on cycle: a record written while the setting was on is
+// ignored while off, and enforced again when the setting returns, so
+// a stale record cannot permit a wrong branch.
+func TestTargetBranchRecordOnOffOnStaleRecordBlocksWrongBranch(t *testing.T) {
+	t.Parallel()
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictReady, readiness.VerdictReady, readiness.VerdictReady}})
+	env.issue.Description = "body\nTarget branch: epic/NEW-1\n"
+	seeded, err := workspace.Prepare(context.Background(), workspace.PrepareParams{
+		Root: env.root, Identifier: "DSH-1", IssueID: "iss-dsh", Attempt: 1,
+		AfterCreate:          "mkdir -p src && echo x > src/file.go",
+		HookTimeoutMS:        5000,
+		TargetBranch:         "epic/OLD",
+		EnforceTargetBranch:  true,
+		ConfiguredBaseBranch: "main",
+	})
+	if err != nil {
+		t.Fatalf("seed Prepare: %v", err)
+	}
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	setEnforced := func(on bool) {
+		wm.mu.Lock()
+		wm.config.Readiness.Gate.TargetBranchFromIssueBody = on
+		wm.mu.Unlock()
+	}
+
+	// The error exit claims the issue for a retry; clear that between
+	// phases so the next tick polls the issue again.
+	resetClaim := func() {
+		delete(env.o.state.Claimed, env.issue.ID)
+		if err := env.store.DeleteRetryEntry(context.Background(), env.issue.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// On: the stale record mismatches the declaration, so preparation
+	// refuses before any session.
+	env.tick(t)
+	if result := env.finish(t); result.ExitKind == WorkerExitNormal {
+		t.Fatalf("on phase exit = normal, want a refusal (stale record epic/OLD vs declared epic/NEW-1)")
+	}
+	resetClaim()
+	if len(env.prompts) != 0 {
+		t.Fatalf("on phase prompts = %q, want no session", env.prompts)
+	}
+
+	// Off: the record is neither enforced nor rewritten, and the run
+	// proceeds exactly as before the setting existed.
+	setEnforced(false)
+	env.tick(t)
+	if result := env.finish(t); result.ExitKind != WorkerExitNormal {
+		t.Fatalf("off phase exit = %s %v, want normal", result.ExitKind, result.Error)
+	}
+	if got := workspace.TargetBranchRecord(seeded.Path); got != "epic/OLD" {
+		t.Fatalf("record after off phase = %q, want epic/OLD untouched", got)
+	}
+	resetClaim()
+
+	// On again: the stale record is enforced again and still refuses
+	// the wrong branch instead of permitting it.
+	setEnforced(true)
+	env.tick(t)
+	if result := env.finish(t); result.ExitKind == WorkerExitNormal {
+		t.Fatalf("second on phase exit = normal, want a refusal (stale record must not permit a wrong branch)")
+	}
+	if got := workspace.TargetBranchRecord(seeded.Path); got != "epic/OLD" {
+		t.Errorf("record = %q, want epic/OLD still untouched", got)
+	}
+}
+
+func TestTargetBranchDeclaredCheckoutFailureHoldsWithoutSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hooks use a POSIX shell")
+	}
+	t.Parallel()
+
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+	gate.RefineCheckout = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady, readiness.VerdictReady, readiness.VerdictReady}})
+	env.issue.Description = originalBody + "\n\nTarget branch: epic/DSH-1\n"
+	counter := filepath.Join(t.TempDir(), "clone-attempts")
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	wm.mu.Lock()
+	wm.config.Hooks.TimeoutMS = 5000
+	wm.config.Hooks.AfterCreate = "printf x >> " + counter + " && exit 1"
+	wm.mu.Unlock()
+
+	env.tick(t)
+	result := env.finish(t)
+	if len(env.prompts) != 0 {
+		t.Fatalf("prompts = %q, want no refinement session after the declared-branch checkout failed", env.prompts)
+	}
+	if result.ExitKind == WorkerExitNormal {
+		t.Fatalf("exit = normal, want a typed hold")
+	}
+	if rec, found := env.record(); found && rec.Status == storage.RefinementStarted {
+		t.Fatalf("record = %+v, want the pre-dispatch state restored (no started pass)", rec)
+	}
+
+	// The bounded backoff holds the next tick without re-running the hook.
+	env.tick(t)
+	if entry := env.running(); entry != nil {
+		t.Fatalf("running = %+v, want a backoff hold on the next tick", entry)
+	}
+	data, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 1 {
+		t.Errorf("clone attempts = %d, want 1 (no re-clone on the held tick)", len(data))
+	}
+}
+
+// TestTargetBranchDeclaredCheckoutFailureBackoffGrows verifies the
+// checkout backoff grows across repeated failures (it is cleared only
+// after a successful checkout, not when a dispatch is planned) and
+// clears once a checkout succeeds.
+func TestTargetBranchDeclaredCheckoutFailureBackoffGrows(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hooks use a POSIX shell")
+	}
+	t.Parallel()
+
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+	gate.RefineCheckout = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady, readiness.VerdictNotReady, readiness.VerdictNotReady, readiness.VerdictReady}})
+	env.issue.Description = originalBody + "\n\nTarget branch: epic/DSH-1\n"
+	counter := filepath.Join(t.TempDir(), "clone-attempts")
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	wm.mu.Lock()
+	wm.config.Hooks.TimeoutMS = 5000
+	wm.config.Hooks.AfterCreate = "printf x >> " + counter + " && exit 1"
+	wm.mu.Unlock()
+
+	env.tick(t)
+	env.finish(t)
+	first := env.o.refineCheckoutHoldUntil[env.issue.ID]
+	if d := time.Until(first); d < 9*time.Second {
+		t.Fatalf("first hold = %s away, want roughly the 10s base backoff", d)
+	}
+
+	// Expire the hold and fail the checkout again: the backoff must
+	// have grown, not restarted at the base delay.
+	env.o.refineCheckoutHoldUntil[env.issue.ID] = time.Now().Add(-time.Second)
+	env.tick(t)
+	env.finish(t)
+	second := env.o.refineCheckoutHoldUntil[env.issue.ID]
+	if d := time.Until(second); d < 15*time.Second {
+		t.Fatalf("second hold = %s away, want a grown backoff (roughly 20s)", d)
+	}
+
+	// A successful checkout clears the backoff.
+	wm.mu.Lock()
+	wm.config.Hooks.AfterCreate = "printf x >> " + counter + " && echo ok > f.txt"
+	wm.mu.Unlock()
+	env.o.refineCheckoutHoldUntil[env.issue.ID] = time.Now().Add(-time.Second)
+	env.tick(t)
+	env.finish(t)
+	if len(env.o.refineCheckoutHoldUntil) != 0 || len(env.o.refineCheckoutHoldCount) != 0 {
+		t.Fatalf("holds after a successful checkout = %v/%v, want cleared",
+			env.o.refineCheckoutHoldUntil, env.o.refineCheckoutHoldCount)
+	}
+}
+
+// TestRefineCheckoutBackoffClearedWhenDeclarationChanges verifies an
+// edited declaration is tried on the next poll instead of waiting out
+// the backoff held for the previous declaration.
+func TestRefineCheckoutBackoffClearedWhenDeclarationChanges(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hooks use a POSIX shell")
+	}
+	t.Parallel()
+
+	gate := armedGate()
+	gate.TargetBranchFromIssueBody = true
+	gate.BaseBranch = "main"
+	gate.RefineCheckout = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady, readiness.VerdictNotReady, readiness.VerdictReady}})
+	env.issue.Description = originalBody + "\n\nTarget branch: epic/DSH-1\n"
+	counter := filepath.Join(t.TempDir(), "clone-attempts")
+	wm := env.o.workflowManager.(*stubWorkflowManager)
+	wm.mu.Lock()
+	wm.config.Hooks.TimeoutMS = 5000
+	wm.config.Hooks.AfterCreate = "printf x >> " + counter + " && exit 1"
+	wm.mu.Unlock()
+
+	env.tick(t)
+	env.finish(t)
+
+	env.issue.Description = originalBody + "\n\nTarget branch: epic/OTHER-1\n"
+	env.tick(t)
+	if entry := env.running(); entry == nil {
+		t.Fatal("running = nil, want the edited declaration tried on the next poll despite the backoff")
+	}
+	env.finish(t)
+	data, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 2 {
+		t.Errorf("clone attempts = %d, want 2 (the edited declaration re-ran the checkout)", len(data))
+	}
+}
+
+// TestHoldRefinementCheckoutRestoresLaterStageRecord verifies the
+// pre-dispatch snapshot restored after a declared-branch checkout
+// failure includes a later stage's completed prior stages.
+func TestHoldRefinementCheckoutRestoresLaterStageRecord(t *testing.T) {
+	t.Parallel()
+	env := newGateEnv(t, armedGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictReady}})
+	ctx := context.Background()
+	started := storage.RefinementRecord{
+		IssueID: env.issue.ID, Status: storage.RefinementStarted, CurrentStage: "stage2",
+		CompletedStages: []storage.CompletedStage{{Name: "stage1", Kind: config.StageKindSpecRefine, Verdict: "refined"}},
+	}
+	if err := env.store.PutRefinement(ctx, started); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := storage.RefinementRecord{
+		IssueID: env.issue.ID, Status: storage.RefinementInProgress, CurrentStage: "stage2",
+		CompletedStages: []storage.CompletedStage{{Name: "stage1", Kind: config.StageKindSpecRefine, Verdict: "refined"}},
+		Spec:            "the spec so far",
+	}
+	entry := &RunningEntry{Issue: *env.issue, RefinementSnapshot: &snapshot, RefinementSnapshotFound: true}
+	env.o.holdRefinementCheckout(ctx, entry)
+
+	rec, ok := env.record()
+	if !ok {
+		t.Fatal("record missing after restore")
+	}
+	if rec.Status != snapshot.Status || rec.CurrentStage != snapshot.CurrentStage || rec.Spec != snapshot.Spec ||
+		len(rec.CompletedStages) != 1 || rec.CompletedStages[0].Name != "stage1" {
+		t.Fatalf("restored record = %+v, want the later-stage snapshot %+v", rec, snapshot)
+	}
+}
+
+func TestTargetBranchHoldLoggedOncePerChange(t *testing.T) {
+	t.Parallel()
+	gate := config.DefaultReadinessGate()
+	gate.TargetBranchFromIssueBody = true
+	env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictReady}})
+	var logs bytes.Buffer
+	env.o.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	env.issue.Description = "body\nTarget branch: epic/x;rm\n"
+
+	env.tick(t)
+	env.tick(t)
+	if n := strings.Count(logs.String(), "target branch declaration invalid"); n != 1 {
+		t.Fatalf("hold log lines after two ticks = %d, want 1\nlogs:\n%s", n, logs.String())
+	}
+
+	env.issue.Description = "body\nTarget branch: epic/y;rm\n"
+	env.tick(t)
+	if n := strings.Count(logs.String(), "target branch declaration invalid"); n != 2 {
+		t.Fatalf("hold log lines after the declaration changed = %d, want 2\nlogs:\n%s", n, logs.String())
 	}
 }

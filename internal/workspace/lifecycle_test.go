@@ -2008,3 +2008,229 @@ func TestLifecycleHooks_RuleName(t *testing.T) {
 		})
 	}
 }
+
+func TestHookEnv_TargetBranch(t *testing.T) {
+	t.Parallel()
+
+	env := HookEnv("id-1", "PROJ-1", "/ws", 1, "", "", "epic/PROJ-1")
+	if got := env["SORTIE_TARGET_BRANCH"]; got != "epic/PROJ-1" {
+		t.Errorf("SORTIE_TARGET_BRANCH = %q, want epic/PROJ-1", got)
+	}
+
+	// A present-but-empty third argument still sets the key, so the
+	// parent environment's value cannot override the resolved target.
+	env = HookEnv("id-1", "PROJ-1", "/ws", 1, "", "", "")
+	if got, ok := env["SORTIE_TARGET_BRANCH"]; !ok || got != "" {
+		t.Errorf("SORTIE_TARGET_BRANCH = (%q, %v), want present and empty", got, ok)
+	}
+
+	// Without the third argument the key stays absent (legacy calls).
+	env = HookEnv("id-1", "PROJ-1", "/ws", 1, "", "implement")
+	if _, ok := env["SORTIE_TARGET_BRANCH"]; ok {
+		t.Error("SORTIE_TARGET_BRANCH present without target arg, want absent")
+	}
+}
+
+func TestPrepare_TargetBranchRecord(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("record written and matching target accepted", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		params := PrepareParams{
+			Root: root, Identifier: "TB-1", IssueID: "id-tb-1", Attempt: 1,
+			AfterCreate:   "mkdir -p src && echo x > src/file.go",
+			HookTimeoutMS: 5000, TargetBranch: "epic/TB-1", EnforceTargetBranch: true, ConfiguredBaseBranch: "main",
+		}
+		if _, err := Prepare(ctx, params); err != nil {
+			t.Fatalf("Prepare() error: %v", err)
+		}
+		wsPath, err := ComputePath(root, "TB-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := TargetBranchRecord(wsPath.Path); got != "epic/TB-1" {
+			t.Errorf("record = %q, want epic/TB-1", got)
+		}
+		if _, err := Prepare(ctx, params); err != nil {
+			t.Fatalf("matching Prepare() error: %v", err)
+		}
+	})
+
+	t.Run("changed target fails before hooks and leaves files unchanged", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		params := PrepareParams{
+			Root: root, Identifier: "TB-2", IssueID: "id-tb-2", Attempt: 1,
+			AfterCreate:   "mkdir -p src && echo original > src/file.go",
+			HookTimeoutMS: 5000, TargetBranch: "epic/TB-2", EnforceTargetBranch: true, ConfiguredBaseBranch: "main",
+		}
+		result, err := Prepare(ctx, params)
+		if err != nil {
+			t.Fatalf("Prepare() error: %v", err)
+		}
+		before, err := os.ReadFile(filepath.Join(result.Path, "src", "file.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := params
+		changed.Attempt = 2
+		changed.TargetBranch = "epic/other"
+		changed.BeforeRun = "touch before_run_ran"
+		if _, err := Prepare(ctx, changed); err == nil {
+			t.Fatal("Prepare() with changed target error = nil, want mismatch")
+		}
+		assertFileNotExists(t, filepath.Join(result.Path, "before_run_ran"))
+		after, err := os.ReadFile(filepath.Join(result.Path, "src", "file.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != string(before) {
+			t.Errorf("file changed: %q -> %q", before, after)
+		}
+		if got := TargetBranchRecord(result.Path); got != "epic/TB-2" {
+			t.Errorf("record = %q, want unchanged epic/TB-2", got)
+		}
+	})
+
+	t.Run("no record and target differs from configured is refused", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		// Populate a workspace with no target record (legacy shape).
+		first := PrepareParams{
+			Root: root, Identifier: "TB-3", IssueID: "id-tb-3", Attempt: 1,
+			AfterCreate: "mkdir -p src && echo x > src/file.go", HookTimeoutMS: 5000,
+		}
+		result, err := Prepare(ctx, first)
+		if err != nil {
+			t.Fatalf("Prepare() error: %v", err)
+		}
+		if TargetBranchRecord(result.Path) != "" {
+			t.Fatalf("record = %q, want none", TargetBranchRecord(result.Path))
+		}
+		second := first
+		second.TargetBranch = "epic/TB-3"
+		second.EnforceTargetBranch = true
+		second.ConfiguredBaseBranch = "main"
+		if _, err := Prepare(ctx, second); err == nil {
+			t.Fatal("Prepare() on unrecorded populated workspace error = nil, want refusal")
+		}
+		// The configured target itself is accepted and backfilled.
+		second.TargetBranch = "main"
+		if _, err := Prepare(ctx, second); err != nil {
+			t.Fatalf("Prepare() with configured target error: %v", err)
+		}
+		if got := TargetBranchRecord(result.Path); got != "main" {
+			t.Errorf("record after backfill = %q, want main", got)
+		}
+	})
+}
+
+func TestPrepare_TargetBranchEnvOverridesParent(t *testing.T) {
+	t.Setenv("SORTIE_TARGET_BRANCH", "parent/main")
+	root := t.TempDir()
+	out := filepath.Join(root, "seen.txt")
+	// The probe writes outside the workspace via an absolute path in
+	// the script; the hook runs with the workspace as cwd.
+	if _, err := Prepare(context.Background(), PrepareParams{
+		Root: root, Identifier: "TB-4", IssueID: "id-tb-4", Attempt: 1,
+		AfterCreate:          "mkdir src",
+		BeforeRun:            `printf "%s" "$SORTIE_TARGET_BRANCH" > "` + out + `"`,
+		HookTimeoutMS:        5000,
+		TargetBranch:         "epic/TB-4",
+		EnforceTargetBranch:  true,
+		ConfiguredBaseBranch: "main",
+	}); err != nil {
+		t.Fatalf("Prepare() error: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "epic/TB-4" {
+		t.Errorf("hook saw SORTIE_TARGET_BRANCH %q, want epic/TB-4 (parent must not override)", data)
+	}
+}
+
+func TestPrepare_TargetBranchRecordWriteFailureStopsBeforeBeforeRun(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	pathResult, err := ComputePath(root, "TB-5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(pathResult.Path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A regular file where the .sortie directory belongs makes the
+	// target record unwritable. The populated src/ tree keeps Prepare
+	// from clearing the workspace as incomplete.
+	if err := os.WriteFile(filepath.Join(pathResult.Path, ".sortie"), []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pathResult.Path, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pathResult.Path, "src", "file.go"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Prepare(context.Background(), PrepareParams{
+		Root: root, Identifier: "TB-5", IssueID: "id-tb-5", Attempt: 1,
+		AfterCreate:          "mkdir -p src && echo x > src/file.go",
+		BeforeRun:            "touch before_run_ran",
+		HookTimeoutMS:        5000,
+		TargetBranch:         "epic/TB-5",
+		EnforceTargetBranch:  true,
+		ConfiguredBaseBranch: "main",
+	})
+	if err == nil {
+		t.Fatal("Prepare() error = nil, want the record write failure to stop preparation")
+	}
+	assertFileNotExists(t, filepath.Join(pathResult.Path, "before_run_ran"))
+}
+
+func TestCleanupByPath_ValidatesRecordedTargetBranch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		record string
+		want   string
+	}{
+		{name: "valid record exported", record: "epic/OK-1", want: "epic/OK-1"},
+		{name: "invalid record not exported", record: "epic/x;rm -rf /", want: ""},
+		{name: "shell substitution not exported", record: "$(touch /tmp/pwned)", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ws := t.TempDir()
+			sortieDir := filepath.Join(ws, ".sortie")
+			if err := os.MkdirAll(sortieDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sortieDir, targetBranchMarker), []byte(tc.record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(t.TempDir(), "seen.txt")
+			err := CleanupByPath(context.Background(), CleanupByPathParams{
+				Path:          ws,
+				Identifier:    "TB-6",
+				IssueID:       "id-tb-6",
+				Attempt:       1,
+				BeforeRemove:  `printf "%s" "$SORTIE_TARGET_BRANCH" > "` + out + `"`,
+				HookTimeoutMS: 5000,
+			})
+			if err != nil {
+				t.Fatalf("CleanupByPath() error: %v", err)
+			}
+			data, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != tc.want {
+				t.Errorf("hook saw SORTIE_TARGET_BRANCH %q, want %q", data, tc.want)
+			}
+		})
+	}
+}

@@ -11,6 +11,30 @@ import (
 	"github.com/sortie-ai/sortie/internal/readiness"
 )
 
+// TestIssueWithSpecAndRefinedSpecBodyNameResolvedBranch verifies the
+// scoring and stage-context sanitizers name the resolved target
+// branch, so prompts and hooks never name different branches.
+func TestIssueWithSpecAndRefinedSpecBodyNameResolvedBranch(t *testing.T) {
+	t.Parallel()
+	stored := readiness.RefinedMarker + "\n**" + readiness.RefinedHeading + "**\n\n- rebase on origin/main\n"
+	want := readiness.RemovedHistoryNoteForBranch("epic/STAGE-1")
+
+	issue := domain.Issue{ID: "iss-1", Identifier: "X-1"}
+	got := issueWithSpec(issue, stored, "epic/STAGE-1")
+	found := false
+	for _, c := range got.Comments {
+		if strings.Contains(c.Body, want) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("issueWithSpec comments = %+v, want one naming %q", got.Comments, want)
+	}
+	if body := refinedSpecBody(stored, "epic/STAGE-1"); !strings.Contains(body, want) {
+		t.Errorf("refinedSpecBody = %q, want the note %q", body, want)
+	}
+}
+
 func renderRefinementPrompt(t *testing.T, title, body string) string {
 	t.Helper()
 	return renderRefinementPromptBranch(t, "", title, body, "main")
@@ -173,7 +197,7 @@ func TestRefinementPromptRendersTheConfiguredBaseBranch(t *testing.T) {
 	t.Parallel()
 
 	out := renderRefinementPromptBranch(t, "", "t", "b", "develop")
-	if !strings.Contains(out, "merge origin/develop into the branch") {
+	if !strings.Contains(out, "merge origin/develop into the branch") || !strings.Contains(out, "cut from develop") {
 		t.Fatalf("prompt = %q, want the configured base branch", out)
 	}
 	if strings.Contains(out, "origin/main") {
@@ -235,7 +259,7 @@ func TestRefinedSpecFromTheTemplateParsesAndScoresReady(t *testing.T) {
 	}
 
 	stored := readiness.RenderSpecComment(parsed.Spec)
-	after := score(issueWithSpec(issue, stored))
+	after := score(issueWithSpec(issue, stored, "main"))
 	if after.DesignUnsettled || after.Verdict != readiness.VerdictReady {
 		t.Fatalf("refined issue = %+v, want a settled ready issue", after)
 	}

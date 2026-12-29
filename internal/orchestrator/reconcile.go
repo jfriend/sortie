@@ -36,6 +36,10 @@ type ReconcileParams struct {
 	// TrackerAdapter fetches current issue states for running issues.
 	TrackerAdapter domain.TrackerAdapter
 
+	// ReadinessGate is the readiness gate configuration in force for
+	// this pass. Reaction triage resolves the target branch from it.
+	ReadinessGate config.ReadinessGate
+
 	// Router selects the destinations of the events the reaction
 	// escalations publish. Nil routes nothing.
 	Router *route.Router

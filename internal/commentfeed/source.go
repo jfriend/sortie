@@ -36,6 +36,11 @@ type TrackerSourceParams struct {
 
 	// AccessDenied is shared by every run of the process and may be nil.
 	AccessDenied *atomic.Bool
+
+	// TargetBranch is the dispatch's resolved target branch, named
+	// in the branch-history note the sanitizer substitutes into a
+	// refined spec so the feed never names a different branch.
+	TargetBranch string
 	Logger       *slog.Logger
 }
 
@@ -117,7 +122,7 @@ func (s *trackerSource) Read(ctx context.Context, issueID string, since domain.C
 		// A refined spec is kept. A line that tells the builder to rewrite
 		// branch history is replaced before the comment can enter a prompt.
 		if strings.Contains(c.Body, readiness.RefinedMarker) {
-			c.Body, _ = readiness.SanitizeSpec(c.Body)
+			c.Body, _ = readiness.SanitizeSpecForBranch(c.Body, s.TargetBranch)
 		}
 		kept = append(kept, c)
 	}

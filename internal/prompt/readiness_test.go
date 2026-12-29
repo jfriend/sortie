@@ -42,6 +42,31 @@ func TestWithReadinessRendersStageContext(t *testing.T) {
 	}
 }
 
+func TestBaseBranchDefaultsAndOverrides(t *testing.T) {
+	t.Parallel()
+	tmpl, err := Parse("base='{{ .base_branch }}'", "test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := tmpl.Render(map[string]any{}, nil, RunContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "base=''" {
+		t.Fatalf("default rendered %q, want empty base_branch", out)
+	}
+	out, err = tmpl.Render(map[string]any{}, nil, RunContext{}, WithBaseBranch("epic/PROJ-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "base='epic/PROJ-1'" {
+		t.Fatalf("with branch rendered %q", out)
+	}
+	if warnings := AnalyzeTemplate(tmpl); len(warnings) != 0 {
+		t.Fatalf("AnalyzeTemplate warnings = %v, want none for base_branch", warnings)
+	}
+}
+
 func TestReadinessDefaultsRenderEmpty(t *testing.T) {
 	t.Parallel()
 	tmpl, err := Parse("failed={{ len .readiness.failed_criteria }} gaps={{ len .readiness.prior_gaps }} spec='{{ .readiness.current_spec }}'", "test", 0)

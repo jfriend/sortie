@@ -46,6 +46,12 @@ const (
 	// WorkerExitCancelled indicates the worker's context was cancelled
 	// (reconciliation kill, stall timeout, or graceful shutdown).
 	WorkerExitCancelled WorkerExitKind = "cancelled"
+
+	// WorkerExitHold indicates the worker refused to start because a
+	// held condition (an invalid target-branch declaration, or a
+	// failed declared-branch refinement checkout) must clear first.
+	// A hold consumes no session budget, attempt, or refinement pass.
+	WorkerExitHold WorkerExitKind = "hold"
 )
 
 // workerState is the .sortie/state.json shape the running agent reads back
@@ -98,8 +104,25 @@ type WorkerResult struct {
 
 	Identifier string
 
-	// ExitKind classifies the exit as normal, error, or cancelled.
+	// ExitKind classifies the exit as normal, error, cancelled, or hold.
 	ExitKind WorkerExitKind
+
+	// TargetBranch is the target branch resolved for this attempt
+	// (the declared value when one resolved, else the configured
+	// base). Empty when no resolution happened on this path.
+	TargetBranch string
+
+	// RefinementCheckoutFailed is true on a hold exit caused by a
+	// failed refinement scratch checkout against a declared target
+	// branch. The exit handler restores the pre-dispatch refinement
+	// record and holds the issue with a bounded backoff.
+	RefinementCheckoutFailed bool
+
+	// RefinementCheckoutOutcome is the refinement scratch checkout
+	// result ("ready" or "empty" when a checkout ran and succeeded);
+	// empty on every other path. A successful outcome clears the
+	// issue's checkout backoff when its exit is handled.
+	RefinementCheckoutOutcome string
 
 	// Error is the cause of an abnormal exit. Nil for normal exits and
 	// for a cancellation that interrupted no failing operation.
@@ -346,6 +369,21 @@ type WorkerDeps struct {
 	// AgentKind is the rule-resolved kind frozen at dispatch. Empty falls
 	// back to the workflow-wide default.
 	AgentKind string
+
+	// TargetBranch is the target branch resolved at planning time and
+	// frozen for this attempt. TargetBranchResolved marks it as the
+	// resolution to use instead of resolving again from ConfigFunc,
+	// so a hot reload between planning and execution cannot change
+	// the branch mid-dispatch.
+	TargetBranch           string
+	TargetBranchResolved   bool
+	TargetBranchDeclared   bool
+	TargetBranchEnforced   bool
+	TargetBranchConfigured string
+	// TargetBranchHoldKind is the declaration error kind frozen at
+	// planning time when the resolution held the issue. Empty when
+	// the resolution resolved a branch.
+	TargetBranchHoldKind string
 
 	// UsageArrival is the arrival frozen on the run's entry. The zero value
 	// admits every figure.
@@ -848,7 +886,38 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	// reported guards against double-reporting from the panic recovery.
 	reported := false
 
-	feed := newCommentFeed(ctx, issue.ID, cfg, deps, logger)
+	// The target branch is resolved once, before the comment feed and
+	// any hook. A dispatch frozen at planning time carries its
+	// resolution in the deps, so a hot reload between planning and
+	// execution cannot change the branch mid-dispatch; a dispatch
+	// that bypassed planning (a reaction) resolves here from the
+	// current configuration.
+	targetBranch := ""
+	targetDeclared := false
+	targetEnforced := false
+	targetConfigured := configuredBaseBranch(cfg)
+	refinementCheckoutOutcome := ""
+	var targetErr error
+	if deps.TargetBranchResolved {
+		targetBranch = deps.TargetBranch
+		targetDeclared = deps.TargetBranchDeclared
+		targetEnforced = deps.TargetBranchEnforced
+		targetConfigured = deps.TargetBranchConfigured
+		if deps.TargetBranchHoldKind != "" {
+			targetErr = domain.TargetBranchErrorForKind(deps.TargetBranchHoldKind)
+		}
+	} else {
+		targetEnforced = cfg.Readiness.Gate.TargetBranchFromIssueBody
+		resolved, resolveErr := domain.ResolveTargetBranch(issue, targetConfigured, targetEnforced)
+		targetBranch = resolved.Branch
+		targetDeclared = resolved.Declared
+		targetErr = resolveErr
+		if targetErr == nil && targetBranch == "" {
+			targetBranch = targetConfigured
+		}
+	}
+
+	feed := newCommentFeed(ctx, issue.ID, cfg, deps, logger, targetBranch)
 
 	var acceptedSessionID string
 	var sessionStarted bool
@@ -874,6 +943,12 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		if result.ExitKind == WorkerExitCancelled {
 			result.CancelCause = context.Cause(ctx)
 		}
+		if result.TargetBranch == "" {
+			result.TargetBranch = targetBranch
+		}
+		if result.RefinementCheckoutOutcome == "" {
+			result.RefinementCheckoutOutcome = refinementCheckoutOutcome
+		}
 		result.SessionID = acceptedSessionID
 		if !sessionStarted {
 			result.UnstartedResumeID = deps.ResumeSessionID
@@ -889,6 +964,29 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		result.ProtectedPaths = protectedPaths
 		reported = true
 		deps.OnExit(issue.ID, result)
+	}
+
+	// An invalid declaration is a typed hold, resolved above before
+	// any hook or session: no session budget, attempt, or refinement
+	// pass is consumed, and the exit handler logs the hold once per
+	// issue and error kind. Dispatch planning refuses the same way,
+	// from the same resolution the frozen deps carry.
+	if targetErr != nil {
+		report(WorkerResult{
+			IssueID:          issue.ID,
+			Identifier:       issue.Identifier,
+			ExitKind:         WorkerExitHold,
+			Error:            fmt.Errorf("target branch declaration: %w", targetErr),
+			AgentAdapter:     agentKind,
+			Attempt:          attempt,
+			SSHHost:          deps.SSHHost,
+			Usage:            localUsage,
+			UsageMeasured:    localMeasured,
+			UnaccountedTurns: localUnaccounted,
+			ModelName:        localModelName,
+			APIRequestCount:  localRequestCount,
+		})
+		return
 	}
 
 	if tmpl == nil {
@@ -988,6 +1086,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 					Logger:        logger,
 					SSHHost:       deps.SSHHost,
 					RuleName:      deps.RuleName,
+					TargetBranch:  targetBranch,
 					RunOutcome:    string(workerRunOutcome(ctx, WorkerExitError, panicErr, "")),
 				})
 			}
@@ -1071,8 +1170,33 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		// not end the review on turn one.
 		workspace.CleanupStatusFile(ensureResult.Path, logger)
 		if scratchPath != "" {
-			o := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, deps.RuleName, ensureResult.Path, logger, deps.RefineCheckout)
+			o := refineCheckoutOutcome(ctx, cfg, issue, attemptInt, deps.SSHHost, deps.RuleName, ensureResult.Path, logger, deps.RefineCheckout, targetBranch)
+			refinementCheckoutOutcome = o
 			logger.Info("refinement checkout", slog.String("result", o), slog.String("workspace", ensureResult.Path))
+			// With the setting on and a branch declared, a failed
+			// checkout may have left the clone's default branch in
+			// place, so no session starts against the wrong base.
+			// The exit handler restores the pre-dispatch refinement
+			// record and holds the issue with a backoff. Without a
+			// declaration the session runs as before.
+			if o == "failed" && targetEnforced && targetDeclared {
+				report(WorkerResult{
+					IssueID:                  issue.ID,
+					Identifier:               issue.Identifier,
+					ExitKind:                 WorkerExitHold,
+					RefinementCheckoutFailed: true,
+					Error:                    fmt.Errorf("refinement checkout of the declared target branch failed"),
+					AgentAdapter:             agentKind,
+					Attempt:                  attempt,
+					SSHHost:                  deps.SSHHost,
+					Usage:                    localUsage,
+					UsageMeasured:            localMeasured,
+					UnaccountedTurns:         localUnaccounted,
+					ModelName:                localModelName,
+					APIRequestCount:          localRequestCount,
+				})
+				return
+			}
 		}
 		wsResult = workspace.PrepareResult(ensureResult)
 	} else {
@@ -1087,6 +1211,14 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			Logger:        logger,
 			SSHHost:       deps.SSHHost,
 			RuleName:      deps.RuleName,
+			// Hooks always receive the resolved branch. Only the
+			// workspace record write and check are gated on the
+			// setting, so with it off preparation behaves exactly
+			// as it did before the setting existed apart from the
+			// exported value.
+			TargetBranch:         targetBranch,
+			EnforceTargetBranch:  targetEnforced,
+			ConfiguredBaseBranch: targetConfigured,
 			PreRunFunc: func(wsPath string) {
 				workspace.CleanupStatusFile(wsPath, logger)
 			},
@@ -1135,6 +1267,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			SSHHost:       deps.SSHHost,
 			RuleName:      deps.RuleName,
 			RunOutcome:    string(outcome),
+			TargetBranch:  targetBranch,
 		})
 	}
 
@@ -1535,7 +1668,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		}
 
 		issueMap := issue.ToTemplateMap()
-		refineOpts := refinementRenderOptions(cfg, deps.TemplateID)
+		refineOpts := []prompt.RenderOption{prompt.WithBaseBranch(targetBranch)}
 		if deps.Readiness != nil {
 			refineOpts = append(refineOpts, prompt.WithReadiness(*deps.Readiness))
 		}
@@ -1575,7 +1708,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		}
 		rendered, placed, err := commentfeed.Place(renderTurn, sel)
 		if err == nil {
-			rendered = appendRefinedSpec(rendered, deps.SpecAppend)
+			rendered = appendRefinedSpec(rendered, deps.SpecAppend, targetBranch)
 		}
 		cancelledAtEnding = ctx.Err() != nil
 		if err != nil {
@@ -1906,6 +2039,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 				Logger:                logger,
 				SSHHost:               deps.SSHHost,
 				RuleName:              deps.RuleName,
+				TargetBranch:          targetBranch,
 				SelfReviewStatus:      selfReviewStatus,
 				SelfReviewSummaryPath: selfReviewSummaryPath,
 				RunOutcome:            string(workerRunOutcome(ctx, exitKindAtEnding(ctx, cancelledAtEnding), phaseErr, "")),
@@ -1948,6 +2082,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 				Logger:                logger,
 				SSHHost:               deps.SSHHost,
 				RuleName:              deps.RuleName,
+				TargetBranch:          targetBranch,
 				SelfReviewStatus:      selfReviewStatus,
 				SelfReviewSummaryPath: selfReviewSummaryPath,
 				RunOutcome:            string(workerRunOutcome(ctx, WorkerExitCancelled, nil, "")),
@@ -1987,6 +2122,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			Logger:                logger,
 			SSHHost:               deps.SSHHost,
 			RuleName:              deps.RuleName,
+			TargetBranch:          targetBranch,
 			SelfReviewStatus:      selfReviewStatus,
 			SelfReviewSummaryPath: selfReviewSummaryPath,
 			RunOutcome:            string(workerRunOutcome(ctx, WorkerExitNormal, nil, declared)),
@@ -2028,7 +2164,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 // newCommentFeed returns the attempt's comment feed, or nil when the feed is
 // off for it. The configuration is the attempt-start snapshot, so a reload
 // never changes the feed inside a run.
-func newCommentFeed(ctx context.Context, issueID string, cfg config.ServiceConfig, deps WorkerDeps, logger *slog.Logger) *commentfeed.Run {
+func newCommentFeed(ctx context.Context, issueID string, cfg config.ServiceConfig, deps WorkerDeps, logger *slog.Logger, targetBranch string) *commentfeed.Run {
 	if !cfg.CommentFeed.Enabled || deps.OnCommentsGiven == nil || deps.CommentFeedStore == nil {
 		return nil
 	}
@@ -2048,6 +2184,7 @@ func newCommentFeed(ctx context.Context, issueID string, cfg config.ServiceConfi
 			DispatchRead:    read,
 			HasDispatchRead: hasRead,
 			AccessDenied:    deps.CommentFeedAccessDenied,
+			TargetBranch:    targetBranch,
 			Logger:          logger,
 		}),
 		Store:  deps.CommentFeedStore,

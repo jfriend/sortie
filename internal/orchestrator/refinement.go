@@ -2,6 +2,8 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
 	"maps"
 	"slices"
@@ -83,6 +85,153 @@ const (
 // refineNone leaves the report-only path untouched.
 type refineAction int
 
+// targetBranchPlan is one dispatch's frozen target-branch resolution.
+// Planning resolves it once from the configuration snapshot in force
+// at dispatch; execution reads the frozen copy, so a hot reload
+// between planning and the worker starting cannot change the branch
+// (or consume the refinement pass) mid-dispatch.
+type targetBranchPlan struct {
+	Branch     string
+	Declared   bool
+	Configured string
+	// Enforced reports whether the issue-body setting was on at
+	// dispatch. Only then is the branch resolved from the body,
+	// recorded in the workspace, and enforced against the record.
+	Enforced bool
+	// Err is the declaration error when the body declares an invalid
+	// or ambiguous branch. Planning holds on it; a worker that still
+	// runs (a dispatch that bypassed planning) reports a typed hold.
+	Err error
+}
+
+type targetBranchPlanKey struct{}
+
+func withTargetBranchPlan(ctx context.Context, plan targetBranchPlan) context.Context {
+	return context.WithValue(ctx, targetBranchPlanKey{}, plan)
+}
+
+func targetBranchPlanFrom(ctx context.Context) (targetBranchPlan, bool) {
+	plan, ok := ctx.Value(targetBranchPlanKey{}).(targetBranchPlan)
+	return plan, ok
+}
+
+// resolveTargetBranchPlan resolves the target branch from one gate
+// configuration snapshot.
+// logTargetBranchHold logs a held target-branch declaration once per
+// issue and error kind until the declaration changes.
+func (o *Orchestrator) logTargetBranchHold(log *slog.Logger, issue domain.Issue, kind string) {
+	sum := sha256.Sum256([]byte(issue.Description))
+	fingerprint := hex.EncodeToString(sum[:])[:16] + "|" + kind
+	if o.targetBranchHoldLogged[issue.ID] == fingerprint {
+		return
+	}
+	if o.targetBranchHoldLogged == nil {
+		o.targetBranchHoldLogged = make(map[string]string)
+	}
+	o.targetBranchHoldLogged[issue.ID] = fingerprint
+	log.Warn("target branch declaration invalid, holding issue",
+		slog.String("kind", jobKindRefinement),
+		slog.String("error_kind", kind),
+	)
+}
+
+// clearTargetBranchHold forgets the logged hold fingerprint for an
+// issue whose declaration resolves again.
+func (o *Orchestrator) clearTargetBranchHold(issueID string) {
+	delete(o.targetBranchHoldLogged, issueID)
+}
+
+// refineCheckoutHeld reports the hold deadline for an issue whose
+// declared-branch refinement checkout failed recently.
+func (o *Orchestrator) refineCheckoutHeld(issueID string) (time.Time, bool) {
+	until, ok := o.refineCheckoutHoldUntil[issueID]
+	if !ok || !time.Now().Before(until) {
+		return time.Time{}, false
+	}
+	return until, true
+}
+
+// holdRefinementCheckout restores the pre-dispatch refinement record
+// after a declared-branch checkout failure and holds the issue with a
+// bounded backoff, so the scratch clone does not rerun on every poll.
+func (o *Orchestrator) holdRefinementCheckout(ctx context.Context, entry *RunningEntry) {
+	log := logging.WithIssue(o.logger, entry.Issue.ID, entry.Issue.Identifier)
+	if entry.RefinementSnapshotFound && entry.RefinementSnapshot != nil {
+		if err := o.store.PutRefinement(ctx, *entry.RefinementSnapshot); err != nil {
+			log.Warn("refinement record restore failed after checkout failure", slog.String("kind", jobKindRefinement), slog.Any("error", err))
+		}
+	} else if err := o.store.DeleteRefinement(ctx, entry.Issue.ID); err != nil {
+		log.Warn("refinement record restore failed after checkout failure", slog.String("kind", jobKindRefinement), slog.Any("error", err))
+	}
+	if o.refineCheckoutHoldUntil == nil {
+		o.refineCheckoutHoldUntil = make(map[string]time.Time)
+		o.refineCheckoutHoldCount = make(map[string]int)
+		o.refineCheckoutHoldFP = make(map[string]string)
+	}
+	o.refineCheckoutHoldCount[entry.Issue.ID]++
+	delay := computeBackoffDelay(o.refineCheckoutHoldCount[entry.Issue.ID], o.workflowManager.Config().Agent.MaxRetryBackoffMS)
+	o.refineCheckoutHoldUntil[entry.Issue.ID] = time.Now().Add(time.Duration(delay) * time.Millisecond)
+	o.refineCheckoutHoldFP[entry.Issue.ID] = declarationFingerprint(entry.Issue.Description, entry.TargetBranch)
+	log.Warn("refinement checkout failed for the declared target branch, holding issue", slog.String("kind", jobKindRefinement))
+}
+
+// declarationFingerprint identifies one issue body's declaration for
+// backoff invalidation: editing or removing the declaration changes
+// it, so the next poll tries the new declaration instead of waiting
+// out the old one's backoff.
+func declarationFingerprint(description, branch string) string {
+	sum := sha256.Sum256([]byte(description))
+	return hex.EncodeToString(sum[:])[:16] + "|" + branch
+}
+
+// clearRefineCheckoutHold drops the checkout backoff for an issue.
+// It runs only after a successful checkout, when the declaration
+// changes, or when the issue leaves the candidate set; planning a
+// dispatch never clears it, so repeated failures keep growing it.
+func (o *Orchestrator) clearRefineCheckoutHold(issueID string) {
+	delete(o.refineCheckoutHoldUntil, issueID)
+	delete(o.refineCheckoutHoldCount, issueID)
+	delete(o.refineCheckoutHoldFP, issueID)
+}
+
+// pruneRefineCheckoutHolds drops backoff state for issues outside
+// the current candidate set, so the hold maps stay bounded by the
+// issues Sortie is actively considering.
+func (o *Orchestrator) pruneRefineCheckoutHolds(candidates []domain.Issue) {
+	if len(o.refineCheckoutHoldUntil) == 0 {
+		return
+	}
+	active := make(map[string]struct{}, len(candidates))
+	for _, issue := range candidates {
+		active[issue.ID] = struct{}{}
+	}
+	for issueID := range o.refineCheckoutHoldUntil {
+		if _, ok := active[issueID]; !ok {
+			o.clearRefineCheckoutHold(issueID)
+		}
+	}
+}
+
+func resolveTargetBranchPlan(gate config.ReadinessGate, issue domain.Issue) targetBranchPlan {
+	configured := strings.TrimSpace(gate.BaseBranch)
+	if configured == "" {
+		configured = config.DefaultBaseBranch
+	}
+	plan := targetBranchPlan{Configured: configured, Enforced: gate.TargetBranchFromIssueBody}
+	if !plan.Enforced {
+		plan.Branch = configured
+		return plan
+	}
+	resolution, err := domain.ResolveTargetBranch(issue, configured, true)
+	if err != nil {
+		plan.Err = err
+		return plan
+	}
+	plan.Branch = resolution.Branch
+	plan.Declared = resolution.Declared
+	return plan
+}
+
 // refinePlan is the gate's decision for one issue that is about to dispatch.
 type refinePlan struct {
 	Action     refineAction
@@ -97,6 +246,17 @@ type refinePlan struct {
 	BillingMode string
 	// Stage is the pipeline stage this plan dispatches.
 	Stage config.ReadinessStageConfig
+	// TargetBranchPlan is the dispatch's frozen target-branch
+	// resolution; the dispatch site carries it to the worker in the
+	// dispatch context and onto the running entry.
+	TargetBranchPlan targetBranchPlan
+	// RefinementSnapshot is the refinement record as read before this
+	// plan marked a stage started. A declared-branch checkout failure
+	// restores it so the pass is not consumed; nil with
+	// RefinementSnapshotFound false means no record predated the
+	// dispatch.
+	RefinementSnapshot      *storage.RefinementRecord
+	RefinementSnapshotFound bool
 }
 
 // dispatchOverride is read by the worker from the dispatch context. The
@@ -150,6 +310,9 @@ type refinementExit struct {
 	AgentKind string
 	Model     string
 	Effort    string
+	// TargetBranch is the target branch resolved at planning time
+	// for this dispatch; empty on paths that did not resolve one.
+	TargetBranch string
 	// Provider is the resolved stage telemetry provider label.
 	Provider string
 	// CostUSD and CostStatus are the run's recorded cost, when priced.
@@ -184,15 +347,42 @@ func gateApplies(cfg config.ServiceConfig, resolution DispatchResolution) bool {
 
 // planRefinement decides the gate for one issue that has passed the lane's
 // own dispatch checks. refineNone means the gate does not apply.
-func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, resolution DispatchResolution, cfg config.ServiceConfig, log *slog.Logger) refinePlan {
-	if !gateApplies(cfg, resolution) {
-		return refinePlan{Action: refineNone}
-	}
+func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, resolution DispatchResolution, cfg config.ServiceConfig, log *slog.Logger) (plan refinePlan) {
 	if log == nil {
 		log = logging.WithIssue(o.logger, issue.ID, issue.Identifier)
 	}
+	// Resolve the target branch once, from this configuration
+	// snapshot. The result rides the returned plan to the dispatch
+	// site and into the worker, so execution never re-resolves from a
+	// reloaded configuration.
+	tbPlan := resolveTargetBranchPlan(cfg.Readiness.Gate, issue)
+	var snapshot *storage.RefinementRecord
+	snapshotFound := false
+	defer func() {
+		plan.TargetBranchPlan = tbPlan
+		if snapshot != nil {
+			plan.RefinementSnapshot = snapshot
+			plan.RefinementSnapshotFound = snapshotFound
+		}
+	}()
+	// A malformed target-branch declaration fails closed before any
+	// hook or session and consumes no refinement pass, whether or not
+	// the gate applies to this lane.
+	if tbPlan.Err != nil {
+		o.logTargetBranchHold(log, issue, domain.TargetBranchErrorKind(tbPlan.Err))
+		return refinePlan{Action: refineHold}
+	}
+	o.clearTargetBranchHold(issue.ID)
+	if !gateApplies(cfg, resolution) {
+		return refinePlan{Action: refineNone}
+	}
 	gate := cfg.Readiness.Gate
 	rec, found, err := o.store.GetRefinement(ctx, issue.ID)
+	if err == nil {
+		snap := rec
+		snapshot = &snap
+		snapshotFound = found
+	}
 	if err != nil {
 		log.Warn("refinement record read failed, holding issue", slog.Any("error", err))
 		return refinePlan{Action: refineHold}
@@ -227,7 +417,25 @@ func (o *Orchestrator) planRefinement(ctx context.Context, issue domain.Issue, r
 		return refinePlan{Action: refineLane, Override: specOverride(rec.Spec)}
 	}
 
-	scored := issueWithSpec(issue, rec.Spec)
+	// An edited or removed declaration invalidates a checkout
+	// backoff taken for the previous declaration, so the new one is
+	// tried on this poll.
+	if fp, held := o.refineCheckoutHoldFP[issue.ID]; held && fp != declarationFingerprint(issue.Description, tbPlan.Branch) {
+		o.clearRefineCheckoutHold(issue.ID)
+	}
+	// A declared-branch checkout failure holds the issue with a
+	// bounded backoff (set when the failed attempt exited) so the
+	// scratch clone does not rerun on every poll. The hold precedes
+	// scoring, so neither a refinement nor a lane session starts.
+	if until, held := o.refineCheckoutHeld(issue.ID); held {
+		log.Info("refinement held by checkout backoff",
+			slog.String("kind", jobKindRefinement),
+			slog.Time("hold_until", until),
+		)
+		return refinePlan{Action: refineHold}
+	}
+
+	scored := issueWithSpec(issue, rec.Spec, tbPlan.Branch)
 	report, ok := noteIssueReadiness(ctx, readinessNote{
 		Issue:   scored,
 		Config:  cfg.Readiness,
@@ -313,7 +521,7 @@ func (o *Orchestrator) planStageDispatch(ctx context.Context, issue domain.Issue
 	if stage.Kind == config.StageKindSpecEval {
 		templateID = specEvalTemplateID
 	}
-	readinessCtx := buildReadinessContext(report, rec, stage)
+	readinessCtx := buildReadinessContext(report, rec, stage, resolvedTargetBranchOrConfigured(cfg, issue))
 	rec.IssueID = issue.ID
 	rec.Status = storage.RefinementStarted
 	rec.CurrentStage = stage.Name
@@ -504,7 +712,7 @@ func containsFold(list []string, value string) bool {
 // buildReadinessContext assembles the template context one stage runs
 // with: the deterministic report, prior stage verdicts and gaps, and
 // the latest refined spec body.
-func buildReadinessContext(report readiness.Report, rec storage.RefinementRecord, stage config.ReadinessStageConfig) prompt.ReadinessContext {
+func buildReadinessContext(report readiness.Report, rec storage.RefinementRecord, stage config.ReadinessStageConfig, branch string) prompt.ReadinessContext {
 	criteria := make([]prompt.ReadinessCriterion, 0, len(report.Criteria))
 	for _, c := range report.Criteria {
 		criteria = append(criteria, prompt.ReadinessCriterion{
@@ -530,7 +738,7 @@ func buildReadinessContext(report readiness.Report, rec storage.RefinementRecord
 		DesignUnsettled: report.DesignUnsettled,
 		Criteria:        criteria,
 		PriorStages:     prior,
-		CurrentSpec:     refinedSpecBody(rec.Spec),
+		CurrentSpec:     refinedSpecBody(rec.Spec, branch),
 		StageName:       stage.Name,
 		StageKind:       stage.Kind,
 	}
@@ -538,8 +746,8 @@ func buildReadinessContext(report readiness.Report, rec storage.RefinementRecord
 
 // refinedSpecBody extracts the sanitized spec body from a stored
 // refined-spec comment, or returns the sanitized text itself.
-func refinedSpecBody(stored string) string {
-	cleaned, _ := readiness.SanitizeSpec(stored)
+func refinedSpecBody(stored string, branch string) string {
+	cleaned, _ := readiness.SanitizeSpecForBranch(stored, branch)
 	cleaned = strings.TrimSpace(cleaned)
 	if cleaned == "" {
 		return ""
@@ -624,8 +832,8 @@ func hasLabel(labels []string, label string) bool {
 	return false
 }
 
-func issueWithSpec(issue domain.Issue, spec string) domain.Issue {
-	spec, _ = readiness.SanitizeSpec(spec)
+func issueWithSpec(issue domain.Issue, spec string, branch string) domain.Issue {
+	spec, _ = readiness.SanitizeSpecForBranch(spec, branch)
 	spec = strings.TrimSpace(spec)
 	comments := issue.Comments
 	found := false
@@ -635,7 +843,7 @@ func issueWithSpec(issue domain.Issue, spec string) domain.Issue {
 			continue
 		}
 		found = true
-		cleaned, n := readiness.SanitizeSpec(c.Body)
+		cleaned, n := readiness.SanitizeSpecForBranch(c.Body, branch)
 		if n == 0 {
 			continue
 		}
@@ -859,7 +1067,11 @@ func (o *Orchestrator) finishRefinementStage(ctx context.Context, done refinemen
 		o.parkRefinement(ctx, done.Issue, rec, "open_question", parsed.Questions, log)
 		return "open_question"
 	case readiness.OutcomeSpec:
-		spec := readiness.RenderSpecComment(o.sanitizeRefinementOutput(parsed.Spec, log))
+		branch := done.TargetBranch
+		if branch == "" {
+			branch = resolvedTargetBranchOrConfigured(cfg, done.Issue)
+		}
+		spec := readiness.RenderSpecComment(o.sanitizeRefinementOutput(parsed.Spec, branch, log))
 		rec.IssueID = done.Issue.ID
 		rec.Spec = spec
 		rec.Detail = ""
@@ -974,7 +1186,7 @@ func (o *Orchestrator) hasEligibleDownstreamRefine(ctx context.Context, issue do
 		return false
 	}
 	report, ok := noteIssueReadiness(ctx, readinessNote{
-		Issue:   issueWithSpec(issue, rec.Spec),
+		Issue:   issueWithSpec(issue, rec.Spec, resolvedTargetBranchOrConfigured(cfg, issue)),
 		Config:  cfg.Readiness,
 		Tracker: o.trackerAdapter,
 		Logger:  log,
@@ -1013,7 +1225,7 @@ func (o *Orchestrator) hasEligibleDownstreamRefine(ctx context.Context, issue do
 func (o *Orchestrator) advanceRefinement(ctx context.Context, issue domain.Issue, rec storage.RefinementRecord, log *slog.Logger) {
 	cfg := o.workflowManager.Config()
 	report, ok := noteIssueReadiness(ctx, readinessNote{
-		Issue:   issueWithSpec(issue, rec.Spec),
+		Issue:   issueWithSpec(issue, rec.Spec, resolvedTargetBranchOrConfigured(cfg, issue)),
 		Config:  cfg.Readiness,
 		Tracker: o.trackerAdapter,
 		Logger:  log,
@@ -1190,7 +1402,7 @@ var refineClaudeToolPolicy = map[string]any{
 // remote_host_unsupported. Every outcome but ready leaves the session with
 // an empty directory, and the prompt tells it what to do then, so a
 // failed checkout never fails the one refinement pass.
-func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue, attempt int, sshHost, ruleName, path string, logger *slog.Logger, checkoutOverride *bool) string {
+func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue, attempt int, sshHost, ruleName, path string, logger *slog.Logger, checkoutOverride *bool, targetBranch string) string {
 	checkout := cfg.Readiness.Gate.RefineCheckout
 	if checkoutOverride != nil {
 		checkout = *checkoutOverride
@@ -1204,14 +1416,15 @@ func refineCheckoutOutcome(ctx context.Context, cfg config.ServiceConfig, issue 
 		return "remote_host_unsupported"
 	}
 	err := workspace.PopulateRefineScratch(ctx, workspace.RefineCheckoutParams{
-		Path:       path,
-		IssueID:    issue.ID,
-		Identifier: issue.Identifier,
-		Attempt:    attempt,
-		RuleName:   ruleName,
-		Script:     cfg.Hooks.AfterCreate,
-		TimeoutMS:  cfg.Hooks.TimeoutMS,
-		Logger:     logger,
+		Path:         path,
+		IssueID:      issue.ID,
+		Identifier:   issue.Identifier,
+		Attempt:      attempt,
+		RuleName:     ruleName,
+		TargetBranch: targetBranch,
+		Script:       cfg.Hooks.AfterCreate,
+		TimeoutMS:    cfg.Hooks.TimeoutMS,
+		Logger:       logger,
 	})
 	if err != nil {
 		logger.Warn("refinement checkout failed, the session runs without one",
@@ -1269,8 +1482,8 @@ func overlayRefineSettings(base AttemptSettings, agent config.RefineAgentConfig)
 	return base
 }
 
-func appendRefinedSpec(promptText, spec string) string {
-	spec, _ = readiness.SanitizeSpec(spec)
+func appendRefinedSpec(promptText, spec, branch string) string {
+	spec, _ = readiness.SanitizeSpecForBranch(spec, branch)
 	if strings.TrimSpace(spec) == "" || strings.Contains(promptText, readiness.RefinedMarker) {
 		return promptText
 	}
@@ -1280,8 +1493,8 @@ func appendRefinedSpec(promptText, spec string) string {
 // sanitizeRefinementOutput removes branch-history instructions before the
 // spec is posted, stored, or re-scored. A clean spec is returned unchanged
 // and logs nothing.
-func (o *Orchestrator) sanitizeRefinementOutput(spec string, log *slog.Logger) string {
-	cleaned, n := readiness.SanitizeSpec(spec)
+func (o *Orchestrator) sanitizeRefinementOutput(spec, branch string, log *slog.Logger) string {
+	cleaned, n := readiness.SanitizeSpecForBranch(spec, branch)
 	if n == 0 {
 		return cleaned
 	}
@@ -1310,7 +1523,7 @@ Deterministic readiness found these gaps (score {{ .readiness.score }}, {{ .read
 {{ end }}{{ end }}{{ if .readiness.current_spec }}An earlier stage drafted this spec. Keep what is sound and fix what is not:
 {{ .readiness.current_spec }}
 {{ end }}
-Your working directory holds a read-only checkout of the repository, cut from the default branch. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so, and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
+Your working directory holds a read-only checkout of the repository, cut from {{ .base_branch }}. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so, and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
 
 Use the checkout to ground the spec. Verify that every path, function, and type you name exists. Find the existing behaviour in the touched code that must stay intact. Find the production entry point that new tests must exercise.
 
@@ -1387,7 +1600,7 @@ Deterministic readiness score: {{ .readiness.score }} ({{ .readiness.verdict }})
 {{ if .readiness.prior_gaps }}Prior stage gaps:
 {{ range .readiness.prior_gaps }}- {{ .category }} ({{ .severity }}): {{ .description }}
 {{ end }}{{ end }}
-Your working directory holds a read-only checkout of the repository, cut from the default branch. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so in the summary and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
+Your working directory holds a read-only checkout of the repository, cut from {{ .base_branch }}. You can search and read it with the read-only tools this session provides. You cannot edit files, run commands, or reach the network, so do not try. If the working directory turns out to be empty or lacks the files you need, the checkout failed: say so in the summary and do not describe code you have not read. You have a limited number of turns, so search first, read only the files that matter, and write your answer before you run out.
 
 Verify that every path, function, and type the issue names exists. Check that the acceptance criteria are verifiable, the named files match the work, the test plan names a runnable check, and the scope is one change. Decide whether the design is settled: an open-ended investigation or an undecided fix approach is a gap, not a pass.
 
@@ -1409,17 +1622,32 @@ Answer with exactly one JSON object and nothing else, in this shape:
 
 Use "pass" only when a builder could implement from the issue and the checkout without guessing. Use "refine" when a spec pass could fix the gaps. Use "park" when a human must decide something first. A "refine" or "park" verdict must list its gaps or explain itself in the summary.`
 
-// refinementRenderOptions supplies base_branch to the refinement prompt.
-// Other templates do not receive the key.
-func refinementRenderOptions(cfg config.ServiceConfig, templateID string) []prompt.RenderOption {
-	if templateID != refinementTemplateID && templateID != specEvalTemplateID {
-		return nil
-	}
+// configuredBaseBranch is the static fallback target branch.
+func configuredBaseBranch(cfg config.ServiceConfig) string {
 	branch := strings.TrimSpace(cfg.Readiness.Gate.BaseBranch)
 	if branch == "" {
-		branch = config.DefaultBaseBranch
+		return config.DefaultBaseBranch
 	}
-	return []prompt.RenderOption{prompt.WithBaseBranch(branch)}
+	return branch
+}
+
+// effectiveTargetBranch resolves the target branch for one dispatch:
+// the issue's declared branch when the operator opted in, else the
+// configured base branch.
+func effectiveTargetBranch(cfg config.ServiceConfig, issue domain.Issue) (string, error) {
+	return domain.EffectiveTargetBranch(issue, configuredBaseBranch(cfg), cfg.Readiness.Gate.TargetBranchFromIssueBody)
+}
+
+// resolvedTargetBranchOrConfigured is effectiveTargetBranch with the
+// configured branch substituted when resolution fails. It serves only
+// cosmetic callers (the sanitizer note) that run after dispatch
+// validation has already refused an invalid declaration.
+func resolvedTargetBranchOrConfigured(cfg config.ServiceConfig, issue domain.Issue) string {
+	branch, err := effectiveTargetBranch(cfg, issue)
+	if err != nil {
+		return configuredBaseBranch(cfg)
+	}
+	return branch
 }
 
 // stageTemplate returns the compiled prompt for one stage: its

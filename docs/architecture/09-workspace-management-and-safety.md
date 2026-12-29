@@ -89,6 +89,9 @@ Hook environment variables available to all hooks:
 - `SORTIE_ISSUE_IDENTIFIER`: human-readable ticket key.
 - `SORTIE_WORKSPACE`: absolute path to the per-issue workspace directory.
 - `SORTIE_ATTEMPT`: current attempt number.
+- `SORTIE_TARGET_BRANCH`: the resolved target branch for the issue — the branch a `Target branch:` or `Base branch:` line in the issue description declares when `readiness.gate.target_branch_from_issue_body` is on, otherwise `readiness.gate.base_branch` (default `main`). It is set on every hook, including the refinement scratch `after_create`, and overrides any same-named variable inherited from the Sortie process environment. Sortie performs no checkout itself; a hook that checks out `origin/${SORTIE_TARGET_BRANCH}` fails when that remote branch does not exist, and no other branch is substituted.
+
+When a workspace is prepared for a hook-driven or populated run while `target_branch_from_issue_body` is on, Sortie records the resolved target branch in the workspace (`.sortie/target-branch`, with `.sortie/` gitignored); failing to write the record stops preparation before `before_run` (`after_create` may already have run), so no session starts against an unrecorded checkout. A later attempt that resolves to a different target branch fails before any hook runs, leaving the workspace untouched, with an error that names the recovery (restore the declaration or remove the workspace directory). With the setting off, no record is written or enforced and preparation behaves exactly as it did before the setting existed. A workspace that holds a checkout but has no record — created before the record existed — is accepted only when the resolved target equals the configured `base_branch`.
 
 Optional hook environment variables, present only when the corresponding value is set:
 

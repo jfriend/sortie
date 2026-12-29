@@ -393,8 +393,9 @@ func WithReadiness(rc ReadinessContext) RenderOption {
 }
 
 // WithBaseBranch returns a [RenderOption] that sets the "base_branch"
-// template variable. The refinement prompt uses it; other templates do
-// not receive the key unless a caller passes this option.
+// template variable to the dispatch's resolved target branch. Every
+// render carries the key (empty when no caller passes this option), so
+// templates may reference it on any dispatch.
 func WithBaseBranch(branch string) RenderOption {
 	return func(m map[string]any) {
 		m["base_branch"] = branch
@@ -403,7 +404,8 @@ func WithBaseBranch(branch string) RenderOption {
 
 // Render executes the template with the given inputs and returns the
 // rendered prompt string. The data map contains the top-level keys
-// "issue", "attempt", "run", "stage", "park", and "comment_feed", plus every key in [continuationKeys]
+// "issue", "attempt", "run", "stage", "park", "comment_feed" and
+// "base_branch" (empty unless [WithBaseBranch] sets it), plus every key in [continuationKeys]
 // (currently "ci_failure", "review_comments", "bot_review_comments",
 // "merge_conflict", "label_review", "label_fix").
 // Continuation keys and "park" default to nil when no [RenderOption]
@@ -423,6 +425,7 @@ func (t *Template) Render(issue map[string]any, attempt any, run RunContext, opt
 		"park":         nil,
 		"comment_feed": commentFeedContextToMap(CommentFeedContext{}),
 		"readiness":    readinessContextToMap(ReadinessContext{}),
+		"base_branch":  "",
 	}
 	for _, k := range continuationKeys {
 		templateVars[k.name] = nil

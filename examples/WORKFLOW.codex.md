@@ -22,10 +22,19 @@ workspace:
 
 hooks:
   after_create: |
-    git clone --depth 1 $SORTIE_REPO_URL .
+    git clone --depth 1 "$SORTIE_REPO_URL" .
+    git fetch origin --depth=1 "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
+    if [ "${SORTIE_REFINE:-}" = "1" ]; then git checkout --detach "origin/${SORTIE_TARGET_BRANCH}" || exit 1; fi
   before_run: |
-    git fetch origin main
-    git checkout -B "sortie/$SORTIE_ISSUE_IDENTIFIER" origin/main
+    git fetch origin "+refs/heads/${SORTIE_TARGET_BRANCH}:refs/remotes/origin/${SORTIE_TARGET_BRANCH}" || exit 1
+    git fetch origin "+refs/heads/sortie/${SORTIE_ISSUE_IDENTIFIER}:refs/remotes/origin/sortie/${SORTIE_ISSUE_IDENTIFIER}" || true
+    if git rev-parse --verify -q "refs/heads/sortie/${SORTIE_ISSUE_IDENTIFIER}" >/dev/null 2>&1; then
+      git checkout "sortie/${SORTIE_ISSUE_IDENTIFIER}"
+    elif git rev-parse --verify -q "refs/remotes/origin/sortie/${SORTIE_ISSUE_IDENTIFIER}" >/dev/null 2>&1; then
+      git checkout -B "sortie/${SORTIE_ISSUE_IDENTIFIER}" "origin/sortie/${SORTIE_ISSUE_IDENTIFIER}"
+    else
+      git checkout -B "sortie/${SORTIE_ISSUE_IDENTIFIER}" "origin/${SORTIE_TARGET_BRANCH}"
+    fi
   after_run: |
     git add -A
     git diff --cached --quiet || \
@@ -136,6 +145,7 @@ Before making changes, read:
 3. Write or update tests to cover the new behavior.
 4. Run verification commands and fix any failures.
 5. If the task is complete, confirm by reviewing your changes.
+6. Open a pull request targeting `{{ .base_branch }}` as its base branch.
 {{ end }}
 
 {{ if .run.is_continuation }}

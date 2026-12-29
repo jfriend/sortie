@@ -28,6 +28,7 @@ func evaluateProtectedPaths(ctx context.Context, result WorkerResult) (bool, str
 		Patterns:        result.ProtectedPaths.ProtectedPaths,
 		AlsoSince:       since,
 		IncludeWorktree: true,
+		TargetBranch:    result.TargetBranch,
 	})
 	if err != nil {
 		return true, fmt.Sprintf("protected path check failed: %s", err.Error())

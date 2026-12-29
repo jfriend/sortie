@@ -88,7 +88,7 @@ func workerResultKeyValue(lit *ast.CompositeLit, key string) ast.Expr {
 
 func isValidExitKindExpr(e ast.Expr) bool {
 	if id, ok := e.(*ast.Ident); ok {
-		return id.Name == "WorkerExitNormal" || id.Name == "WorkerExitError" || id.Name == "WorkerExitCancelled"
+		return id.Name == "WorkerExitNormal" || id.Name == "WorkerExitError" || id.Name == "WorkerExitCancelled" || id.Name == "WorkerExitHold"
 	}
 	call, ok := e.(*ast.CallExpr)
 	if !ok {

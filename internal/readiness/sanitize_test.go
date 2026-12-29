@@ -108,6 +108,33 @@ func TestSanitizeSpecCodeFenceMixedCaseAndPastTense(t *testing.T) {
 	}
 }
 
+func TestSanitizeSpecForBranchNamesTheBranch(t *testing.T) {
+	t.Parallel()
+
+	in := "- rebase on the latest origin/main\n"
+	got, n := SanitizeSpecForBranch(in, "epic/PROJ-1")
+	if n != 1 {
+		t.Fatalf("removed = %d, want 1", n)
+	}
+	want := RemovedHistoryNoteForBranch("epic/PROJ-1")
+	if !strings.Contains(got, want) || strings.Contains(got, RemovedHistoryNote) {
+		t.Fatalf("note = %q, want the epic note only:\n%s", got, want)
+	}
+	again, n2 := SanitizeSpecForBranch(got, "epic/PROJ-1")
+	if n2 != 0 || again != got {
+		t.Fatalf("second pass removed %d:\n%s", n2, again)
+	}
+	// A note stored against the epic branch survives a default-branch
+	// pass (the comment-feed path), instead of being rewritten to main.
+	again, n3 := SanitizeSpec(got)
+	if n3 != 0 || again != got {
+		t.Fatalf("default pass over epic note removed %d:\n%s", n3, again)
+	}
+	if got, n := SanitizeSpecForBranch(in, ""); n != 1 || !strings.Contains(got, RemovedHistoryNote) {
+		t.Fatalf("empty branch note = %q (%d), want the default note", got, n)
+	}
+}
+
 func TestSanitizeSpecForcePushForms(t *testing.T) {
 	t.Parallel()
 

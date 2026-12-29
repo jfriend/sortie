@@ -10149,3 +10149,190 @@ func TestRunWorkerAttempt_VerificationAmountsAddToWorkingSessionAmounts(t *testi
 		})
 	}
 }
+
+// TestRunWorkerAttempt_HooksExportConfiguredBranchWhenSettingOff
+// verifies the coding hooks receive the resolved (configured) branch
+// as SORTIE_TARGET_BRANCH even with target_branch_from_issue_body
+// off, so hooks written for the setting keep working by default.
+func TestRunWorkerAttempt_HooksExportConfiguredBranchWhenSettingOff(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	dir := t.TempDir()
+	afterCreateSeen := filepath.Join(dir, "after_create.txt")
+	beforeRunSeen := filepath.Join(dir, "before_run.txt")
+	cfg := defaultWorkerConfig(root)
+	cfg.Readiness.Gate = config.DefaultReadinessGate()
+	cfg.Readiness.Gate.BaseBranch = "main"
+	cfg.Hooks.AfterCreate = `printf "%s" "$SORTIE_TARGET_BRANCH" > "` + afterCreateSeen + `"`
+	cfg.Hooks.BeforeRun = `printf "%s" "$SORTIE_TARGET_BRANCH" > "` + beforeRunSeen + `"`
+	issue := workerTestIssue()
+	issue.Description = "Target branch: epic/IGNORED-1\n"
+	ec := newExitCapture()
+	RunWorkerAttempt(context.Background(), issue, nil, WorkerDeps{
+		TrackerAdapter: &mockTrackerAdapter{},
+		AgentAdapter: &mockAgentAdapter{
+			startSessionFn: func(_ context.Context, _ domain.StartSessionParams) (domain.Session, error) {
+				return domain.Session{ID: "sess-1"}, nil
+			},
+			runTurnFn: func(_ context.Context, _ domain.Session, _ domain.RunTurnParams) (domain.TurnResult, error) {
+				return domain.TurnResult{ExitReason: domain.EventTurnCompleted}, nil
+			},
+		},
+		ConfigFunc:             func() config.ServiceConfig { return cfg },
+		PromptTemplateByIDFunc: func(_ string) *prompt.Template { return mustParseTemplate(t, "{{ .issue.title }}") },
+		OnEvent:                func(_ string, _ domain.AgentEvent) {},
+		OnExit:                 ec.onExit,
+		Logger:                 discardLogger(),
+	})
+	result := ec.waitResult(t)
+	if result.ExitKind != WorkerExitNormal {
+		t.Fatalf("exit = %s %v, want normal", result.ExitKind, result.Error)
+	}
+	for name, path := range map[string]string{"after_create": afterCreateSeen, "before_run": beforeRunSeen} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%s hook did not run: %v", name, err)
+		}
+		if string(data) != "main" {
+			t.Errorf("%s saw SORTIE_TARGET_BRANCH %q, want the configured branch main", name, data)
+		}
+	}
+}
+
+func TestRunWorkerAttempt_InvalidDeclarationIsTypedHold(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	cfg := defaultWorkerConfig(root)
+	cfg.Readiness.Gate = config.DefaultReadinessGate()
+	cfg.Readiness.Gate.TargetBranchFromIssueBody = true
+	issue := workerTestIssue()
+	issue.Description = "body\nTarget branch: epic/x;rm\n"
+	sessionStarted := false
+	ec := newExitCapture()
+	RunWorkerAttempt(context.Background(), issue, nil, WorkerDeps{
+		TrackerAdapter: &mockTrackerAdapter{},
+		AgentAdapter: &mockAgentAdapter{
+			startSessionFn: func(_ context.Context, _ domain.StartSessionParams) (domain.Session, error) {
+				sessionStarted = true
+				return domain.Session{ID: "sess-1"}, nil
+			},
+		},
+		ConfigFunc:             func() config.ServiceConfig { return cfg },
+		PromptTemplateByIDFunc: func(_ string) *prompt.Template { return mustParseTemplate(t, "{{ .issue.title }}") },
+		OnEvent:                func(_ string, _ domain.AgentEvent) {},
+		OnExit:                 ec.onExit,
+		Logger:                 discardLogger(),
+	})
+	result := ec.waitResult(t)
+	if result.ExitKind != WorkerExitHold {
+		t.Fatalf("exit kind = %q, want a typed hold (no budget-counting failure)", result.ExitKind)
+	}
+	if sessionStarted {
+		t.Error("session started, want no session on a held declaration")
+	}
+
+	// A reaction dispatch carries the planning-time hold frozen in
+	// its deps; even with the live setting now off, the frozen hold
+	// refuses the session the same way.
+	sessionStarted = false
+	offCfg := defaultWorkerConfig(root)
+	offCfg.Readiness.Gate = config.DefaultReadinessGate()
+	ec2 := newExitCapture()
+	RunWorkerAttempt(context.Background(), issue, nil, WorkerDeps{
+		TrackerAdapter: &mockTrackerAdapter{},
+		AgentAdapter: &mockAgentAdapter{
+			startSessionFn: func(_ context.Context, _ domain.StartSessionParams) (domain.Session, error) {
+				sessionStarted = true
+				return domain.Session{ID: "sess-1"}, nil
+			},
+		},
+		ConfigFunc:             func() config.ServiceConfig { return offCfg },
+		PromptTemplateByIDFunc: func(_ string) *prompt.Template { return mustParseTemplate(t, "{{ .issue.title }}") },
+		OnEvent:                func(_ string, _ domain.AgentEvent) {},
+		OnExit:                 ec2.onExit,
+		Logger:                 discardLogger(),
+		TargetBranchResolved:   true,
+		TargetBranchEnforced:   true,
+		TargetBranchConfigured: "main",
+		TargetBranchHoldKind:   "invalid",
+	})
+	result = ec2.waitResult(t)
+	if result.ExitKind != WorkerExitHold {
+		t.Fatalf("frozen hold exit kind = %q, want a typed hold", result.ExitKind)
+	}
+	if sessionStarted {
+		t.Error("session started on a frozen hold, want no session")
+	}
+}
+
+func TestRunWorkerAttempt_AfterRunSeesTargetBranch(t *testing.T) {
+	tests := []struct {
+		name     string
+		panicRun bool
+		freeze   bool
+	}{
+		{name: "normal exit"},
+		{name: "panic exit", panicRun: true},
+		{name: "frozen resolution wins over a reload", freeze: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SORTIE_TARGET_BRANCH", "")
+			root := t.TempDir()
+			out := filepath.Join(t.TempDir(), "seen.txt")
+			cfg := defaultWorkerConfig(root)
+			cfg.Readiness.Gate = config.DefaultReadinessGate()
+			cfg.Readiness.Gate.TargetBranchFromIssueBody = true
+			cfg.Hooks.AfterRun = `printf "%s" "$SORTIE_TARGET_BRANCH" > "` + out + `"`
+			issue := workerTestIssue()
+			issue.Description = "Target branch: epic/TEST-1\n"
+			want := "epic/TEST-1"
+			if tc.freeze {
+				// Planning froze epic/FROZEN-1; the live config now
+				// declares epic/OTHER-1. Execution must use the
+				// frozen resolution, not a re-read.
+				issue.Description = "Target branch: epic/OTHER-1\n"
+				want = "epic/FROZEN-1"
+			}
+			runTurn := func(_ context.Context, _ domain.Session, _ domain.RunTurnParams) (domain.TurnResult, error) {
+				return domain.TurnResult{ExitReason: domain.EventTurnCompleted}, nil
+			}
+			if tc.panicRun {
+				runTurn = func(_ context.Context, _ domain.Session, _ domain.RunTurnParams) (domain.TurnResult, error) {
+					panic("boom")
+				}
+			}
+			deps := WorkerDeps{
+				TrackerAdapter: &mockTrackerAdapter{},
+				AgentAdapter: &mockAgentAdapter{
+					startSessionFn: func(_ context.Context, _ domain.StartSessionParams) (domain.Session, error) {
+						return domain.Session{ID: "sess-1"}, nil
+					},
+					runTurnFn: runTurn,
+				},
+				ConfigFunc:             func() config.ServiceConfig { return cfg },
+				PromptTemplateByIDFunc: func(_ string) *prompt.Template { return mustParseTemplate(t, "{{ .issue.title }}") },
+				OnEvent:                func(_ string, _ domain.AgentEvent) {},
+				Logger:                 discardLogger(),
+			}
+			if tc.freeze {
+				deps.TargetBranch = "epic/FROZEN-1"
+				deps.TargetBranchResolved = true
+				deps.TargetBranchDeclared = true
+				deps.TargetBranchEnforced = true
+				deps.TargetBranchConfigured = "main"
+			}
+			ec := newExitCapture()
+			deps.OnExit = ec.onExit
+			RunWorkerAttempt(context.Background(), issue, nil, deps)
+			ec.waitResult(t)
+			data, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatalf("after_run hook did not run: %v", err)
+			}
+			if string(data) != want {
+				t.Errorf("after_run saw SORTIE_TARGET_BRANCH %q, want %s", data, want)
+			}
+		})
+	}
+}

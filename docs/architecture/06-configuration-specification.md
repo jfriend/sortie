@@ -290,7 +290,8 @@ This section is intentionally redundant so a coding agent can implement the conf
 - `readiness.gate.lanes`: list of strings, default empty; a lane matches a dispatch rule's name or a label in that rule's `match.labels`
 - `readiness.gate.trigger`: `not_ready` (default) or `borderline`; `borderline` also holds `not_ready`
 - `readiness.gate.park_label`: string, default `needs-input`
-- `readiness.gate.base_branch`: string, default `main`; a branch name without spaces; the refinement prompt renders it as `origin/{{ .base_branch }}`
+- `readiness.gate.base_branch`: string, default `main`; a branch name without spaces; the default target branch when no issue-body declaration applies — the refinement prompt renders it as `origin/{{ .base_branch }}`, every prompt template receives it as `.base_branch`, and every hook receives it as `SORTIE_TARGET_BRANCH`
+- `readiness.gate.target_branch_from_issue_body`: boolean, default `false`; when true, a `Target branch:` or `Base branch:` line in the issue description overrides `base_branch` as the resolved target branch; a malformed, invalid, or ambiguous declaration holds the dispatch before any hook or session starts and does not consume the refinement pass
 - `readiness.gate.refine_agent.kind`: string, required when `enabled` is true; when non-empty, must be a registered agent kind on a load that has an agent-kind probe, and an unknown kind fails the load
 - `readiness.gate.refine_agent.model`: string, optional; on `agent-client-protocol` the runtime must confirm this session option, and the value is not copied into `args`
 - `readiness.gate.refine_agent.args`: list of non-empty strings, optional; replaces the kind's launch arguments for the refinement session; an empty list clears them; an absent key inherits them

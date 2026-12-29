@@ -51,6 +51,13 @@ func (s *Store) PutRefinement(ctx context.Context, rec storage.RefinementRecord)
 	return nil
 }
 
+func (s *Store) DeleteRefinement(ctx context.Context, issueID string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM issue_refinements WHERE issue_id = ?`, issueID); err != nil {
+		return fmt.Errorf("delete refinement %q: %w", issueID, err)
+	}
+	return nil
+}
+
 func encodeCompletedStages(stages []storage.CompletedStage) (string, error) {
 	if len(stages) == 0 {
 		return "[]", nil

@@ -372,6 +372,13 @@ func (s *stubStore) PutRefinement(_ context.Context, rec storage.RefinementRecor
 	return nil
 }
 
+func (s *stubStore) DeleteRefinement(_ context.Context, issueID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.refinements, issueID)
+	return nil
+}
+
 func (s *stubStore) ListPostedComments(context.Context, string) ([]string, error) {
 	return []string{}, nil
 }
