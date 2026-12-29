@@ -2134,49 +2134,63 @@ func TestHandleRetryTimer_SSHHostAcquisition(t *testing.T) {
 func TestIsStaleRetryTimer(t *testing.T) {
 	t.Parallel()
 
+	// Entries are built inside each subtest, after t.Parallel(), so
+	// the result cannot depend on how long the subtest waited to run:
+	// a queued subtest would otherwise see its own scheduled delay
+	// elapse before the check ran.
 	tests := []struct {
 		name  string
-		entry *RetryEntry
+		build func() *RetryEntry
 		want  bool
 	}{
 		{
 			name: "monotonic: freshly scheduled with long delay is stale",
-			entry: &RetryEntry{
-				scheduledAt:      time.Now(),
-				scheduledDelayMS: 60_000,
+			build: func() *RetryEntry {
+				return &RetryEntry{
+					scheduledAt:      time.Now(),
+					scheduledDelayMS: 60_000,
+				}
 			},
 			want: true,
 		},
 		{
 			name: "monotonic: delay already elapsed is not stale",
-			entry: &RetryEntry{
-				scheduledAt:      time.Now().Add(-2 * time.Second),
-				scheduledDelayMS: 1000,
+			build: func() *RetryEntry {
+				return &RetryEntry{
+					scheduledAt:      time.Now().Add(-2 * time.Second),
+					scheduledDelayMS: 1000,
+				}
 			},
 			want: false,
 		},
 		{
 			name: "monotonic: zero delay just scheduled is not stale",
-			entry: &RetryEntry{
-				scheduledAt:      time.Now().Add(-time.Millisecond),
-				scheduledDelayMS: 0,
+			build: func() *RetryEntry {
+				return &RetryEntry{
+					scheduledAt:      time.Now().Add(-time.Millisecond),
+					scheduledDelayMS: 0,
+				}
 			},
 			want: false,
 		},
 		{
 			name: "startup-reconstructed: always non-stale regardless of DueAtMS",
-			entry: &RetryEntry{
-				// scheduledAt left zero, as startup reconstruction leaves it.
-				DueAtMS: time.Now().UnixMilli() + 3_600_000,
+			build: func() *RetryEntry {
+				return &RetryEntry{
+					// scheduledAt left zero, as startup reconstruction leaves it.
+					DueAtMS: time.Now().UnixMilli() + 3_600_000,
+				}
 			},
 			want: false,
 		},
 		{
 			name: "startup-reconstructed: past DueAtMS also non-stale",
-			entry: &RetryEntry{
-				// Zero scheduledAt with a past DueAtMS: DueAtMS is
-				// irrelevant to the decision, still non-stale.
-				DueAtMS: time.Now().UnixMilli() - 10_000,
+			build: func() *RetryEntry {
+				return &RetryEntry{
+					// Zero scheduledAt with a past DueAtMS: DueAtMS is
+					// irrelevant to the decision, still non-stale.
+					DueAtMS: time.Now().UnixMilli() - 10_000,
+				}
 			},
 			want: false,
 		},
@@ -2186,9 +2200,10 @@ func TestIsStaleRetryTimer(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := isStaleRetryTimer(tt.entry)
+			entry := tt.build()
+			got := isStaleRetryTimer(entry)
 			if got != tt.want {
-				t.Errorf("isStaleRetryTimer(%+v) = %v, want %v", tt.entry, got, tt.want)
+				t.Errorf("isStaleRetryTimer(%+v) = %v, want %v", entry, got, tt.want)
 			}
 		})
 	}
