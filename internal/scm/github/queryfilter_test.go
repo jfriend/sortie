@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -166,6 +167,86 @@ func TestSetQueryFilter_ConcurrentFetches(t *testing.T) {
 		hasB := strings.Contains(q, "label:bbb")
 		if hasA == hasB {
 			t.Errorf("q = %q, want exactly one of label:aaa / label:bbb", q)
+		}
+	}
+}
+
+// TestSetQueryFilter_MultiPageMidFetchKeepsSnapshot flips the filter
+// while page 1 of a two-page search fetch is in flight. Page 2 must
+// still run under the snapshot taken at fetch start, and the flipped
+// filter applies from the next fetch.
+func TestSetQueryFilter_MultiPageMidFetchKeepsSnapshot(t *testing.T) {
+	t.Parallel()
+
+	searchFixture := loadFixture(t, "search.json")
+	var a *GitHubAdapter
+	var srvURL string
+	var mu sync.Mutex
+	var queries []string
+	flipped := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveLabelCatalog(w, r) {
+			return
+		}
+		q := r.URL.Query()
+		mu.Lock()
+		queries = append(queries, q.Get("q"))
+		flip := !flipped && q.Get("page") != "2"
+		if flip {
+			flipped = true
+		}
+		mu.Unlock()
+		if flip {
+			if err := a.SetQueryFilter("label:bbb"); err != nil {
+				t.Errorf("SetQueryFilter: %v", err)
+			}
+		}
+		if q.Get("page") == "2" {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"total_count":0,"items":[]}`)) //nolint:errcheck // test helper
+			return
+		}
+		next := q
+		next.Set("page", "2")
+		w.Header().Set("Link", fmt.Sprintf(`<%s/search/issues?%s>; rel="next"`, srvURL, next.Encode()))
+		w.WriteHeader(http.StatusOK)
+		w.Write(searchFixture) //nolint:errcheck // test helper
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cfg := validConfig(srv.URL)
+	cfg["query_filter"] = "label:aaa"
+	a = mustAdapter(t, cfg)
+
+	if _, err := a.FetchCandidateIssues(context.Background()); err != nil {
+		t.Fatalf("first FetchCandidateIssues: %v", err)
+	}
+	mu.Lock()
+	got := append([]string(nil), queries...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("first fetch made %d search requests, want 2 pages: %v", len(got), got)
+	}
+	for i, q := range got {
+		if !strings.Contains(q, "label:aaa") || strings.Contains(q, "label:bbb") {
+			t.Errorf("page %d q = %q, want label:aaa only (fetch snapshot)", i+1, q)
+		}
+	}
+
+	// The mid-fetch flip took effect, so the next fetch runs under it.
+	if _, err := a.FetchCandidateIssues(context.Background()); err != nil {
+		t.Fatalf("second FetchCandidateIssues: %v", err)
+	}
+	mu.Lock()
+	got = append([]string(nil), queries...)
+	mu.Unlock()
+	if len(got) != 4 {
+		t.Fatalf("after second fetch: %d search requests, want 4: %v", len(got), got)
+	}
+	for i, q := range got[2:] {
+		if !strings.Contains(q, "label:bbb") || strings.Contains(q, "label:aaa") {
+			t.Errorf("next fetch page %d q = %q, want label:bbb only", i+1, q)
 		}
 	}
 }

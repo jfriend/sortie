@@ -54,6 +54,15 @@ func (t *queryFilterRecordingTracker) snapshot() (calls, fetchFilters []string, 
 
 func newQueryFilterOrchestrator(t *testing.T, cfgTrackerFilter string, tracker *queryFilterRecordingTracker, logger *slog.Logger) (*Orchestrator, *stubWorkflowManager) {
 	t.Helper()
+	return newQueryFilterOrchestratorWithConstructed(t, cfgTrackerFilter, cfgTrackerFilter, tracker, logger)
+}
+
+// newQueryFilterOrchestratorWithConstructed builds an orchestrator whose
+// adapter was constructed with constructedFilter while the manager
+// already serves cfgTrackerFilter, as after a reload landing in the
+// boot window between adapter construction and orchestrator wiring.
+func newQueryFilterOrchestratorWithConstructed(t *testing.T, cfgTrackerFilter, constructedFilter string, tracker *queryFilterRecordingTracker, logger *slog.Logger) (*Orchestrator, *stubWorkflowManager) {
+	t.Helper()
 
 	cfg := lifecycleConfig(t.TempDir())
 	cfg.Tracker.QueryFilter = cfgTrackerFilter
@@ -64,12 +73,13 @@ func newQueryFilterOrchestrator(t *testing.T, cfgTrackerFilter string, tracker *
 	}
 
 	o := NewOrchestrator(OrchestratorParams{
-		State:           NewState(60000, cfg.Agent.MaxConcurrentAgents, 0, nil, AgentTotals{}),
-		Logger:          logger,
-		TrackerAdapter:  tracker,
-		AgentAdapter:    &mockAgentAdapter{},
-		WorkflowManager: wm,
-		Store:           &stubStore{},
+		State:              NewState(60000, cfg.Agent.MaxConcurrentAgents, 0, nil, AgentTotals{}),
+		Logger:             logger,
+		TrackerAdapter:     tracker,
+		TrackerQueryFilter: constructedFilter,
+		AgentAdapter:       &mockAgentAdapter{},
+		WorkflowManager:    wm,
+		Store:              &stubStore{},
 		PreflightParams: PreflightParams{
 			ReloadWorkflow:  func() error { return nil },
 			ConfigFunc:      wm.Config,
@@ -188,6 +198,30 @@ func TestApplyQueryFilterRejectedKeepsPreviousAndLogsNoValue(t *testing.T) {
 	}
 }
 
+// TestApplyQueryFilter_ReloadBeforeOrchestratorConstruction pins the boot
+// window: the adapter was constructed with label:constructed, a reload
+// then landed label:reloaded in the manager before the orchestrator was
+// built, and the first tick must still push label:reloaded into the
+// adapter the process actually serves from.
+func TestApplyQueryFilter_ReloadBeforeOrchestratorConstruction(t *testing.T) {
+	t.Parallel()
+
+	tracker := &queryFilterRecordingTracker{mockTrackerAdapter: &mockTrackerAdapter{}, current: "label:constructed"}
+	o, _ := newQueryFilterOrchestratorWithConstructed(t, "label:reloaded", "label:constructed", tracker, nil)
+
+	o.handleTick(context.Background())
+	calls, fetchFilters, current := tracker.snapshot()
+	if len(calls) != 1 || calls[0] != "label:reloaded" {
+		t.Fatalf("first tick: setter calls = %v, want [label:reloaded] (the adapter was built with label:constructed)", calls)
+	}
+	if current != "label:reloaded" {
+		t.Fatalf("first tick: adapter filter = %q, want label:reloaded", current)
+	}
+	if len(fetchFilters) != 1 || fetchFilters[0] != "label:reloaded" {
+		t.Fatalf("first tick: fetch filters = %v, want [label:reloaded]", fetchFilters)
+	}
+}
+
 func TestValidateConfigForPromotion_QueryFilterGate(t *testing.T) {
 	t.Parallel()
 
@@ -210,14 +244,24 @@ func TestValidateConfigForPromotion_QueryFilterGate(t *testing.T) {
 
 	t.Run("query_filter error blocks promotion", func(t *testing.T) {
 		t.Parallel()
-		meta := metaWithDiag(registry.ValidationDiag{Severity: "error", Check: "tracker.query_filter.invalid", Message: "bad filter"})
-		err := ValidateConfigForPromotion(cfgWithFilter("bad"), meta)
+		// The adapter diagnostic quotes filter text (here the reserved
+		// key name); the promotion error reaches runtime logs and the
+		// health payload, so it must carry a fixed message instead and
+		// keep the detail on the offline validate path.
+		meta := metaWithDiag(registry.ValidationDiag{Severity: "error", Check: "tracker.query_filter.invalid", Message: `linear: tracker.query_filter must not contain a reserved key "state"`})
+		err := ValidateConfigForPromotion(cfgWithFilter(`{"state": {}}`), meta)
 		var cfgErr *config.ConfigError
 		if !errors.As(err, &cfgErr) {
 			t.Fatalf("error = %v, want *config.ConfigError", err)
 		}
 		if cfgErr.Field != "tracker.query_filter" || cfgErr.Check != "tracker.query_filter.invalid" {
 			t.Errorf("ConfigError = %+v, want field tracker.query_filter check tracker.query_filter.invalid", cfgErr)
+		}
+		if strings.Contains(err.Error(), `"state"`) {
+			t.Errorf("error = %q, must not copy filter text from the adapter diagnostic", err.Error())
+		}
+		if !strings.Contains(cfgErr.Message, "tracker.query_filter") || !strings.Contains(cfgErr.Message, "sortie validate") {
+			t.Errorf("message = %q, want the setting named and a pointer to sortie validate", cfgErr.Message)
 		}
 	})
 

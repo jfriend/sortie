@@ -163,6 +163,27 @@ func resolveServerHost(hostFlag string, hostFlagSet bool, serverSection map[stri
 	return hostStr, nil
 }
 
+// restartOnlyShadowedKeys names the settings an explicit CLI flag
+// shadows: the CLI-resolved value applies whatever the workflow says,
+// so a workflow edit to such a setting changes nothing at runtime and
+// must not trip the restart-only reload warning.
+func restartOnlyShadowedKeys(portSet, hostSet, levelSet, formatSet bool) []string {
+	var keys []string
+	if portSet {
+		keys = append(keys, "server.port")
+	}
+	if hostSet {
+		keys = append(keys, "server.host")
+	}
+	if levelSet {
+		keys = append(keys, "logging.level")
+	}
+	if formatSet {
+		keys = append(keys, "logging.format")
+	}
+	return keys
+}
+
 // hasServerPortExtension reports whether the server extension section
 // contains a port key. The check is presence-based: even server.port
 // matching the default counts as explicit configuration.

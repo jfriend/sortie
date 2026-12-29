@@ -7,12 +7,15 @@ import (
 
 // RestartOnlySnapshot captures the effective values of the settings a
 // running process cannot re-apply after construction: the tracker
-// connection fields the adapter was built from, the frozen reaction and
-// provider configuration, and the database, server, and logging
-// settings read once at startup. Each setting maps to a fingerprint of
-// its effective value after environment expansion, so two snapshots
-// compare by fingerprint only. A fingerprint is internal state: it is
-// never logged and never serialized.
+// connection fields the adapter was built from, the extension block of
+// every provider kind an adapter was constructed from (the tracker
+// kind, the CI provider, every reaction provider, and the label
+// command provider), the frozen reaction configuration, and the
+// database, server, and logging settings read once at startup. Each
+// setting maps to a fingerprint of its effective value after
+// environment expansion, so two snapshots compare by fingerprint only.
+// A fingerprint is internal state: it is never logged and never
+// serialized.
 func (c ServiceConfig) RestartOnlySnapshot() map[string]string {
 	snapshot := map[string]string{
 		"tracker.kind":        fingerprint(c.Tracker.Kind),
@@ -27,6 +30,33 @@ func (c ServiceConfig) RestartOnlySnapshot() map[string]string {
 	if c.Tracker.Kind != "" {
 		if section, ok := c.extensions[c.Tracker.Kind]; ok && section != nil {
 			snapshot["tracker."+c.Tracker.Kind] = fingerprint(section)
+		}
+	}
+
+	// Adapters are also frozen at construction from the extension
+	// blocks named by their providers: the CI provider, every
+	// reaction's provider, and the label commands provider each merged
+	// their block into a constructor at startup. Track the union of
+	// those blocks under their top-level names, deduplicated against
+	// the tracker kind above.
+	providers := map[string]bool{}
+	if c.CIFeedback.Kind != "" {
+		providers[c.CIFeedback.Kind] = true
+	}
+	for _, reaction := range c.Reactions {
+		if reaction.Provider != "" {
+			providers[reaction.Provider] = true
+		}
+	}
+	if c.LabelCommands.Provider != "" {
+		providers[c.LabelCommands.Provider] = true
+	}
+	for kind := range providers {
+		if kind == c.Tracker.Kind {
+			continue
+		}
+		if section, ok := c.extensions[kind]; ok && section != nil {
+			snapshot[kind] = fingerprint(section)
 		}
 	}
 
@@ -53,6 +83,19 @@ func (c ServiceConfig) RestartOnlySnapshot() map[string]string {
 	}
 	snapshot["reactions.label_commands"] = fingerprint(c.LabelCommands)
 
+	return snapshot
+}
+
+// RestartOnlySnapshotExcluding returns RestartOnlySnapshot with the
+// named settings removed. A setting an explicit CLI flag shadows
+// keeps its CLI-resolved value no matter what the workflow says, so
+// its workflow value must not participate in the restart-only
+// comparison; callers pass those setting names here.
+func (c ServiceConfig) RestartOnlySnapshotExcluding(excluded map[string]bool) map[string]string {
+	snapshot := c.RestartOnlySnapshot()
+	for name := range excluded {
+		delete(snapshot, name)
+	}
 	return snapshot
 }
 

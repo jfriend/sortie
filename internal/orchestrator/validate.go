@@ -73,10 +73,14 @@ func checkQueryFilterForPromotion(cfg config.ServiceConfig, meta registry.Tracke
 	}
 	for _, d := range meta.ValidateTrackerConfig(fields) {
 		if d.Check == "tracker.query_filter.invalid" && d.Severity != "warning" {
+			// Fixed message: this error reaches runtime logs and the
+			// health payload, while the adapter diagnostic can quote
+			// the filter text itself. The detailed diagnostic stays
+			// on the offline validate path.
 			return &config.ConfigError{
 				Field:   "tracker.query_filter",
 				Check:   d.Check,
-				Message: d.Message,
+				Message: "tracker.query_filter is invalid; run `sortie validate` for the detailed diagnostic",
 			}
 		}
 	}

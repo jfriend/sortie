@@ -141,19 +141,27 @@ type unaccountedTurnsMsg struct {
 // OrchestratorParams holds the construction-time dependencies for
 // [NewOrchestrator]. All fields are required unless documented otherwise.
 type OrchestratorParams struct {
-	State           *State
-	Logger          *slog.Logger
-	TrackerAdapter  domain.TrackerAdapter
-	TrackerKind     string
-	TrackerProject  string
-	AgentAdapter    domain.AgentAdapter
-	WorkflowManager WorkflowManager
-	Store           OrchestratorStore
-	PreflightParams PreflightParams
-	Observers       []Observer
-	Metrics         domain.Metrics
-	ToolRegistry    *domain.ToolRegistry
-	HostPool        *HostPool
+	State          *State
+	Logger         *slog.Logger
+	TrackerAdapter domain.TrackerAdapter
+	TrackerKind    string
+	TrackerProject string
+
+	// TrackerQueryFilter is the tracker.query_filter value the tracker
+	// adapter was actually constructed with. The poll tick seeds its
+	// applied-filter tracking from this value, never from a later
+	// manager read: the workflow watcher is already running while the
+	// adapter is built, so a reload landing in that window must still
+	// reach the adapter on the first tick.
+	TrackerQueryFilter string
+	AgentAdapter       domain.AgentAdapter
+	WorkflowManager    WorkflowManager
+	Store              OrchestratorStore
+	PreflightParams    PreflightParams
+	Observers          []Observer
+	Metrics            domain.Metrics
+	ToolRegistry       *domain.ToolRegistry
+	HostPool           *HostPool
 
 	// Rates are the rates in force at startup. Nil prices nothing.
 	Rates *pricing.Rates
@@ -538,12 +546,10 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 
 	handoffParkingLabel := defaultHandoffParkingLabel
 	var ciTriage config.ReactionTriageConfig
-	initialQueryFilter := ""
 	if params.WorkflowManager != nil {
 		startCfg := params.WorkflowManager.Config()
 		handoffParkingLabel = resolveHandoffParkingLabel(startCfg.Reactions)
 		ciTriage = startCfg.CIFeedback.Triage
-		initialQueryFilter = startCfg.Tracker.QueryFilter
 	}
 
 	o := &Orchestrator{
@@ -552,8 +558,8 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 		trackerAdapter:                    params.TrackerAdapter,
 		trackerKind:                       params.TrackerKind,
 		trackerProject:                    params.TrackerProject,
-		appliedQueryFilter:                initialQueryFilter,
-		attemptedQueryFilter:              initialQueryFilter,
+		appliedQueryFilter:                params.TrackerQueryFilter,
+		attemptedQueryFilter:              params.TrackerQueryFilter,
 		router:                            params.Router,
 		agentAdapter:                      params.AgentAdapter,
 		agentAdapterByKind:                agentAdapterByKind,

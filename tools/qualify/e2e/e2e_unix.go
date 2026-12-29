@@ -584,13 +584,14 @@ func newHarness(t *testing.T, agent domain.AgentAdapter, agentCommand, agentKind
 	}
 	state := orchestrator.NewState(20, 1, sample.MaxTokens, nil, orchestrator.AgentTotals{})
 	orch := orchestrator.NewOrchestrator(orchestrator.OrchestratorParams{
-		MCPServerBinary: toolServer,
-		State:           state,
-		Logger:          slog.New(slog.DiscardHandler),
-		TrackerAdapter:  tracker,
-		AgentAdapter:    observer,
-		WorkflowManager: manager,
-		Store:           store,
+		MCPServerBinary:    toolServer,
+		State:              state,
+		Logger:             slog.New(slog.DiscardHandler),
+		TrackerAdapter:     tracker,
+		TrackerQueryFilter: cfg.Tracker.QueryFilter,
+		AgentAdapter:       observer,
+		WorkflowManager:    manager,
+		Store:              store,
 		AgentAdapterByKind: func(string) (domain.AgentAdapter, error) {
 			return observer, nil
 		},

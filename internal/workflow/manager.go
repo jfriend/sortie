@@ -40,6 +40,24 @@ func WithValidateFunc(fn ValidateFunc) ManagerOption {
 	return func(m *Manager) { m.validateFunc = fn }
 }
 
+// WithRestartOnlyShadowed names settings an explicit CLI flag shadows,
+// so their workflow values never participate in the restart-only
+// reload comparison: the CLI-resolved value applies whatever the
+// workflow says, and a workflow edit to such a setting changes nothing
+// at runtime. Keys are dotted setting names as
+// [config.RestartOnlyDifferences] reports them.
+func WithRestartOnlyShadowed(keys ...string) ManagerOption {
+	return func(m *Manager) {
+		if len(keys) == 0 {
+			return
+		}
+		m.restartOnlyShadowed = make(map[string]bool, len(keys))
+		for _, key := range keys {
+			m.restartOnlyShadowed[key] = true
+		}
+	}
+}
+
 // AdvisoryFunc computes advisories from a loaded configuration beyond
 // those [config.NewServiceConfig] and the manager's own load-time
 // checks record. See [WithAdvisoryFunc].
@@ -126,6 +144,7 @@ type Manager struct {
 	loadGeneration       uint64
 	promotedDigest       [sha256.Size]byte
 	startupRestartOnly   map[string]string
+	restartOnlyShadowed  map[string]bool
 	warnedRestartOnly    []string
 
 	watcher *fsnotify.Watcher
@@ -173,7 +192,7 @@ func NewManager(path string, logger *slog.Logger, opts ...ManagerOption) (*Manag
 	m.currentPrompt = tmpl
 	m.currentTemplateIndex = index
 	m.currentRates = rates
-	m.startupRestartOnly = cfg.RestartOnlySnapshot()
+	m.startupRestartOnly = cfg.RestartOnlySnapshotExcluding(m.restartOnlyShadowed)
 	m.mu.Lock()
 	m.recordLoadLocked(nil)
 	m.countPromotionLocked(wf.digest)
@@ -398,7 +417,7 @@ func (m *Manager) load() (rejected bool, err error) {
 // was never taken (constructed without NewManager) takes the current
 // configuration as its baseline instead of warning.
 func (m *Manager) warnRestartOnlyDifferences(cfg config.ServiceConfig) {
-	current := cfg.RestartOnlySnapshot()
+	current := cfg.RestartOnlySnapshotExcluding(m.restartOnlyShadowed)
 
 	m.mu.Lock()
 	if m.startupRestartOnly == nil {

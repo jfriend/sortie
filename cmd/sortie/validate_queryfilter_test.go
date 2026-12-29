@@ -68,8 +68,20 @@ func TestLinearBadQueryFilterRejectsReload(t *testing.T) {
 	defer mgr.Stop()
 
 	writeCustomWorkflowFile(t, dir, linearWorkflowWithFilter("{not json"))
-	if err := mgr.Reload(); err == nil {
+	reloadErr := mgr.Reload()
+	if reloadErr == nil {
 		t.Fatal("Reload with malformed Linear query_filter = nil error, want rejection")
+	}
+	// The rejection reaches runtime logs and the health payload, so it
+	// must not echo the filter text back; the detailed diagnostic stays
+	// on the offline validate path.
+	for _, surface := range []string{reloadErr.Error(), mgr.LastLoadError().Error()} {
+		if !strings.Contains(surface, "tracker.query_filter") || !strings.Contains(surface, "sortie validate") {
+			t.Errorf("reload error = %q, want tracker.query_filter named with a pointer to sortie validate", surface)
+		}
+		if strings.Contains(surface, "{not json") {
+			t.Errorf("reload error = %q, must not contain the rejected filter text", surface)
+		}
 	}
 	if got := mgr.Config().Tracker.QueryFilter; got != goodFilter {
 		t.Errorf("after rejected reload: query_filter = %q, want last-good %q", got, goodFilter)

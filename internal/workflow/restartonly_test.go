@@ -233,3 +233,129 @@ func TestManager_InvalidReloadKeepsStartupBaselineWarnState(t *testing.T) {
 		t.Fatalf("after recovery change: %d WARNs, want 1", got)
 	}
 }
+
+func TestManager_RestartOnlyWarnCoversProviderBlocks(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "WORKFLOW.md")
+	base := []byte(`---
+polling:
+  interval_ms: 5000
+tracker:
+  kind: jira
+  endpoint: https://x.atlassian.net
+  api_key: jira-key
+  project: PROJ
+  active_states: ["To Do"]
+gitea:
+  endpoint: https://gitea-v1.example
+  api_key: GITEA_SECRET_1
+reactions:
+  review_comments:
+    provider: gitea
+    poll_interval_ms: 120000
+---
+Do the task for {{ .issue.title }}.
+`)
+	mustWriteFile(t, path, base)
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	mgr, err := NewManager(path, logger)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Stop()
+
+	// The SCM adapter behind review_comments is built once from the
+	// gitea block, so changing that block warns even though the tracker
+	// kind is jira.
+	changed := strings.Replace(string(base), "https://gitea-v1.example", "https://gitea-v2.example", 1)
+	mustWriteFile(t, path, []byte(changed))
+	if err := mgr.Reload(); err != nil {
+		t.Fatalf("Reload (gitea endpoint): %v", err)
+	}
+	out := buf.String()
+	if got := countRestartOnlyWarns(out); got != 1 {
+		t.Fatalf("after gitea block change: %d WARNs, want 1\n%s", got, out)
+	}
+	if !strings.Contains(out, "gitea") {
+		t.Errorf("WARN does not name the gitea block:\n%s", out)
+	}
+	for _, leaked := range []string{"gitea-v2", "GITEA_SECRET_1"} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("WARN output contains value %q:\n%s", leaked, out)
+		}
+	}
+
+	// Renaming the reaction provider to gitlab moves the tracked block
+	// and warns again with the new set.
+	renamed := strings.Replace(changed, "provider: gitea", "provider: gitlab", 1)
+	renamed = strings.Replace(renamed, "gitea:\n  endpoint: https://gitea-v2.example\n  api_key: GITEA_SECRET_1\n",
+		"gitlab:\n  endpoint: https://gitlab.example\n", 1)
+	mustWriteFile(t, path, []byte(renamed))
+	if err := mgr.Reload(); err != nil {
+		t.Fatalf("Reload (provider rename): %v", err)
+	}
+	out = buf.String()
+	if got := countRestartOnlyWarns(out); got != 2 {
+		t.Fatalf("after provider rename: %d WARNs, want 2\n%s", got, out)
+	}
+	if !strings.Contains(out, "gitlab") {
+		t.Errorf("second WARN does not name the gitlab block:\n%s", out)
+	}
+}
+
+func TestManager_RestartOnlyShadowedKeysDoNotWarn(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "WORKFLOW.md")
+	base := []byte(`---
+polling:
+  interval_ms: 5000
+db_path: sortie.db
+server:
+  port: 7678
+---
+Do the task for {{ .issue.title }}.
+`)
+	mustWriteFile(t, path, base)
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	mgr, err := NewManager(path, logger, WithRestartOnlyShadowed("server.port"))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Stop()
+
+	// An explicit CLI flag wins over the workflow value, so changing
+	// server.port in the workflow changes nothing at runtime and must
+	// not warn.
+	changed := strings.Replace(string(base), "port: 7678", "port: 9999", 1)
+	mustWriteFile(t, path, []byte(changed))
+	if err := mgr.Reload(); err != nil {
+		t.Fatalf("Reload (shadowed port): %v", err)
+	}
+	if got := countRestartOnlyWarns(buf.String()); got != 0 {
+		t.Fatalf("after shadowed server.port change: %d WARNs, want 0", got)
+	}
+
+	// A non-shadowed restart-only change still warns, naming only
+	// itself.
+	changed = strings.Replace(changed, "db_path: sortie.db", "db_path: other.db", 1)
+	mustWriteFile(t, path, []byte(changed))
+	if err := mgr.Reload(); err != nil {
+		t.Fatalf("Reload (db_path): %v", err)
+	}
+	out := buf.String()
+	if got := countRestartOnlyWarns(out); got != 1 {
+		t.Fatalf("after db_path change: %d WARNs, want 1\n%s", got, out)
+	}
+	if !strings.Contains(out, "db_path") {
+		t.Errorf("WARN does not name db_path:\n%s", out)
+	}
+	if strings.Contains(out, "server.port") {
+		t.Errorf("WARN names shadowed server.port:\n%s", out)
+	}
+}
