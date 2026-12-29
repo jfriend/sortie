@@ -50,15 +50,12 @@ func ValidateConfigForPromotion(cfg config.ServiceConfig, meta registry.TrackerM
 	return checkQueryFilterForPromotion(cfg, meta)
 }
 
-// checkQueryFilterForPromotion runs the tracker's own config validation
-// and refuses promotion only on a tracker.query_filter.invalid error:
-// that is the one diagnostic whose underlying value the live adapter
-// would silently keep serving its previous form of.
-func checkQueryFilterForPromotion(cfg config.ServiceConfig, meta registry.TrackerMeta) error {
-	if meta.ValidateTrackerConfig == nil {
-		return nil
-	}
-	fields := registry.TrackerConfigFields{
+// TrackerConfigFields projects the tracker fields of cfg into the
+// shape adapter config validation consumes. The promotion gate and
+// the offline validate command build the same projection so their
+// verdicts cannot drift.
+func TrackerConfigFields(cfg config.ServiceConfig) registry.TrackerConfigFields {
+	return registry.TrackerConfigFields{
 		Kind:            cfg.Tracker.Kind,
 		Project:         cfg.Tracker.Project,
 		Endpoint:        cfg.Tracker.Endpoint,
@@ -71,12 +68,24 @@ func checkQueryFilterForPromotion(cfg config.ServiceConfig, meta registry.Tracke
 		APIVersion:      cfg.Tracker.APIVersion,
 		IssueTypes:      cfg.Tracker.IssueTypes,
 	}
-	for _, d := range meta.ValidateTrackerConfig(fields) {
+}
+
+// checkQueryFilterForPromotion runs the tracker's own config validation
+// and refuses promotion only on a tracker.query_filter.invalid error:
+// that is the one diagnostic whose underlying value the live adapter
+// would silently keep serving its previous form of.
+func checkQueryFilterForPromotion(cfg config.ServiceConfig, meta registry.TrackerMeta) error {
+	if meta.ValidateTrackerConfig == nil {
+		return nil
+	}
+	for _, d := range meta.ValidateTrackerConfig(TrackerConfigFields(cfg)) {
 		if d.Check == "tracker.query_filter.invalid" && d.Severity != "warning" {
 			// Fixed message: this error reaches runtime logs and the
 			// health payload, while the adapter diagnostic can quote
-			// the filter text itself. The detailed diagnostic stays
-			// on the offline validate path.
+			// the filter text itself, so the detail is deliberately
+			// not carried on this error. The offline validate command
+			// re-derives the detailed diagnostic from the tracker
+			// validation when it reports this check.
 			return &config.ConfigError{
 				Field:   "tracker.query_filter",
 				Check:   d.Check,

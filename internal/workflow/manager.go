@@ -438,6 +438,22 @@ func (m *Manager) warnRestartOnlyDifferences(cfg config.ServiceConfig) {
 	}
 }
 
+// SetRestartOnlyBaseline reseeds the restart-only comparison baseline
+// from cfg and clears the remembered warning set. Boot calls it with
+// the exact configuration the startup adapters are built from: a
+// reload landing between manager construction and adapter
+// construction would otherwise leave the initial-load baseline in
+// force, and a later reload would re-name settings the running
+// adapters already hold. Safe for concurrent use.
+func (m *Manager) SetRestartOnlyBaseline(cfg config.ServiceConfig) {
+	snapshot := cfg.RestartOnlySnapshotExcluding(m.restartOnlyShadowed)
+
+	m.mu.Lock()
+	m.startupRestartOnly = snapshot
+	m.warnedRestartOnly = nil
+	m.mu.Unlock()
+}
+
 func (m *Manager) recordFailure(err error) {
 	m.mu.Lock()
 	m.lastLoadErr = err

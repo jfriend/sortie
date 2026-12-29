@@ -359,3 +359,56 @@ Do the task for {{ .issue.title }}.
 		t.Errorf("WARN names shadowed server.port:\n%s", out)
 	}
 }
+
+// TestManager_RestartOnlyBaselineFromBootConfig pins the boot-window
+// reseed: a reload landing between manager construction and adapter
+// construction warns against the startup baseline at load time, but
+// once boot reseeds the baseline from the config the adapters were
+// actually built from, later reloads compare against that config and
+// do not re-name the settings already in effect.
+func TestManager_RestartOnlyBaselineFromBootConfig(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "WORKFLOW.md")
+	mustWriteFile(t, path, restartOnlyWorkflow("PROJ", "key-one", "", 5000))
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	mgr, err := NewManager(path, logger)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Stop()
+
+	reload := func(step string, content []byte) {
+		t.Helper()
+		mustWriteFile(t, path, content)
+		if err := mgr.Reload(); err != nil {
+			t.Fatalf("%s: Reload: %v", step, err)
+		}
+	}
+
+	// The boot-window reload: warns against the initial-load baseline.
+	reload("boot-window reload", restartOnlyWorkflow("PROJ2", "key-one", "", 5000))
+	if got := countRestartOnlyWarns(buf.String()); got != 1 {
+		t.Fatalf("after boot-window reload: %d WARNs, want 1", got)
+	}
+
+	// Boot reseeds the baseline from the config adapters are built from.
+	mgr.SetRestartOnlyBaseline(mgr.Config())
+
+	// A later restart-only change warns once, naming only the new
+	// difference; tracker.project is already in effect and must not be
+	// named again.
+	reload("api_key change", restartOnlyWorkflow("PROJ2", "key-two", "", 5000))
+	out := buf.String()
+	if got := countRestartOnlyWarns(out); got != 2 {
+		t.Fatalf("after api_key change: %d WARNs, want 2\n%s", got, out)
+	}
+	if got := strings.Count(out, "tracker.project"); got != 1 {
+		t.Errorf("tracker.project named %d times, want 1 (only the boot-window WARN):\n%s", got, out)
+	}
+	if !strings.Contains(out, "tracker.api_key") {
+		t.Errorf("second WARN does not name tracker.api_key:\n%s", out)
+	}
+}
