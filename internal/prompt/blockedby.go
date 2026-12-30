@@ -1,6 +1,7 @@
 package prompt
 
 import (
+	"maps"
 	"strconv"
 	"strings"
 	"text/template/parse"
@@ -28,9 +29,7 @@ type blockedByEnv struct {
 
 func (e *blockedByEnv) clone() *blockedByEnv {
 	vars := make(map[string]provenance, len(e.vars))
-	for name, p := range e.vars {
-		vars[name] = p
-	}
+	maps.Copy(vars, e.vars)
 	return &blockedByEnv{dot: e.dot, vars: vars}
 }
 
@@ -86,12 +85,13 @@ type blockedByVisit struct {
 // block it reaches, and reports whether any of them uses the blocker
 // list under the provenances the walk reaches.
 func (t *Template) computeUsesBlockedBy() bool {
-	if t == nil || t.tmpl == nil || t.tmpl.Tree == nil || t.tmpl.Tree.Root == nil {
+	tree := t.Tree()
+	if tree == nil || tree.Root == nil {
 		return true
 	}
 	w := &blockedByWalker{tmpl: t, visited: make(map[blockedByVisit]struct{})}
 	env := &blockedByEnv{dot: provRoot, vars: map[string]provenance{"$": provRoot}}
-	w.walkNode(t.tmpl.Tree.Root, env)
+	w.walkNode(tree.Root, env)
 	return w.uses
 }
 
