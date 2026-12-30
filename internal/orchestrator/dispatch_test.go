@@ -1849,7 +1849,14 @@ func TestEvaluateCandidate_RateLimitStopAndFairResume(t *testing.T) {
 			return issue, nil
 		},
 	}
-	pass2 := &TickResolution{resumeID: "S-3"}
+	// The dispatch loop records the pass's needy set when a resume ID
+	// is set, so the pass can tell a resume candidate that is present
+	// from one that is absent.
+	needy := make(map[string]struct{}, len(issues))
+	for _, issue := range issues {
+		needy[issue.ID] = struct{}{}
+	}
+	pass2 := &TickResolution{resumeID: "S-3", needyIDs: needy}
 	for _, issue := range issues {
 		EvaluateCandidate(context.Background(), issue, s, activeSet, terminalSet, resolverOk, pass2)
 	}
