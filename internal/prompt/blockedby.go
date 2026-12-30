@@ -184,6 +184,12 @@ func (w *blockedByWalker) scanNode(node parse.Node, dot, dollar taintKind) {
 		w.scanNode(n.ElseList, dot, dollar)
 	case *parse.TemplateNode:
 		w.scanPipe(n.Pipe, dot, dollar, false)
+	case *parse.TextNode, *parse.CommentNode, *parse.BreakNode, *parse.ContinueNode:
+		// No pipes to record.
+	default:
+		// An unrecognised node may contain untracked assignments;
+		// count it as a use rather than silently ignoring it.
+		w.uses = true
 	}
 }
 
@@ -194,7 +200,7 @@ func (w *blockedByWalker) scanPipe(pipe *parse.PipeNode, dot, dollar taintKind, 
 	if pipe == nil {
 		return taintUnknown
 	}
-	result := w.pipeTaint(pipe, dot, dollar)
+	result := w.pipeTaint(pipe, dot, dollar, false)
 	if len(pipe.Decl) == 0 {
 		return result
 	}
@@ -236,9 +242,14 @@ func (w *blockedByWalker) lookupVar(name string, dollar taintKind) taintKind {
 	return taintUnknown
 }
 
-// pipeTaint returns the taint of a pipeline's result without
-// recording any use.
-func (w *blockedByWalker) pipeTaint(pipe *parse.PipeNode, dot, dollar taintKind) taintKind {
+// pipeTaint returns the taint of a pipeline's result. When record
+// is set, the pipe is a nested (non-statement) pipeline reached as
+// an argument, so its declared variables are unioned with the
+// result taint here: a declaration or assignment inside
+// parentheses, a condition, or an argument list binds its target
+// just like a statement pipe does, and no other scan path visits
+// it. Statement pipes pass false and are recorded by scanPipe.
+func (w *blockedByWalker) pipeTaint(pipe *parse.PipeNode, dot, dollar taintKind, record bool) taintKind {
 	if pipe == nil {
 		return taintUnknown
 	}
@@ -250,6 +261,15 @@ func (w *blockedByWalker) pipeTaint(pipe *parse.PipeNode, dot, dollar taintKind)
 			input = &v
 		}
 		result = w.cmdTaint(cmd, dot, dollar, input)
+	}
+	if record {
+		for _, decl := range pipe.Decl {
+			if len(decl.Ident) == 0 {
+				continue
+			}
+			name := decl.Ident[0]
+			w.vars[name] = unionTaint(w.vars[name], result)
+		}
 	}
 	return result
 }
@@ -339,7 +359,7 @@ func (w *blockedByWalker) exprTaint(node parse.Node, dot, dollar taintKind) tain
 		kind, _ := chainKind(w.exprTaint(n.Node, dot, dollar), n.Field)
 		return kind
 	case *parse.PipeNode:
-		return w.pipeTaint(n, dot, dollar)
+		return w.pipeTaint(n, dot, dollar, true)
 	case *parse.StringNode, *parse.NumberNode, *parse.BoolNode, *parse.NilNode:
 		return taintNone
 	default:

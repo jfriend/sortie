@@ -58,6 +58,16 @@ func TestTemplateUsesBlockedBy(t *testing.T) {
 		{name: "copy of a may-be variable declared", body: `{{ $y := .issue.title }}{{ if .attempt }}{{ $y = .issue }}{{ end }}{{ $x := $y }}{{ $x }}`, want: true},
 		{name: "copy of a may-be variable reassigned and serialized", body: `{{ $y := .issue.title }}{{ if .attempt }}{{ $y = .issue }}{{ end }}{{ $x := .issue.title }}{{ $x = $y }}{{ $x | toJSON }}`, want: true},
 		{name: "two-hop copy chain across range iterations", body: `{{ $a := .issue.title }}{{ $b := .issue.title }}{{ range .issue.labels }}{{ $a }}{{ $a = $b }}{{ $b = $.issue }}{{ end }}`, want: true},
+		{name: "parenthesised assignment then printed", body: `{{ ($x = .issue).title }}{{ $x }}`, want: true},
+		{name: "parenthesised declaration then printed", body: `{{ ($x := .issue).title }}{{ $x }}`, want: true},
+		{name: "parenthesised assignment of title then printed", body: `{{ $x := .issue.title }}{{ ($x = .issue.title) }}{{ $x }}`, want: false},
+		{name: "nested assignment in if condition", body: `{{ $x := .issue.title }}{{ if ($x = .issue) }}ok{{ end }}{{ $x }}`, want: true},
+		{name: "nested assignment in with condition", body: `{{ $x := .issue.title }}{{ with ($x = .issue) }}{{ .title }}{{ end }}{{ $x }}`, want: true},
+		{name: "nested assignment in range pipe", body: `{{ $x := .issue.title }}{{ range ($x = $.issue) }}{{ end }}{{ $x }}`, want: true},
+		{name: "nested assignment in function argument", body: `{{ $x := .issue.title }}{{ print ($x = .issue) }}{{ $x }}`, want: true},
+		{name: "nested assignment in pipeline argument", body: `{{ $x := .issue.title }}{{ ($x = .issue) | toJSON }}{{ $x }}`, want: true},
+		{name: "nested assignment of blockers in index argument", body: `{{ $x := .issue.title }}{{ index ($x = $.issue) "blocked_by" }}{{ $x }}`, want: true},
+		{name: "nested assignment chained through copy", body: `{{ $x := .issue.title }}{{ $y := .issue.title }}{{ ($x = .issue) }}{{ $y = $x }}{{ $y }}`, want: true},
 		{name: "binding alone is not a use", body: `{{ $i := .issue }}done`, want: false},
 
 		// Reassignment to a pre-existing variable inside a branch
@@ -137,6 +147,9 @@ func TestTemplateUsesBlockedBy_Partials(t *testing.T) {
 		{name: "partial called with issue", body: `{{ template "blockers" .issue }}`, want: true},
 		{name: "partial called with title", body: `{{ template "blockers" .issue.title }}`, want: false},
 		{name: "plain partial called with issue", body: `{{ template "plain" .issue }}`, want: false},
+		{name: "nested assignment in template call argument", body: `{{ $x := .issue.title }}{{ template "plain" ($x = .issue) }}{{ $x }}`, want: true},
+		{name: "nested declaration in template call argument", body: `{{ template "plain" ($x := .issue) }}{{ $x }}`, want: true},
+		{name: "nested assignment of title in template call argument", body: `{{ $x := .issue.title }}{{ template "plain" ($x = .issue.title) }}{{ $x }}`, want: false},
 		{name: "no partial call", body: `work on {{ .issue.title }}`, want: false},
 	}
 	for _, tt := range tests {
