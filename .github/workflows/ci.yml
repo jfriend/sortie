@@ -225,6 +225,9 @@ jobs:
       - name: Output drift
         run: make ui-build-check
 
+      - name: Web tests
+        run: make ui-test
+
   openapi:
     name: OpenAPI
     runs-on: ubuntu-latest
