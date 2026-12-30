@@ -51,6 +51,21 @@ func TestTemplateUsesBlockedBy(t *testing.T) {
 		{name: "field access on unknown binding", body: `{{ $x := .issue.title }}{{ $x.blocked_by }}`, want: true},
 		{name: "binding alone is not a use", body: `{{ $i := .issue }}done`, want: false},
 
+		// Reassignment to a pre-existing variable inside a branch
+		// persists after the branch, so its provenance merges out.
+		{name: "reassignment in if body printed after", body: `{{ $x := .issue.title }}{{ if .issue.title }}{{ $x = .issue }}{{ end }}{{ $x }}`, want: true},
+		{name: "reassignment in if body serialized after", body: `{{ $x := .issue.title }}{{ if .issue.title }}{{ $x = .issue }}{{ end }}{{ $x | toJSON }}`, want: true},
+		{name: "reassignment in if body as function argument after", body: `{{ $x := .issue.title }}{{ if .issue.title }}{{ $x = .issue }}{{ end }}{{ toJSON $x }}`, want: true},
+		{name: "reassignment in if else body printed after", body: `{{ $x := .issue.title }}{{ if .attempt }}x{{ else }}{{ $x = .issue }}{{ end }}{{ $x }}`, want: true},
+		{name: "reassignment in with body printed after", body: `{{ $x := .issue.title }}{{ with .issue.title }}{{ $x = $.issue }}{{ end }}{{ $x }}`, want: true},
+		{name: "reassignment in with else body printed after", body: `{{ $x := .issue.title }}{{ with .attempt }}x{{ else }}{{ $x = .issue }}{{ end }}{{ $x }}`, want: true},
+		{name: "reassignment in range body printed after loop", body: `{{ $x := .issue.title }}{{ range .issue.labels }}{{ $x = $.issue }}{{ end }}{{ $x }}`, want: true},
+		{name: "reassignment in range else body printed after loop", body: `{{ $x := .issue.title }}{{ range .issue.labels }}{{ . }}{{ else }}{{ $x = .issue }}{{ end }}{{ $x }}`, want: true},
+		{name: "reassignment flows to later range iterations", body: `{{ $x := .issue.title }}{{ range .issue.labels }}{{ $x }}{{ $x = $.issue }}{{ end }}`, want: true},
+		{name: "nested branch reassignment printed after", body: `{{ $x := .issue.title }}{{ if .attempt }}{{ with .issue.title }}{{ $x = $.issue }}{{ end }}{{ end }}{{ $x }}`, want: true},
+		{name: "branch reassignment of root field access after", body: `{{ $x := .issue.title }}{{ if .attempt }}{{ $x = . }}{{ end }}{{ $x.issue.blocked_by }}`, want: true},
+		{name: "branch reassignment to a title stays unused", body: `{{ $x := .issue.title }}{{ if .attempt }}{{ $x = .issue.title }}{{ end }}{{ $x }}`, want: false},
+
 		// Chain nodes.
 		{name: "chain to blockers", body: `{{ (.issue).blocked_by }}`, want: true},
 		{name: "chain to title", body: `{{ (.issue).title }}`, want: false},

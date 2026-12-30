@@ -9,11 +9,14 @@ import (
 
 // provenance tracks what a template value may be: the render data map,
 // the issue map within it, a known value that is neither, or a value
-// the walker cannot prove anything about.
-type provenance int
+// the walker cannot prove anything about. It is a may-be set: branch
+// merges union the provenances a value can reach along different
+// paths, so a singleton is the common case and a wider set means the
+// value may be any of its members.
+type provenance uint8
 
 const (
-	provRoot provenance = iota
+	provRoot provenance = 1 << iota
 	provIssue
 	provOther
 	provUnknown
@@ -136,7 +139,24 @@ func (w *blockedByWalker) walkAction(n *parse.ActionNode, env *blockedByEnv) {
 	w.evalPipe(n.Pipe, env, modeValue)
 }
 
+// mergeBranchVars folds a branch body's result back into the outer
+// environment: every variable that existed before the branch keeps
+// the union of its pre-branch provenance and the provenance the
+// branch left it with. A declaration inside the branch does not
+// escape, but a reassignment to a pre-existing variable does persist
+// after the branch at render time, so it must persist here too.
+func mergeBranchVars(outer, pre, branch *blockedByEnv) {
+	for name := range pre.vars {
+		merged := outer.vars[name]
+		if v, ok := branch.vars[name]; ok {
+			merged |= v
+		}
+		outer.vars[name] = merged
+	}
+}
+
 func (w *blockedByWalker) walkIf(n *parse.IfNode, env *blockedByEnv) {
+	pre := env.clone()
 	branch := env.clone()
 	mode := modeValue
 	if n.Pipe != nil && len(n.Pipe.Decl) > 0 {
@@ -150,15 +170,22 @@ func (w *blockedByWalker) walkIf(n *parse.IfNode, env *blockedByEnv) {
 	if w.uses {
 		return
 	}
-	// The else branch keeps the outer dot.
-	els := env.clone()
+	mergeBranchVars(env, pre, branch)
+	// The else branch keeps the outer dot and starts from the
+	// pre-branch environment.
+	els := pre.clone()
 	if n.Pipe != nil {
 		w.bindDecls(n.Pipe, prov, els)
 	}
 	w.walkNode(n.ElseList, els)
+	if w.uses {
+		return
+	}
+	mergeBranchVars(env, pre, els)
 }
 
 func (w *blockedByWalker) walkWith(n *parse.WithNode, env *blockedByEnv) {
+	pre := env.clone()
 	prov := w.evalPipe(n.Pipe, env, modeBind)
 	body := env.clone()
 	body.dot = prov
@@ -169,34 +196,61 @@ func (w *blockedByWalker) walkWith(n *parse.WithNode, env *blockedByEnv) {
 	if w.uses {
 		return
 	}
-	els := env.clone()
+	mergeBranchVars(env, pre, body)
+	els := pre.clone()
 	if n.Pipe != nil {
 		w.bindDecls(n.Pipe, prov, els)
 	}
 	w.walkNode(n.ElseList, els)
+	if w.uses {
+		return
+	}
+	mergeBranchVars(env, pre, els)
 }
 
 func (w *blockedByWalker) walkRange(n *parse.RangeNode, env *blockedByEnv) {
 	prov := w.evalPipe(n.Pipe, env, modeBind)
-	// Ranging over a root, issue or unknown value uses it as a whole.
-	if prov == provRoot || prov == provIssue || prov == provUnknown {
+	// Ranging over a value that may be the root, the issue, or
+	// unknown uses it as a whole.
+	if prov&(provRoot|provIssue|provUnknown) != 0 {
 		w.uses = true
 		return
 	}
-	body := env.clone()
-	body.dot = provOther
-	if n.Pipe != nil {
-		for _, decl := range n.Pipe.Decl {
-			if len(decl.Ident) > 0 {
-				body.vars[decl.Ident[0]] = provOther
+	pre := env.clone()
+	bindRangeVars := func(body *blockedByEnv) {
+		body.dot = provOther
+		if n.Pipe != nil {
+			for _, decl := range n.Pipe.Decl {
+				if len(decl.Ident) > 0 {
+					body.vars[decl.Ident[0]] = provOther
+				}
 			}
 		}
 	}
+	body := env.clone()
+	bindRangeVars(body)
 	w.walkNode(n.List, body)
 	if w.uses {
 		return
 	}
-	w.walkNode(n.ElseList, env.clone())
+	// A reassignment late in the body is visible to earlier text on
+	// the next iteration, so walk the body a second time starting
+	// from the first pass's merged environment.
+	second := env.clone()
+	mergeBranchVars(second, pre, body)
+	bindRangeVars(second)
+	w.walkNode(n.List, second)
+	if w.uses {
+		return
+	}
+	mergeBranchVars(env, pre, body)
+	mergeBranchVars(env, pre, second)
+	els := pre.clone()
+	w.walkNode(n.ElseList, els)
+	if w.uses {
+		return
+	}
+	mergeBranchVars(env, pre, els)
 }
 
 func (w *blockedByWalker) walkTemplate(n *parse.TemplateNode, env *blockedByEnv) {
@@ -206,7 +260,7 @@ func (w *blockedByWalker) walkTemplate(n *parse.TemplateNode, env *blockedByEnv)
 	}
 	callee := w.tmpl.callee(n.Name)
 	if callee == nil {
-		if arg == provRoot || arg == provIssue || arg == provUnknown {
+		if arg&(provRoot|provIssue|provUnknown) != 0 {
 			w.uses = true
 		}
 		return
@@ -263,7 +317,7 @@ func (w *blockedByWalker) evalCommand(cmd *parse.CommandNode, env *blockedByEnv,
 		w.uses = true
 		return provUnknown
 	}
-	if pipelineInput != nil && (*pipelineInput == provRoot || *pipelineInput == provIssue) {
+	if pipelineInput != nil && *pipelineInput&(provRoot|provIssue) != 0 {
 		w.uses = true
 	}
 	if ident, ok := cmd.Args[0].(*parse.IdentifierNode); ok {
@@ -306,53 +360,72 @@ func (w *blockedByWalker) evalIndex(args []parse.Node, env *blockedByEnv) proven
 			literal = append(literal, false)
 		}
 	}
+	// Resolve each member of a may-be base set on its own and union
+	// the results; the call is a use when it is one under any member.
+	var result provenance
+	hit := false
+	for _, single := range []provenance{provRoot, provIssue, provOther, provUnknown} {
+		if base&single == 0 {
+			continue
+		}
+		one, oneHit := evalIndexOne(single, keys, literal)
+		result |= one
+		hit = hit || oneHit
+	}
+	if base == 0 {
+		w.uses = true
+		return provUnknown
+	}
+	if hit {
+		w.uses = true
+	}
+	return result
+}
+
+// evalIndexOne applies the index rules to one singleton base
+// provenance. The second result reports whether the call is a use.
+func evalIndexOne(base provenance, keys []string, literal []bool) (provenance, bool) {
 	switch base {
 	case provOther:
-		return provOther
+		return provOther, false
 	case provIssue:
 		if len(keys) == 1 && literal[0] {
 			if keys[0] == "blocked_by" {
-				w.uses = true
+				return provOther, true
 			}
-			return provOther
+			return provOther, false
 		}
 		if len(keys) > 1 && literal[0] && keys[0] != "blocked_by" {
-			return provOther
+			return provOther, false
 		}
-		w.uses = true
 		if len(keys) > 0 && literal[0] && keys[0] == "blocked_by" {
-			return provOther
+			return provOther, true
 		}
-		return provUnknown
+		return provUnknown, true
 	case provRoot:
 		if len(keys) == 0 {
-			w.uses = true
-			return provUnknown
+			return provUnknown, true
 		}
 		if !literal[0] {
-			w.uses = true
-			return provUnknown
+			return provUnknown, true
 		}
 		if keys[0] != "issue" {
-			return provOther
+			return provOther, false
 		}
 		if len(keys) == 1 {
 			// Selecting the whole issue map uses it.
-			w.uses = true
-			return provIssue
+			return provIssue, true
 		}
 		if !literal[1] {
-			w.uses = true
-			return provUnknown
+			return provUnknown, true
 		}
 		if keys[1] == "blocked_by" {
-			w.uses = true
+			return provOther, true
 		}
-		return provOther
+		return provOther, false
 	default:
 		// Indexing an unknown base cannot be proven specific.
-		w.uses = true
-		return provUnknown
+		return provUnknown, true
 	}
 }
 
@@ -410,7 +483,7 @@ func (w *blockedByWalker) evalExpr(node parse.Node, env *blockedByEnv, mode eval
 }
 
 func (w *blockedByWalker) wholeValue(prov provenance, mode evalMode) {
-	if mode == modeValue && (prov == provRoot || prov == provIssue) {
+	if mode == modeValue && prov&(provRoot|provIssue) != 0 {
 		w.uses = true
 	}
 }
@@ -423,13 +496,31 @@ func variableName(n *parse.VariableNode) string {
 }
 
 // applyFieldChain resolves a field chain against the provenance of
-// its base. The second result reports whether the chain reaches the
-// blocker list, either directly or through a base the walker cannot
-// prove specific.
+// its base, resolving each member of a may-be set on its own and
+// unioning the results. The second result reports whether the
+// chain reaches the blocker list under any member, or through a
+// member the walker cannot prove specific.
 func applyFieldChain(base provenance, fields []string) (provenance, bool) {
 	if len(fields) == 0 {
 		return base, false
 	}
+	var result provenance
+	hit := false
+	for _, single := range []provenance{provRoot, provIssue, provOther, provUnknown} {
+		if base&single == 0 {
+			continue
+		}
+		one, oneHit := applyFieldChainOne(single, fields)
+		result |= one
+		hit = hit || oneHit
+	}
+	if base == 0 {
+		return provUnknown, true
+	}
+	return result, hit
+}
+
+func applyFieldChainOne(base provenance, fields []string) (provenance, bool) {
 	switch base {
 	case provUnknown:
 		return provUnknown, true
