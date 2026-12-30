@@ -607,7 +607,7 @@ func (o *Orchestrator) planStageDispatch(ctx context.Context, issue domain.Issue
 		templateID = specEvalTemplateID
 	}
 	readinessCtx := buildReadinessContext(report, rec, stage, resolvedTargetBranchOrConfigured(cfg, issue))
-	resolvedIssue, readErr := o.resolveIssueBlockersForDispatch(ctx, issue)
+	resolvedIssue, readErr := o.resolveIssueBlockersForDispatch(ctx, issue, tmpl)
 	if readErr != nil {
 		return refinePlan{Action: refineHold, Issue: resolvedIssue, BlockerReadErr: readErr}
 	}

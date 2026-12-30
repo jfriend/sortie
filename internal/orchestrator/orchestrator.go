@@ -949,15 +949,20 @@ func (o *Orchestrator) Run(ctx context.Context) {
 				retryIdentifier = entry.Identifier
 			}
 			heldReleased := HandleRetryTimer(o.state, issueID, HandleRetryTimerParams{
-				Store:                  o.store,
-				TrackerAdapter:         o.trackerAdapter,
-				Router:                 o.router,
-				ActiveStates:           cfg.Tracker.ActiveStates,
-				TerminalStates:         cfg.Tracker.TerminalStates,
-				Dispatch:               cfg.Dispatch,
-				HandoffState:           cfg.Tracker.HandoffState,
-				MaxRetryBackoffMS:      cfg.Agent.MaxRetryBackoffMS,
-				MakeWorkerFn:           o.makeWorkerFn,
+				Store:             o.store,
+				TrackerAdapter:    o.trackerAdapter,
+				Router:            o.router,
+				ActiveStates:      cfg.Tracker.ActiveStates,
+				TerminalStates:    cfg.Tracker.TerminalStates,
+				Dispatch:          cfg.Dispatch,
+				HandoffState:      cfg.Tracker.HandoffState,
+				MaxRetryBackoffMS: cfg.Agent.MaxRetryBackoffMS,
+				// The retry lane passes no captured template: its issue
+				// was re-read with a resolved blocker list, so the
+				// worker resolves the prompt by ID as before.
+				MakeWorkerFn: func(resumeSessionID, sshHost, ruleName, agentKind, templateID, reactionKind string, adapter domain.AgentAdapter, attemptSettings AttemptSettings) WorkerFunc {
+					return o.makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKind, templateID, reactionKind, adapter, nil, attemptSettings)
+				},
 				AgentAdapterByKind:     o.agentAdapterByKind,
 				ResolveSelection:       resolveSelection,
 				ResolveAttemptSettings: resolveAttemptSettings,
@@ -1740,7 +1745,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 			continue
 		}
 		if plan.Action == refineLane || plan.Action == refineNone {
-			resolvedIssue, readErr := o.resolveIssueBlockersForDispatch(ctx, issue)
+			resolvedIssue, readErr := o.resolveIssueBlockersForDispatch(ctx, issue, tmpl)
 			if readErr != nil {
 				pool.ReleaseHost(issue.ID)
 				o.holdDispatchBlockerFailure(held, pass, terminalSet, resolvedIssue, readErr)
@@ -1784,7 +1789,15 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 			}
 		}
 		dispatchCtx = withTargetBranchPlan(dispatchCtx, plan.TargetBranchPlan)
-		DispatchIssue(dispatchCtx, o.state, issue, nil, host, o.makeWorkerFn(resumeSessionID, host, resolution.RuleName, resolution.AgentKind, resolution.TemplateID, "", adapter, attemptSettings))
+		// The worker renders the inspected prompt: the refinement
+		// override template when the plan carries one, otherwise the
+		// rule template selected above. A reload after this point
+		// cannot change the prompt the worker renders.
+		finalTmpl := tmpl
+		if plan.Action == refineSession && plan.Override != nil && plan.Override.Template != nil {
+			finalTmpl = plan.Override.Template
+		}
+		DispatchIssue(dispatchCtx, o.state, issue, nil, host, o.makeWorkerFn(resumeSessionID, host, resolution.RuleName, resolution.AgentKind, resolution.TemplateID, "", adapter, finalTmpl, attemptSettings))
 		o.once.drop(issue.ID)
 		if entry := o.state.Running[issue.ID]; entry != nil {
 			if plan.Action == refineSession {
@@ -1935,10 +1948,12 @@ func (o *Orchestrator) recordCandidateHold(decision CandidateDecision, pass *Tic
 			log.Warn("candidate blockers unresolved, holding issue",
 				slog.Any("error", decision.Err),
 			)
-		} else {
+		} else if pass != nil && pass.stopErr != nil {
 			log.Debug("candidate blockers not read this tick, reads stopped",
 				slog.String("error_kind", blockerErrorKind(pass.stopErr)),
 			)
+		} else {
+			log.Debug("candidate blockers not read this tick, reads stopped")
 		}
 	case SkipBlockersNotRead:
 		log.Debug("candidate blockers not read this tick, holding issue",
@@ -1952,10 +1967,16 @@ func (o *Orchestrator) recordCandidateHold(decision CandidateDecision, pass *Tic
 }
 
 // resolveIssueBlockersForDispatch reads a count-based candidate's
-// blocker list once for prompt rendering when the list is not
-// already resolved and the total count is above zero or unknown. A
-// known total of zero renders the empty list with no read.
-func (o *Orchestrator) resolveIssueBlockersForDispatch(ctx context.Context, issue domain.Issue) (domain.Issue, error) {
+// blocker list once for prompt rendering when the prompt that will
+// render the dispatch uses it, the list is not already resolved, and
+// the total count is above zero or unknown. A prompt that does not
+// use the list, and a known total of zero, make no read; the list
+// then renders as the unresolved or empty list the candidate
+// already carries.
+func (o *Orchestrator) resolveIssueBlockersForDispatch(ctx context.Context, issue domain.Issue, tmpl *prompt.Template) (domain.Issue, error) {
+	if tmpl == nil || !tmpl.UsesBlockedBy() {
+		return issue, nil
+	}
 	if o.blockerResolver == nil {
 		return issue, nil
 	}
@@ -1988,14 +2009,17 @@ func (o *Orchestrator) holdDispatchBlockerFailure(held *heldPass, pass *TickReso
 
 // makeWorkerFn returns a [WorkerFunc] closure running [RunWorkerAttempt]
 // with the orchestrator's shared dependencies. agentKind, templateID, and
-// adapter carry the rule-resolved selection from the caller;
-// attemptSettings carries the settings resolved for this attempt, whose
-// usage arrival must be the value the caller freezes onto the running
-// entry; reactionKind selects the worker posture. ruleName is the dispatch
-// rule the run is dispatched under, exported to workspace hooks as
-// SORTIE_RULE_NAME. resumeSessionID must be read by the caller on the
+// adapter carry the rule-resolved selection from the caller; tmpl is the
+// prompt template inspected at dispatch, handed to the worker so a reload
+// between dispatch and worker start cannot change the rendered prompt
+// (nil on the retry lane, whose issue was re-read with a resolved blocker
+// list); attemptSettings carries the settings resolved for this attempt,
+// whose usage arrival must be the value the caller freezes onto the
+// running entry; reactionKind selects the worker posture. ruleName is the
+// dispatch rule the run is dispatched under, exported to workspace hooks
+// as SORTIE_RULE_NAME. resumeSessionID must be read by the caller on the
 // event loop before the goroutine starts, to avoid a Running-map race.
-func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKind, templateID, reactionKind string, adapter domain.AgentAdapter, attemptSettings AttemptSettings) WorkerFunc {
+func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKind, templateID, reactionKind string, adapter domain.AgentAdapter, tmpl *prompt.Template, attemptSettings AttemptSettings) WorkerFunc {
 	strictHostKeyChecking := o.sshStrictHostKeyChecking
 	sshPassEnv := o.sshPassEnv
 	sshDisallowPassEnv := o.sshDisallowPassEnv
@@ -2012,6 +2036,7 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKin
 		logger := logging.WithIssue(o.logger, issue.ID, issue.Identifier)
 		relayed := relayedInstantFrom(ctx)
 		promptByID := o.workflowManager.PromptTemplateByID
+		capturedTemplate := tmpl
 		var maxTurns int
 		var spec string
 		var turnTimeoutMS int
@@ -2025,6 +2050,9 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKin
 			ephemeral = ov.EphemeralWorkspace
 			if ov.Template != nil {
 				held, heldID := ov.Template, ov.TemplateID
+				if capturedTemplate == nil {
+					capturedTemplate = held
+				}
 				base := promptByID
 				promptByID = func(id string) *prompt.Template {
 					if id == heldID {
@@ -2052,6 +2080,7 @@ func (o *Orchestrator) makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKin
 			TrackerOpsWg:           &o.state.TrackerOpsWg,
 			AgentAdapter:           adapter,
 			ConfigFunc:             o.workflowManager.Config,
+			Template:               capturedTemplate,
 			PromptTemplateByIDFunc: promptByID,
 			MaxTurnsOverride:       maxTurns,
 			TurnTimeoutMS:          turnTimeoutMS,

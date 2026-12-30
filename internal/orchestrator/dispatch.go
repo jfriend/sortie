@@ -466,10 +466,13 @@ func (p *TickResolution) readSkipped(issue domain.Issue) bool {
 	if p.resumeID != "" && !p.resumeSeen {
 		if issue.ID == p.resumeID {
 			p.resumeSeen = true
-		} else if p.needyIDs != nil {
-			if _, present := p.needyIDs[p.resumeID]; !present {
-				p.resumeSeen = true
-			}
+		} else if p.needyIDs == nil {
+			// Without the pass's needy set the resume candidate
+			// cannot be located; ignore the resume ID rather than
+			// skipping every read in the pass.
+			p.resumeSeen = true
+		} else if _, present := p.needyIDs[p.resumeID]; !present {
+			p.resumeSeen = true
 		}
 		if !p.resumeSeen {
 			p.heldUnread++

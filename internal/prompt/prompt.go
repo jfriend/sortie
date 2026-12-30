@@ -146,6 +146,19 @@ type Template struct {
 	source           string
 	partials         *Partials
 	reached          map[string]struct{}
+	usesBlockedBy    bool
+}
+
+// UsesBlockedBy reports whether rendering this template may read the
+// issue's blocker list: a field chain reaching it, a whole root or
+// issue value used as a value, or any access the parse-time walk
+// cannot prove does not reach it. The result is computed once, at
+// parse time, and never changes for a parsed template.
+func (t *Template) UsesBlockedBy() bool {
+	if t == nil {
+		return true
+	}
+	return t.usesBlockedBy
 }
 
 // Tree returns the parsed template tree for static analysis. The tree
@@ -208,6 +221,7 @@ func ParseWithPartials(body, source string, frontMatterLines int, partials *Part
 	if err := t.checkCalls(); err != nil {
 		return nil, err
 	}
+	t.usesBlockedBy = t.computeUsesBlockedBy()
 	return t, nil
 }
 

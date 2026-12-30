@@ -10,11 +10,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/prompt"
 	"github.com/sortie-ai/sortie/internal/readiness"
 	"github.com/sortie-ai/sortie/internal/storage"
 	"github.com/sortie-ai/sortie/internal/workspace"
@@ -1288,7 +1290,9 @@ func TestPlanRefinement_DispatchBlockerRead(t *testing.T) {
 	t.Run("session failure writes no started record and surfaces the error", func(t *testing.T) {
 		t.Parallel()
 
-		env := newGateEnv(t, armedGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
+		gate := armedGate()
+		gate.RefineAgent.Prompt = "Blockers:{{ range .issue.blocked_by }} {{ .identifier }}{{ end }}"
+		env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
 		readErr := &domain.TrackerError{Kind: domain.ErrTrackerNotFound, Status: 404}
 		env.o.blockerResolver = countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
 			issue.BlockersUnresolved = true
@@ -1310,7 +1314,9 @@ func TestPlanRefinement_DispatchBlockerRead(t *testing.T) {
 	t.Run("session success carries the resolved issue on the plan", func(t *testing.T) {
 		t.Parallel()
 
-		env := newGateEnv(t, armedGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
+		gate := armedGate()
+		gate.RefineAgent.Prompt = "Blockers:{{ range .issue.blocked_by }} {{ .identifier }}{{ end }}"
+		env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
 		env.o.blockerResolver = countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
 			issue.BlockersUnresolved = false
 			issue.BlockedBy = []domain.BlockerRef{{ID: "b", Identifier: "b", State: "Done"}}
@@ -1328,4 +1334,75 @@ func TestPlanRefinement_DispatchBlockerRead(t *testing.T) {
 			t.Errorf("record = %+v found=%t, want a started record after a successful read", rec, found)
 		}
 	})
+}
+
+func TestRefinementStagePromptControlsDispatchRead(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T, stagePrompt, ruleTemplate string) (*gateEnv, *atomic.Int32) {
+		t.Helper()
+		gate := armedGate()
+		gate.RefineAgent.Prompt = stagePrompt
+		env := newGateEnv(t, gate, &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
+		wm, ok := env.o.workflowManager.(*stubWorkflowManager)
+		if !ok {
+			t.Fatalf("workflow manager = %T, want *stubWorkflowManager", env.o.workflowManager)
+		}
+		wm.setTemplate(mustParseTemplate(t, ruleTemplate))
+		open, total := 0, 2
+		env.issue.OpenBlockerCount = &open
+		env.issue.TotalBlockerCount = &total
+		env.issue.BlockersUnresolved = true
+		var calls atomic.Int32
+		env.o.blockerResolver = countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			calls.Add(1)
+			issue.BlockersUnresolved = false
+			issue.BlockedBy = []domain.BlockerRef{{ID: "b1", Identifier: "b1", State: "Done"}}
+			return issue, nil
+		})
+		return env, &calls
+	}
+
+	t.Run("stage prompt uses blockers reads once at planning", func(t *testing.T) {
+		t.Parallel()
+		env, calls := setup(t, "Blockers:{{ range .issue.blocked_by }} {{ .identifier }}{{ end }}", "work on {{ .issue.title }}")
+		env.tick(t)
+		env.finish(t)
+		if got := calls.Load(); got != 1 {
+			t.Errorf("resolver calls = %d, want 1 dispatch read for the stage prompt", got)
+		}
+		if len(env.prompts) == 0 || !strings.Contains(env.prompts[0], "Blockers: b1") {
+			t.Errorf("stage prompt renders = %v, want the resolved blocker list", env.prompts)
+		}
+	})
+
+	t.Run("stage prompt replaces a rule prompt that uses blockers", func(t *testing.T) {
+		t.Parallel()
+		env, calls := setup(t, "stage {{ .issue.title }}", "Blockers:{{ range .issue.blocked_by }} {{ .identifier }}{{ end }}")
+		env.tick(t)
+		env.finish(t)
+		if got := calls.Load(); got != 0 {
+			t.Errorf("resolver calls = %d, want 0: the final prompt is the stage prompt, which does not use the list", got)
+		}
+		if rec, found := env.record(); !found || rec.Status == storage.RefinementStarted {
+			t.Errorf("record = %+v found=%t, want the stage pass consumed", rec, found)
+		}
+	})
+}
+
+func TestBuiltinRefinementPromptsDoNotUseBlockedBy(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"refinement":      refinementPromptBody,
+		"spec_evaluation": specEvalPromptBody,
+	} {
+		tmpl, err := prompt.Parse(body, name, 0)
+		if err != nil {
+			t.Fatalf("parse %s built-in prompt: %v", name, err)
+		}
+		if tmpl.UsesBlockedBy() {
+			t.Errorf("built-in %s prompt uses issue.blocked_by", name)
+		}
+	}
 }

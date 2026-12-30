@@ -15,6 +15,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/blockers"
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/prompt"
 	"github.com/sortie-ai/sortie/internal/registry"
 
 	_ "github.com/sortie-ai/sortie/internal/scm/github"
@@ -99,6 +100,11 @@ func (s *githubBlockerServer) start(t *testing.T) *httptest.Server {
 
 func newGitHubBlockedByOrchestrator(t *testing.T, srv *httptest.Server) (*Orchestrator, *lockedBuf, domain.TrackerAdapter) {
 	t.Helper()
+	return newGitHubBlockedByOrchestratorWithTemplate(t, srv, "do {{.issue.identifier}}")
+}
+
+func newGitHubBlockedByOrchestratorWithTemplate(t *testing.T, srv *httptest.Server, templateBody string) (*Orchestrator, *lockedBuf, domain.TrackerAdapter) {
+	t.Helper()
 
 	ctor, err := registry.Trackers.Get("github")
 	if err != nil {
@@ -152,7 +158,7 @@ func newGitHubBlockedByOrchestrator(t *testing.T, srv *httptest.Server) (*Orches
 		Logger:          logger,
 		TrackerAdapter:  adapter,
 		AgentAdapter:    &mockAgentAdapter{},
-		WorkflowManager: &stubWorkflowManager{config: cfg, template: mustParseTemplate(t, "do {{.issue.identifier}}")},
+		WorkflowManager: &stubWorkflowManager{config: cfg, template: mustParseTemplate(t, templateBody)},
 		Store:           &stubStore{},
 		PreflightParams: pf,
 		BlockerResolver: resolver,
@@ -183,8 +189,8 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 		if _, held := o.state.Held["1"]; held {
 			t.Errorf("Held[1] = %+v, want none", o.state.Held["1"])
 		}
-		if fake.blockedByCalls.Load() != 1 {
-			t.Errorf("blocked_by calls = %d, want 1 for the eligible candidate", fake.blockedByCalls.Load())
+		if fake.blockedByCalls.Load() != 0 {
+			t.Errorf("blocked_by calls = %d, want 0: the prompt does not use the blocker list", fake.blockedByCalls.Load())
 		}
 	})
 
@@ -370,35 +376,21 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 	})
 }
 
-func TestGitHubBlockedBy_InterimDispatchRead(t *testing.T) {
+func TestGitHubBlockedBy_DispatchReadUsesPromptTemplate(t *testing.T) {
 	t.Parallel()
 
-	t.Run("total zero dispatches with no read and an empty list", func(t *testing.T) {
-		t.Parallel()
+	const blockedByTemplate = `Blockers:{{ range .issue.blocked_by }} {{ .identifier }}{{ end }}`
 
-		fake := &githubBlockerServer{
-			issues: []string{githubIssueJSONCounts(1, "backlog", 0, 0)},
-		}
-		srv := fake.start(t)
-		defer srv.Close()
+	capturingAgent := func(prompts *[]string, mu *sync.Mutex) *mockAgentAdapter {
+		return &mockAgentAdapter{runTurnFn: func(_ context.Context, sess domain.Session, params domain.RunTurnParams) (domain.TurnResult, error) {
+			mu.Lock()
+			*prompts = append(*prompts, params.Prompt)
+			mu.Unlock()
+			return domain.TurnResult{SessionID: sess.ID, ExitReason: domain.EventTurnCompleted}, nil
+		}}
+	}
 
-		o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
-		o.handleTick(context.Background())
-		o.state.WorkerWg.Wait()
-
-		entry := o.state.Running["1"]
-		if entry == nil {
-			t.Fatal("issue with total_blocked_by 0 was not dispatched")
-		}
-		if entry.Issue.BlockersUnresolved {
-			t.Error("dispatched issue still reads unresolved, want resolved empty list")
-		}
-		if fake.blockedByCalls.Load() != 0 {
-			t.Errorf("blocked_by calls = %d, want 0 for total 0", fake.blockedByCalls.Load())
-		}
-	})
-
-	t.Run("total positive dispatches with the resolved list for the prompt", func(t *testing.T) {
+	t.Run("prompt without blockers makes no dispatch read", func(t *testing.T) {
 		t.Parallel()
 
 		fake := &githubBlockerServer{
@@ -414,6 +406,35 @@ func TestGitHubBlockedBy_InterimDispatchRead(t *testing.T) {
 		o.handleTick(context.Background())
 		o.state.WorkerWg.Wait()
 
+		if o.state.Running["1"] == nil {
+			t.Fatal("issue with open count 0 was not dispatched")
+		}
+		if fake.blockedByCalls.Load() != 0 {
+			t.Errorf("blocked_by calls = %d, want 0 when the prompt does not use the list", fake.blockedByCalls.Load())
+		}
+	})
+
+	t.Run("prompt with blockers reads once and renders the resolved list", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{githubIssueJSONCounts(1, "backlog", 0, 1)},
+			blockedBy: map[string]string{
+				"1": `[` + githubBlockerJSON(5, "closed", "done") + `]`,
+			},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		var prompts []string
+		var mu sync.Mutex
+		o, _, _ := newGitHubBlockedByOrchestratorWithTemplate(t, srv, blockedByTemplate)
+		capturing := capturingAgent(&prompts, &mu)
+		o.agentAdapter = capturing
+		o.agentAdapterByKind = func(string) (domain.AgentAdapter, error) { return capturing, nil }
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
 		entry := o.state.Running["1"]
 		if entry == nil {
 			t.Fatal("issue with open count 0 was not dispatched")
@@ -422,7 +443,60 @@ func TestGitHubBlockedBy_InterimDispatchRead(t *testing.T) {
 			t.Errorf("dispatched issue BlockedBy = %+v, want the resolved list with blocker 5", entry.Issue.BlockedBy)
 		}
 		if fake.blockedByCalls.Load() != 1 {
-			t.Errorf("blocked_by calls = %d, want 1 interim dispatch read", fake.blockedByCalls.Load())
+			t.Errorf("blocked_by calls = %d, want exactly 1 dispatch read", fake.blockedByCalls.Load())
+		}
+		mu.Lock()
+		rendered := strings.Join(prompts, "\n")
+		mu.Unlock()
+		if !strings.Contains(rendered, "Blockers: 5") {
+			t.Errorf("rendered prompt = %q, want the resolved blocker list rendered", rendered)
+		}
+	})
+
+	t.Run("total zero dispatches with no read and an empty list", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{githubIssueJSONCounts(1, "backlog", 0, 0)},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, _, _ := newGitHubBlockedByOrchestratorWithTemplate(t, srv, blockedByTemplate)
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		entry := o.state.Running["1"]
+		if entry == nil {
+			t.Fatal("issue with total_blocked_by 0 was not dispatched")
+		}
+		if entry.Issue.BlockersUnresolved {
+			t.Error("dispatched issue still reads unresolved, want resolved empty list")
+		}
+		if fake.blockedByCalls.Load() != 0 {
+			t.Errorf("blocked_by calls = %d, want 0 for total 0", fake.blockedByCalls.Load())
+		}
+	})
+
+	t.Run("held issue causes no prompt read", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{githubIssueJSONCounts(1, "backlog", 1, 2)},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, _, _ := newGitHubBlockedByOrchestratorWithTemplate(t, srv, blockedByTemplate)
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		held := o.state.Held["1"]
+		if held == nil || held.Reason != SkipBlockedBy {
+			t.Fatalf("Held[1] = %+v, want blocked_by", held)
+		}
+		if fake.blockedByCalls.Load() != 0 {
+			t.Errorf("blocked_by calls = %d, want 0 for a held issue", fake.blockedByCalls.Load())
 		}
 	})
 
@@ -439,7 +513,10 @@ func TestGitHubBlockedBy_InterimDispatchRead(t *testing.T) {
 		srv := fake.start(t)
 		defer srv.Close()
 
-		o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+		o, logs, _ := newGitHubBlockedByOrchestratorWithTemplate(t, srv, blockedByTemplate)
+		spy := &spyMetrics{}
+		o.metrics = spy
+		o.once = newOnceState()
 		o.handleTick(context.Background())
 		o.state.WorkerWg.Wait()
 
@@ -452,6 +529,30 @@ func TestGitHubBlockedBy_InterimDispatchRead(t *testing.T) {
 		}
 		if entry := o.state.Running["2"]; entry == nil {
 			t.Fatal("later ready candidate was not dispatched in the same pass")
+		}
+		// The failed candidate's host is released; only the dispatched
+		// candidate holds an assignment.
+		pool := o.poolFor("")
+		if _, acquired := pool.assignments["1"]; acquired {
+			t.Error("host assignment for the failed candidate was not released")
+		}
+		if got := pool.Used(); got != 1 {
+			t.Errorf("pool Used() = %d, want 1 (only the dispatched candidate)", got)
+		}
+		// The hold goes through the declined-decision path: the
+		// candidate hold metric, the tick's blockers_unresolved count,
+		// and the once-mode deferral to a later tick.
+		spy.mu.Lock()
+		holds := append([]string(nil), spy.candidateHolds...)
+		spy.mu.Unlock()
+		if len(holds) != 1 || holds[0] != string(SkipBlockersUnresolved) {
+			t.Errorf("IncCandidateHolds reasons = %v, want one blockers_unresolved", holds)
+		}
+		if !strings.Contains(logs.String(), "blockers_unresolved=1") {
+			t.Errorf("tick summary missing blockers_unresolved=1:\n%s", logs.String())
+		}
+		if kind, deferred := o.once.deferred["1"]; !deferred || kind != deferTick {
+			t.Errorf("once deferred[1] = %v, %t, want a deferTick deferral", kind, deferred)
 		}
 	})
 }
@@ -487,4 +588,203 @@ func TestGitHubBlockedBy_PositionThirtyFallbackFailureDoesNotStarveLaterCandidat
 			t.Errorf("candidate %s behind the failing position was not dispatched in the same pass", id)
 		}
 	}
+}
+
+func githubIssueJSONCountsTitle(number int, title string, blockedBy, totalBlockedBy int) string {
+	return fmt.Sprintf(`{"id":%d,"number":%d,"title":%q,"body":null,"state":"open","html_url":"https://github.com/owner/repo/issues/%d","repository_url":"https://api.github.com/repos/owner/repo","labels":[{"name":"backlog"}],"assignees":[],"type":null,"pull_request":null,"issue_dependencies_summary":{"blocked_by":%d,"total_blocked_by":%d},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`,
+		number*100, number, title, number, blockedBy, totalBlockedBy)
+}
+
+func TestGitHubBlockedBy_PerRulePromptControlsDispatchRead(t *testing.T) {
+	t.Parallel()
+
+	fake := &githubBlockerServer{
+		issues: []string{
+			githubIssueJSONCountsTitle(1, "Alpha issue", 0, 1),
+			githubIssueJSONCountsTitle(2, "Beta issue", 0, 1),
+		},
+		blockedBy: map[string]string{
+			"1": `[` + githubBlockerJSON(5, "closed", "done") + `]`,
+			"2": `[` + githubBlockerJSON(6, "closed", "done") + `]`,
+		},
+	}
+	srv := fake.start(t)
+	defer srv.Close()
+
+	o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+	wm := o.workflowManager.(*stubWorkflowManager)
+	wm.config.Dispatch = config.DispatchConfig{Rules: []config.DispatchRule{
+		{Name: "alpha", Match: config.DispatchMatch{Title: []string{"Alpha"}}, Selection: config.DispatchSelection{TemplateID: "tmpl-alpha"}},
+		{Name: "beta", Match: config.DispatchMatch{Title: []string{"Beta"}}, Selection: config.DispatchSelection{TemplateID: "tmpl-beta"}},
+	}}
+	wm.templateIndex = map[string]*prompt.Template{
+		"tmpl-alpha": mustParseTemplate(t, `{{ range .issue.blocked_by }}{{ .identifier }}{{ end }}`),
+		"tmpl-beta":  mustParseTemplate(t, `plain {{ .issue.title }}`),
+	}
+
+	o.handleTick(context.Background())
+	o.state.WorkerWg.Wait()
+
+	if o.state.Running["1"] == nil {
+		t.Fatal("alpha issue was not dispatched")
+	}
+	if o.state.Running["2"] == nil {
+		t.Fatal("beta issue was not dispatched")
+	}
+	if got := fake.blockedByCalls.Load(); got != 1 {
+		t.Errorf("blocked_by calls = %d, want 1 (only the alpha rule's prompt uses the list)", got)
+	}
+	fake.blockedByMu.Lock()
+	ids := append([]string(nil), fake.blockedByIDs...)
+	fake.blockedByMu.Unlock()
+	if len(ids) != 1 || ids[0] != "1" {
+		t.Errorf("blocked_by read for issues %v, want only issue 1", ids)
+	}
+	if entry := o.state.Running["2"]; entry != nil && len(entry.Issue.BlockedBy) != 0 {
+		t.Errorf("beta issue BlockedBy = %+v, want no dispatch read", entry.Issue.BlockedBy)
+	}
+}
+
+func TestMakeWorkerFn_CapturedTemplateSurvivesReload(t *testing.T) {
+	t.Parallel()
+
+	fake := &githubBlockerServer{}
+	srv := fake.start(t)
+	defer srv.Close()
+
+	o, _, _ := newGitHubBlockedByOrchestratorWithTemplate(t, srv, `OLD{{ range .issue.blocked_by }} {{ .identifier }}{{ end }}`)
+
+	var prompts []string
+	var mu sync.Mutex
+	o.agentAdapter = &mockAgentAdapter{runTurnFn: func(_ context.Context, sess domain.Session, params domain.RunTurnParams) (domain.TurnResult, error) {
+		mu.Lock()
+		prompts = append(prompts, params.Prompt)
+		mu.Unlock()
+		return domain.TurnResult{SessionID: sess.ID, ExitReason: domain.EventTurnCompleted}, nil
+	}}
+
+	issue := domain.Issue{
+		ID: "1", Identifier: "1", Title: "T", State: "backlog",
+		BlockersUnresolved: false,
+		BlockedBy:          []domain.BlockerRef{{ID: "5", Identifier: "5", State: "done"}},
+	}
+	o.state.Running["1"] = &RunningEntry{Identifier: "1", Issue: issue}
+
+	wm := o.workflowManager.(*stubWorkflowManager)
+	captured := wm.PromptTemplateByID("")
+	wfn := o.makeWorkerFn("", "", "", "mock", "", "", nil, captured, AttemptSettings{})
+
+	// A reload between dispatch and worker start replaces the template
+	// the manager serves; the worker must still render the captured one.
+	wm.setTemplate(mustParseTemplate(t, `NEW{{ range .issue.blocked_by }} {{ .identifier }}{{ end }}`))
+
+	done := make(chan struct{})
+	go func() {
+		wfn(context.Background(), issue, nil)
+		close(done)
+	}()
+	<-done
+
+	mu.Lock()
+	rendered := strings.Join(prompts, "\n")
+	mu.Unlock()
+	if !strings.Contains(rendered, "OLD 5") {
+		t.Errorf("rendered prompt = %q, want the captured template's render of blocker 5", rendered)
+	}
+	if strings.Contains(rendered, "NEW") {
+		t.Errorf("rendered prompt = %q, want no trace of the reloaded template", rendered)
+	}
+}
+
+func TestGitHubBlockedBy_RetryLaneReadsBlockersOnce(t *testing.T) {
+	t.Parallel()
+
+	run := func(t *testing.T, reactionKind string, templateBody string) (*githubBlockerServer, *Orchestrator, []string, *sync.Mutex) {
+		t.Helper()
+		fake := &githubBlockerServer{
+			issues: []string{githubIssueJSONCounts(1, "backlog", 0, 1)},
+			blockedBy: map[string]string{
+				"1": `[` + githubBlockerJSON(5, "closed", "done") + `]`,
+			},
+		}
+		srv := fake.start(t)
+		t.Cleanup(srv.Close)
+
+		o, _, adapter := newGitHubBlockedByOrchestratorWithTemplate(t, srv, templateBody)
+		var prompts []string
+		var mu sync.Mutex
+		capturing := &mockAgentAdapter{runTurnFn: func(_ context.Context, sess domain.Session, params domain.RunTurnParams) (domain.TurnResult, error) {
+			mu.Lock()
+			prompts = append(prompts, params.Prompt)
+			mu.Unlock()
+			return domain.TurnResult{SessionID: sess.ID, ExitReason: domain.EventTurnCompleted}, nil
+		}}
+		o.agentAdapter = capturing
+		o.agentAdapterByKind = func(string) (domain.AgentAdapter, error) { return capturing, nil }
+
+		entry := &RetryEntry{IssueID: "1", Identifier: "1", Attempt: 1, AgentKind: "mock", ReactionKind: reactionKind}
+		if reactionKind != "" {
+			entry.ContinuationContext = map[string]any{reactionKind: map[string]any{"ref": "main"}}
+		}
+		o.state.RetryAttempts["1"] = entry
+		o.state.Claimed["1"] = struct{}{}
+
+		cfg := o.workflowManager.Config()
+		HandleRetryTimer(o.state, "1", HandleRetryTimerParams{
+			Store:          &stubStore{},
+			TrackerAdapter: adapter,
+			ActiveStates:   []string{"backlog", "in-progress"},
+			TerminalStates: []string{"done"},
+			Dispatch:       cfg.Dispatch,
+			MakeWorkerFn: func(resumeSessionID, sshHost, ruleName, agentKind, templateID, reaction string, adapter domain.AgentAdapter, settings AttemptSettings) WorkerFunc {
+				return o.makeWorkerFn(resumeSessionID, sshHost, ruleName, agentKind, templateID, reaction, adapter, nil, settings)
+			},
+			AgentAdapterByKind: func(kind string) (domain.AgentAdapter, error) { return o.agentAdapterByKind(kind) },
+			ResolveAttemptSettings: func(sel DispatchResolution) AttemptSettings {
+				return o.resolveAttemptSettings(cfg, sel)
+			},
+			OnRetryFire:      func(string) {},
+			Ctx:              context.Background(),
+			Logger:           o.logger,
+			DefaultAgentKind: "mock",
+			HostPool:         o.hostPool,
+			WorkflowFile:     o.workflowFile(),
+		})
+		o.state.WorkerWg.Wait()
+		return fake, o, prompts, &mu
+	}
+
+	t.Run("plain retry renders blockers from the re-read", func(t *testing.T) {
+		t.Parallel()
+		fake, o, prompts, mu := run(t, "", `Blockers:{{ range .issue.blocked_by }} {{ .identifier }}{{ end }}`)
+		if o.state.Running["1"] == nil {
+			t.Fatal("retried issue was not dispatched")
+		}
+		if got := fake.blockedByCalls.Load(); got != 1 {
+			t.Errorf("blocked_by calls = %d, want exactly 1 from the retry re-read and none at dispatch", got)
+		}
+		mu.Lock()
+		rendered := strings.Join(prompts, "\n")
+		mu.Unlock()
+		if !strings.Contains(rendered, "Blockers: 5") {
+			t.Errorf("rendered prompt = %q, want blocker 5 from the re-read", rendered)
+		}
+	})
+
+	t.Run("reaction retry renders blockers from the re-read", func(t *testing.T) {
+		t.Parallel()
+		fake, o, prompts, mu := run(t, "ci_failure", `{{ if .ci_failure }}Blockers:{{ range .issue.blocked_by }} {{ .identifier }}{{ end }}{{ else }}plain{{ end }}`)
+		if o.state.Running["1"] == nil {
+			t.Fatal("retried issue was not dispatched")
+		}
+		if got := fake.blockedByCalls.Load(); got != 1 {
+			t.Errorf("blocked_by calls = %d, want exactly 1 from the retry re-read and none at dispatch", got)
+		}
+		mu.Lock()
+		rendered := strings.Join(prompts, "\n")
+		mu.Unlock()
+		if !strings.Contains(rendered, "Blockers: 5") {
+			t.Errorf("rendered prompt = %q, want blocker 5 from the re-read", rendered)
+		}
+	})
 }

@@ -106,7 +106,7 @@ func TestMakeWorkerFn_ThreadsRuleNameToWorker(t *testing.T) {
 		WorkflowManager: &stubWorkflowManager{config: cfg, template: mustParseTemplate(t, "do {{ .issue.identifier }}")},
 		Store:           &stubStore{},
 	})
-	wfn := o.makeWorkerFn("", "", "review-stage", "mock", "", "", &mockAgentAdapter{}, AttemptSettings{})
+	wfn := o.makeWorkerFn("", "", "review-stage", "mock", "", "", &mockAgentAdapter{}, nil, AttemptSettings{})
 	done := make(chan struct{})
 	go func() {
 		wfn(context.Background(), workerTestIssue(), nil)

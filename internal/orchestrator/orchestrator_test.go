@@ -1201,7 +1201,7 @@ func TestMakeWorkerFn_SSHEnvNamesJoinsRegistryAndOperatorLists(t *testing.T) {
 		Issue:      issue,
 	}
 
-	wfn := o.makeWorkerFn("", "user@stand-in-host", "", kind, "", "", nil, AttemptSettings{})
+	wfn := o.makeWorkerFn("", "user@stand-in-host", "", kind, "", "", nil, nil, AttemptSettings{})
 
 	exitDone := make(chan struct{})
 	go func() {
@@ -2235,7 +2235,7 @@ func TestOrchestrator_TurnCountTracksWorkerTally(t *testing.T) {
 
 			// Built before Run, whose first tick writes
 			// o.sshStrictHostKeyChecking concurrently.
-			wfn := o.makeWorkerFn("", "", "", "", "", "", nil, AttemptSettings{})
+			wfn := o.makeWorkerFn("", "", "", "", "", "", nil, nil, AttemptSettings{})
 
 			ctx, cancel := context.WithCancel(context.Background())
 			runDone := make(chan struct{})
@@ -2313,7 +2313,7 @@ func TestMakeWorkerFn(t *testing.T) {
 			Issue:      issue,
 		}
 
-		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, AttemptSettings{})
+		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, nil, AttemptSettings{})
 
 		exitDone := make(chan struct{})
 		go func() {
@@ -2368,7 +2368,7 @@ func TestMakeWorkerFn(t *testing.T) {
 			Issue:      issue,
 		}
 
-		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, AttemptSettings{})
+		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, nil, AttemptSettings{})
 
 		exitDone := make(chan struct{})
 		go func() {
@@ -2418,7 +2418,7 @@ func TestMakeWorkerFn(t *testing.T) {
 			SessionID:  "resume-sess-42",
 		}
 
-		wfn := o.makeWorkerFn("resume-sess-42", "", "", "", "", "", nil, AttemptSettings{})
+		wfn := o.makeWorkerFn("resume-sess-42", "", "", "", "", "", nil, nil, AttemptSettings{})
 
 		exitDone := make(chan struct{})
 		go func() {
@@ -2468,7 +2468,7 @@ func TestMakeWorkerFn(t *testing.T) {
 			Issue:      issue,
 		}
 
-		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, AttemptSettings{})
+		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, nil, AttemptSettings{})
 
 		exitDone := make(chan struct{})
 		go func() {
@@ -2518,7 +2518,7 @@ func TestMakeWorkerFn(t *testing.T) {
 			Issue:      issue,
 		}
 
-		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, AttemptSettings{})
+		wfn := o.makeWorkerFn("", "", "", "", "", "", nil, nil, AttemptSettings{})
 
 		exitDone := make(chan struct{})
 		go func() {
@@ -2581,7 +2581,7 @@ func TestMakeWorkerFn_DerivesPostureFromReactionKind(t *testing.T) {
 			})
 
 			issue := workerTestIssue()
-			wfn := o.makeWorkerFn("", "", "", "", "", tt.reactionKind, nil, AttemptSettings{})
+			wfn := o.makeWorkerFn("", "", "", "", "", tt.reactionKind, nil, nil, AttemptSettings{})
 
 			exitDone := make(chan struct{})
 			go func() {
