@@ -1,6 +1,12 @@
 package prompt
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestTemplateUsesBlockedBy(t *testing.T) {
 	t.Parallel()
@@ -47,8 +53,11 @@ func TestTemplateUsesBlockedBy(t *testing.T) {
 		{name: "dollar alias in range", body: `{{ range .issue.labels }}{{ $.issue.blocked_by }}{{ end }}`, want: true},
 		{name: "declared from blockers", body: `{{ $b := .issue.blocked_by }}done`, want: true},
 		{name: "reassignment to issue", body: `{{ $x := .issue.title }}{{ $x = .issue }}{{ $x.blocked_by }}`, want: true},
-		{name: "reassignment away from issue", body: `{{ $x := .issue }}{{ $x = .issue.title }}{{ $x }}`, want: false},
-		{name: "field access on unknown binding", body: `{{ $x := .issue.title }}{{ $x.blocked_by }}`, want: true},
+		{name: "reassignment away from issue still taints", body: `{{ $x := .issue }}{{ $x = .issue.title }}{{ $x }}`, want: true},
+		{name: "field access on a title-only variable", body: `{{ $x := .issue.title }}{{ $x.blocked_by }}`, want: false},
+		{name: "copy of a may-be variable declared", body: `{{ $y := .issue.title }}{{ if .attempt }}{{ $y = .issue }}{{ end }}{{ $x := $y }}{{ $x }}`, want: true},
+		{name: "copy of a may-be variable reassigned and serialized", body: `{{ $y := .issue.title }}{{ if .attempt }}{{ $y = .issue }}{{ end }}{{ $x := .issue.title }}{{ $x = $y }}{{ $x | toJSON }}`, want: true},
+		{name: "two-hop copy chain across range iterations", body: `{{ $a := .issue.title }}{{ $b := .issue.title }}{{ range .issue.labels }}{{ $a }}{{ $a = $b }}{{ $b = $.issue }}{{ end }}`, want: true},
 		{name: "binding alone is not a use", body: `{{ $i := .issue }}done`, want: false},
 
 		// Reassignment to a pre-existing variable inside a branch
@@ -142,6 +151,90 @@ func TestTemplateUsesBlockedBy_Partials(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTemplateUsesBlockedBy_DeepNesting pins that detection stays
+// fast on deeply nested loops. The fixed-point scan walks each node
+// a bounded number of times, so nesting depth cannot blow the walk
+// up the way repeated body walks did.
+func TestTemplateUsesBlockedBy_DeepNesting(t *testing.T) {
+	t.Parallel()
+
+	const depth = 20
+	var b strings.Builder
+	b.WriteString(`{{ $x := .issue.title }}`)
+	for range depth {
+		b.WriteString(`{{ range $.issue.labels }}`)
+	}
+	b.WriteString(`{{ $x = $.issue }}{{ $x }}`)
+	for range depth {
+		b.WriteString(`{{ end }}`)
+	}
+
+	start := time.Now()
+	tmpl, err := Parse(b.String(), "WORKFLOW.md", 0)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	got := tmpl.UsesBlockedBy()
+	if elapsed := time.Since(start); elapsed >= 50*time.Millisecond {
+		t.Errorf("detection took %v at nesting depth %d, want under 50ms", elapsed, depth)
+	}
+	if !got {
+		t.Errorf("UsesBlockedBy() = false, want true (body %q)", b.String())
+	}
+}
+
+// TestExampleWorkflowsUsesBlockedBy pins the classification of the
+// shipped example workflows: every example that mentions the blocker
+// list must be detected as using it, and the one that never mentions
+// it must not be.
+func TestExampleWorkflowsUsesBlockedBy(t *testing.T) {
+	t.Parallel()
+
+	matches, err := filepath.Glob(filepath.Join("..", "..", "examples", "WORKFLOW*.md"))
+	if err != nil {
+		t.Fatalf("Glob examples: %v", err)
+	}
+	if len(matches) == 0 {
+		t.Fatal("no example workflows found")
+	}
+	for _, path := range matches {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			t.Parallel()
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			body := workflowExampleBody(t, string(raw))
+			tmpl, err := Parse(body, "WORKFLOW.md", 0)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			want := strings.Contains(body, "blocked_by")
+			if got := tmpl.UsesBlockedBy(); got != want {
+				t.Errorf("UsesBlockedBy() = %t, want %t for %s", got, want, path)
+			}
+		})
+	}
+}
+
+func workflowExampleBody(t *testing.T, raw string) string {
+	t.Helper()
+	// Strip the leading front matter block delimited by --- lines.
+	if !strings.HasPrefix(raw, "---") {
+		return raw
+	}
+	rest := strings.TrimPrefix(raw, "---")
+	idx := strings.Index(rest, "\n---")
+	if idx < 0 {
+		t.Fatal("example workflow front matter is not terminated")
+	}
+	end := idx + len("\n---")
+	if nl := strings.Index(rest[end:], "\n"); nl >= 0 {
+		end += nl + 1
+	}
+	return rest[end:]
 }
 
 func TestBuiltinTemplatesDoNotUseBlockedBy(t *testing.T) {

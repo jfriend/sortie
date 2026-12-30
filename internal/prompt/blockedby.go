@@ -7,59 +7,59 @@ import (
 	"text/template/parse"
 )
 
-// provenance tracks what a template value may be: the render data map,
-// the issue map within it, a known value that is neither, or a value
-// the walker cannot prove anything about. It is a may-be set: branch
-// merges union the provenances a value can reach along different
-// paths, so a singleton is the common case and a wider set means the
-// value may be any of its members.
-type provenance uint8
+// taintKind tracks what a template value may hold: the render data
+// map, the issue map within it, its blocker list, a derived value
+// that took a tainted argument, a known clean value, or a value the
+// walker cannot prove anything about.
+type taintKind int
 
 const (
-	provRoot provenance = 1 << iota
-	provIssue
-	provOther
-	provUnknown
+	taintNone taintKind = iota
+	taintRoot
+	taintIssue
+	taintBlocked
+	taintAny
+	taintUnknown
 )
 
-// blockedByEnv is the provenance environment of one template scope: the
-// provenance of dot and of every declared variable in scope. "$" names
-// the root value of the template being analysed.
+// tainted reports whether a value of this kind counts as a use when
+// it is read as a whole: printed, passed to a function or pipeline,
+// ranged over, or handed to a template call.
+func (k taintKind) tainted() bool {
+	return k == taintRoot || k == taintIssue || k == taintBlocked || k == taintAny
+}
+
+// unionTaint merges two possible kinds for one variable. Differing
+// tainted kinds widen to taintAny: the value may be a derived value
+// carrying the blocker list, which the walker cannot rule out.
+func unionTaint(a, b taintKind) taintKind {
+	switch {
+	case a == b:
+		return a
+	case a == taintNone:
+		return b
+	case b == taintNone:
+		return a
+	default:
+		return taintAny
+	}
+}
+
+// blockedByEnv is the walker environment of one template scope.
+// Dot is rebound by with and range bodies, while dollar always
+// names the value the current template was invoked with. Variables
+// are tracked flow-insensitively by name (see
+// [blockedByWalker.computeVarTaint]), because a reassignment in any
+// branch or iteration can reach a use anywhere else in the template.
 type blockedByEnv struct {
-	dot  provenance
-	vars map[string]provenance
+	dot    taintKind
+	dollar taintKind
 }
 
-func (e *blockedByEnv) clone() *blockedByEnv {
-	vars := make(map[string]provenance, len(e.vars))
-	maps.Copy(vars, e.vars)
-	return &blockedByEnv{dot: e.dot, vars: vars}
-}
-
-func (e *blockedByEnv) lookup(name string) provenance {
-	if e == nil {
-		return provUnknown
-	}
-	if p, ok := e.vars[name]; ok {
-		return p
-	}
-	return provUnknown
-}
-
-// narrowBinding applies the binding rule for a declaration or
-// assignment: only a root or issue value keeps its provenance, every
-// other expression binds unknown.
-func narrowBinding(p provenance) provenance {
-	if p == provRoot || p == provIssue {
-		return p
-	}
-	return provUnknown
-}
-
-// evalMode says whether a bare root or issue value in the evaluated
-// expression counts as a use. Binding contexts (a declaration
-// right-hand side, a with pipeline, a template call argument) only
-// bind the value, so they do not count it.
+// evalMode says whether a tainted value in the evaluated expression
+// counts as a use. Binding contexts (a declaration right-hand side,
+// a with pipeline, a template call argument) only bind the value, so
+// they do not count it.
 type evalMode int
 
 const (
@@ -68,37 +68,321 @@ const (
 )
 
 // blockedByWalker decides whether a template uses the issue's blocker
-// list. It follows field chains, variable aliases, whole-value uses
-// and template calls, erring toward a use whenever it meets a value
-// or node it cannot prove specific: an unnecessary blocker read is
-// acceptable, a missed one is not, because the prompt would render
-// an unresolved list as empty.
+// list. It follows field chains, whole-value uses and template calls
+// over a flow-insensitive variable taint fixed point, erring toward
+// a use whenever it meets a value or node it cannot prove does not
+// reach the list: an unnecessary blocker read is acceptable, a
+// missed one is not, because the prompt would render an unresolved
+// list as empty.
 type blockedByWalker struct {
 	tmpl    *Template
 	uses    bool
 	visited map[blockedByVisit]struct{}
+	vars    map[string]taintKind
 }
 
 type blockedByVisit struct {
 	name string
-	at   provenance
+	at   taintKind
 }
 
-// computeUsesBlockedBy walks the template's own tree and every define
-// block it reaches, and reports whether any of them uses the blocker
-// list under the provenances the walk reaches.
+// computeUsesBlockedBy first computes, to a fixed point, which
+// variable names may ever hold a tainted value anywhere in this
+// template set, then walks the main tree for a use.
 func (t *Template) computeUsesBlockedBy() bool {
 	tree := t.Tree()
 	if tree == nil || tree.Root == nil {
 		return true
 	}
-	w := &blockedByWalker{tmpl: t, visited: make(map[blockedByVisit]struct{})}
-	env := &blockedByEnv{dot: provRoot, vars: map[string]provenance{"$": provRoot}}
-	w.walkNode(tree.Root, env)
+	w := &blockedByWalker{
+		tmpl:    t,
+		visited: make(map[blockedByVisit]struct{}),
+		vars:    make(map[string]taintKind),
+	}
+	w.computeVarTaint()
+	w.walkNode(tree.Root, blockedByEnv{dot: taintRoot, dollar: taintRoot})
 	return w.uses
 }
 
-func (w *blockedByWalker) walkNode(node parse.Node, env *blockedByEnv) {
+// computeVarTaint unions the taint of every assignment to each
+// variable name across every tree of the template set: declarations
+// and reassignments in any branch, loop body or pipe, in any order.
+// A partial's dot and dollar are unknown at scan time, so they count
+// as taintAny there; the main tree's dot is the root. The scan
+// repeats until no variable's taint changes, which terminates
+// because taint only widens and there are finitely many names.
+func (w *blockedByWalker) computeVarTaint() {
+	type scannedTree struct {
+		root   *parse.ListNode
+		dot    taintKind
+		dollar taintKind
+	}
+	var trees []scannedTree
+	seen := make(map[*parse.Tree]struct{})
+	main := w.tmpl.Tree()
+	for _, tmpl := range w.tmpl.tmpl.Templates() {
+		tree := tmpl.Tree
+		if tree == nil || tree.Root == nil {
+			continue
+		}
+		if _, dup := seen[tree]; dup {
+			continue
+		}
+		seen[tree] = struct{}{}
+		dot := taintAny
+		if tree == main {
+			dot = taintRoot
+		}
+		trees = append(trees, scannedTree{root: tree.Root, dot: dot, dollar: dot})
+	}
+	for {
+		before := make(map[string]taintKind, len(w.vars))
+		maps.Copy(before, w.vars)
+		for _, tr := range trees {
+			w.scanNode(tr.root, tr.dot, tr.dollar)
+		}
+		if taintMapsEqual(before, w.vars) {
+			return
+		}
+	}
+}
+
+func taintMapsEqual(a, b map[string]taintKind) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name, kind := range a {
+		if b[name] != kind {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *blockedByWalker) scanNode(node parse.Node, dot, dollar taintKind) {
+	switch n := node.(type) {
+	case *parse.ListNode:
+		if n == nil {
+			return
+		}
+		for _, child := range n.Nodes {
+			w.scanNode(child, dot, dollar)
+		}
+	case *parse.ActionNode:
+		w.scanPipe(n.Pipe, dot, dollar, false)
+	case *parse.IfNode:
+		w.scanPipe(n.Pipe, dot, dollar, false)
+		w.scanNode(n.List, dot, dollar)
+		w.scanNode(n.ElseList, dot, dollar)
+	case *parse.WithNode:
+		kind := w.scanPipe(n.Pipe, dot, dollar, false)
+		w.scanNode(n.List, kind, dollar)
+		w.scanNode(n.ElseList, dot, dollar)
+	case *parse.RangeNode:
+		kind := w.scanPipe(n.Pipe, dot, dollar, true)
+		w.scanNode(n.List, elementTaint(kind), dollar)
+		w.scanNode(n.ElseList, dot, dollar)
+	case *parse.TemplateNode:
+		w.scanPipe(n.Pipe, dot, dollar, false)
+	}
+}
+
+// scanPipe records the taint every declared variable of pipe
+// receives: the pipe result's taint, or the element taint for a
+// range pipe. It returns the pipe result's taint.
+func (w *blockedByWalker) scanPipe(pipe *parse.PipeNode, dot, dollar taintKind, isRange bool) taintKind {
+	if pipe == nil {
+		return taintUnknown
+	}
+	result := w.pipeTaint(pipe, dot, dollar)
+	if len(pipe.Decl) == 0 {
+		return result
+	}
+	assigned := result
+	if isRange {
+		assigned = elementTaint(result)
+	}
+	for _, decl := range pipe.Decl {
+		if len(decl.Ident) == 0 {
+			continue
+		}
+		name := decl.Ident[0]
+		w.vars[name] = unionTaint(w.vars[name], assigned)
+	}
+	return result
+}
+
+// elementTaint is the taint of one element of a ranged value.
+func elementTaint(ranged taintKind) taintKind {
+	switch ranged {
+	case taintBlocked, taintNone:
+		return taintNone
+	case taintAny, taintRoot, taintIssue:
+		return taintAny
+	default:
+		return taintUnknown
+	}
+}
+
+// lookupVar returns the fixed-point taint of a variable name. "$"
+// names the value the current template was invoked with.
+func (w *blockedByWalker) lookupVar(name string, dollar taintKind) taintKind {
+	if name == "$" {
+		return dollar
+	}
+	if kind, ok := w.vars[name]; ok {
+		return kind
+	}
+	return taintUnknown
+}
+
+// pipeTaint returns the taint of a pipeline's result without
+// recording any use.
+func (w *blockedByWalker) pipeTaint(pipe *parse.PipeNode, dot, dollar taintKind) taintKind {
+	if pipe == nil {
+		return taintUnknown
+	}
+	result := taintUnknown
+	for i, cmd := range pipe.Cmds {
+		var input *taintKind
+		if i > 0 {
+			v := result
+			input = &v
+		}
+		result = w.cmdTaint(cmd, dot, dollar, input)
+	}
+	return result
+}
+
+func (w *blockedByWalker) cmdTaint(cmd *parse.CommandNode, dot, dollar taintKind, input *taintKind) taintKind {
+	if cmd == nil || len(cmd.Args) == 0 {
+		return taintUnknown
+	}
+	if ident, ok := cmd.Args[0].(*parse.IdentifierNode); ok {
+		if ident.Ident == "index" {
+			return w.indexTaint(cmd.Args[1:], dot, dollar, input)
+		}
+		kinds := make([]taintKind, 0, len(cmd.Args))
+		for _, arg := range cmd.Args[1:] {
+			kinds = append(kinds, w.exprTaint(arg, dot, dollar))
+		}
+		return funcResultKind(kinds, input)
+	}
+	result := w.exprTaint(cmd.Args[0], dot, dollar)
+	if len(cmd.Args) > 1 || input != nil {
+		kinds := make([]taintKind, 0, len(cmd.Args))
+		for _, arg := range cmd.Args {
+			kinds = append(kinds, w.exprTaint(arg, dot, dollar))
+		}
+		return funcResultKind(kinds, input)
+	}
+	return result
+}
+
+// funcResultKind is the taint of a function or pipeline result: a
+// tainted argument makes the result taintAny, an unknown argument
+// leaves it unknown, and clean arguments leave it clean.
+func funcResultKind(argKinds []taintKind, input *taintKind) taintKind {
+	kinds := argKinds
+	if input != nil {
+		kinds = append(kinds, *input)
+	}
+	result := taintNone
+	for _, kind := range kinds {
+		switch {
+		case kind.tainted():
+			return taintAny
+		case kind == taintUnknown:
+			result = taintUnknown
+		}
+	}
+	return result
+}
+
+func (w *blockedByWalker) indexTaint(args []parse.Node, dot, dollar taintKind, input *taintKind) taintKind {
+	if len(args) == 0 {
+		return taintAny
+	}
+	base := w.exprTaint(args[0], dot, dollar)
+	keys, literal := literalKeys(args[1:])
+	kind, _ := indexKind(base, keys, literal)
+	if input != nil && input.tainted() {
+		return taintAny
+	}
+	return kind
+}
+
+func literalKeys(nodes []parse.Node) (keys []string, literal []bool) {
+	for _, node := range nodes {
+		if s, ok := stringLiteral(node); ok {
+			keys = append(keys, s)
+			literal = append(literal, true)
+		} else {
+			keys = append(keys, "")
+			literal = append(literal, false)
+		}
+	}
+	return keys, literal
+}
+
+func (w *blockedByWalker) exprTaint(node parse.Node, dot, dollar taintKind) taintKind {
+	switch n := node.(type) {
+	case *parse.DotNode:
+		return dot
+	case *parse.VariableNode:
+		kind, _ := chainKind(w.lookupVar(variableName(n), dollar), n.Ident[1:])
+		return kind
+	case *parse.FieldNode:
+		kind, _ := chainKind(dot, n.Ident)
+		return kind
+	case *parse.ChainNode:
+		kind, _ := chainKind(w.exprTaint(n.Node, dot, dollar), n.Field)
+		return kind
+	case *parse.PipeNode:
+		return w.pipeTaint(n, dot, dollar)
+	case *parse.StringNode, *parse.NumberNode, *parse.BoolNode, *parse.NilNode:
+		return taintNone
+	default:
+		return taintAny
+	}
+}
+
+// chainKind resolves a field chain against a base taint. The second
+// result reports whether the chain reaches the blocker list, or
+// passes through a base the walker cannot prove specific.
+func chainKind(base taintKind, fields []string) (taintKind, bool) {
+	if len(fields) == 0 {
+		return base, false
+	}
+	switch base {
+	case taintNone, taintBlocked:
+		return taintNone, false
+	case taintUnknown:
+		return taintUnknown, true
+	case taintAny:
+		return taintAny, true
+	case taintRoot:
+		if fields[0] != "issue" {
+			return taintNone, false
+		}
+		if len(fields) == 1 {
+			return taintIssue, false
+		}
+		if fields[1] == "blocked_by" {
+			return taintBlocked, true
+		}
+		return taintNone, false
+	case taintIssue:
+		if fields[0] == "blocked_by" {
+			return taintBlocked, true
+		}
+		return taintNone, false
+	default:
+		return taintAny, true
+	}
+}
+
+func (w *blockedByWalker) walkNode(node parse.Node, env blockedByEnv) {
 	if node == nil || w.uses {
 		return
 	}
@@ -114,13 +398,42 @@ func (w *blockedByWalker) walkNode(node parse.Node, env *blockedByEnv) {
 			}
 		}
 	case *parse.ActionNode:
-		w.walkAction(n, env)
+		if n.Pipe != nil && len(n.Pipe.Decl) > 0 {
+			w.evalPipe(n.Pipe, env, modeBind)
+			return
+		}
+		w.evalPipe(n.Pipe, env, modeValue)
 	case *parse.IfNode:
-		w.walkIf(n, env)
+		mode := modeValue
+		if n.Pipe != nil && len(n.Pipe.Decl) > 0 {
+			mode = modeBind
+		}
+		w.evalPipe(n.Pipe, env, mode)
+		w.walkNode(n.List, env)
+		if w.uses {
+			return
+		}
+		// The else branch keeps the outer dot.
+		w.walkNode(n.ElseList, env)
 	case *parse.WithNode:
-		w.walkWith(n, env)
+		kind := w.evalPipe(n.Pipe, env, modeBind)
+		w.walkNode(n.List, blockedByEnv{dot: kind, dollar: env.dollar})
+		if w.uses {
+			return
+		}
+		w.walkNode(n.ElseList, env)
 	case *parse.RangeNode:
-		w.walkRange(n, env)
+		kind := w.evalPipe(n.Pipe, env, modeBind)
+		// Ranging over a tainted or unknown value uses it whole.
+		if kind.tainted() || kind == taintUnknown {
+			w.uses = true
+			return
+		}
+		w.walkNode(n.List, blockedByEnv{dot: elementTaint(kind), dollar: env.dollar})
+		if w.uses {
+			return
+		}
+		w.walkNode(n.ElseList, env)
 	case *parse.TemplateNode:
 		w.walkTemplate(n, env)
 	case *parse.TextNode, *parse.CommentNode, *parse.BreakNode, *parse.ContinueNode:
@@ -130,137 +443,14 @@ func (w *blockedByWalker) walkNode(node parse.Node, env *blockedByEnv) {
 	}
 }
 
-func (w *blockedByWalker) walkAction(n *parse.ActionNode, env *blockedByEnv) {
-	if n.Pipe != nil && len(n.Pipe.Decl) > 0 {
-		prov := w.evalPipe(n.Pipe, env, modeBind)
-		w.bindDecls(n.Pipe, prov, env)
-		return
-	}
-	w.evalPipe(n.Pipe, env, modeValue)
-}
-
-// mergeBranchVars folds a branch body's result back into the outer
-// environment: every variable that existed before the branch keeps
-// the union of its pre-branch provenance and the provenance the
-// branch left it with. A declaration inside the branch does not
-// escape, but a reassignment to a pre-existing variable does persist
-// after the branch at render time, so it must persist here too.
-func mergeBranchVars(outer, pre, branch *blockedByEnv) {
-	for name := range pre.vars {
-		merged := outer.vars[name]
-		if v, ok := branch.vars[name]; ok {
-			merged |= v
-		}
-		outer.vars[name] = merged
-	}
-}
-
-func (w *blockedByWalker) walkIf(n *parse.IfNode, env *blockedByEnv) {
-	pre := env.clone()
-	branch := env.clone()
-	mode := modeValue
-	if n.Pipe != nil && len(n.Pipe.Decl) > 0 {
-		mode = modeBind
-	}
-	prov := w.evalPipe(n.Pipe, branch, mode)
-	if n.Pipe != nil {
-		w.bindDecls(n.Pipe, prov, branch)
-	}
-	w.walkNode(n.List, branch)
-	if w.uses {
-		return
-	}
-	mergeBranchVars(env, pre, branch)
-	// The else branch keeps the outer dot and starts from the
-	// pre-branch environment.
-	els := pre.clone()
-	if n.Pipe != nil {
-		w.bindDecls(n.Pipe, prov, els)
-	}
-	w.walkNode(n.ElseList, els)
-	if w.uses {
-		return
-	}
-	mergeBranchVars(env, pre, els)
-}
-
-func (w *blockedByWalker) walkWith(n *parse.WithNode, env *blockedByEnv) {
-	pre := env.clone()
-	prov := w.evalPipe(n.Pipe, env, modeBind)
-	body := env.clone()
-	body.dot = prov
-	if n.Pipe != nil {
-		w.bindDecls(n.Pipe, prov, body)
-	}
-	w.walkNode(n.List, body)
-	if w.uses {
-		return
-	}
-	mergeBranchVars(env, pre, body)
-	els := pre.clone()
-	if n.Pipe != nil {
-		w.bindDecls(n.Pipe, prov, els)
-	}
-	w.walkNode(n.ElseList, els)
-	if w.uses {
-		return
-	}
-	mergeBranchVars(env, pre, els)
-}
-
-func (w *blockedByWalker) walkRange(n *parse.RangeNode, env *blockedByEnv) {
-	prov := w.evalPipe(n.Pipe, env, modeBind)
-	// Ranging over a value that may be the root, the issue, or
-	// unknown uses it as a whole.
-	if prov&(provRoot|provIssue|provUnknown) != 0 {
-		w.uses = true
-		return
-	}
-	pre := env.clone()
-	bindRangeVars := func(body *blockedByEnv) {
-		body.dot = provOther
-		if n.Pipe != nil {
-			for _, decl := range n.Pipe.Decl {
-				if len(decl.Ident) > 0 {
-					body.vars[decl.Ident[0]] = provOther
-				}
-			}
-		}
-	}
-	body := env.clone()
-	bindRangeVars(body)
-	w.walkNode(n.List, body)
-	if w.uses {
-		return
-	}
-	// A reassignment late in the body is visible to earlier text on
-	// the next iteration, so walk the body a second time starting
-	// from the first pass's merged environment.
-	second := env.clone()
-	mergeBranchVars(second, pre, body)
-	bindRangeVars(second)
-	w.walkNode(n.List, second)
-	if w.uses {
-		return
-	}
-	mergeBranchVars(env, pre, body)
-	mergeBranchVars(env, pre, second)
-	els := pre.clone()
-	w.walkNode(n.ElseList, els)
-	if w.uses {
-		return
-	}
-	mergeBranchVars(env, pre, els)
-}
-
-func (w *blockedByWalker) walkTemplate(n *parse.TemplateNode, env *blockedByEnv) {
-	arg := provUnknown
+func (w *blockedByWalker) walkTemplate(n *parse.TemplateNode, env blockedByEnv) {
+	arg := taintUnknown
 	if n.Pipe != nil {
 		arg = w.evalPipe(n.Pipe, env, modeBind)
 	}
 	callee := w.tmpl.callee(n.Name)
 	if callee == nil {
-		if arg&(provRoot|provIssue|provUnknown) != 0 {
+		if arg.tainted() || arg == taintUnknown {
 			w.uses = true
 		}
 		return
@@ -270,31 +460,18 @@ func (w *blockedByWalker) walkTemplate(n *parse.TemplateNode, env *blockedByEnv)
 		return
 	}
 	w.visited[key] = struct{}{}
-	calleeEnv := &blockedByEnv{dot: arg, vars: map[string]provenance{"$": arg}}
-	w.walkNode(callee.Root, calleeEnv)
+	w.walkNode(callee.Root, blockedByEnv{dot: arg, dollar: arg})
 }
 
-// bindDecls records the provenance a pipe's declared variables receive
-// from its result: the narrowed value provenance for a declaration or
-// reassignment alike.
-func (w *blockedByWalker) bindDecls(pipe *parse.PipeNode, prov provenance, env *blockedByEnv) {
-	for _, decl := range pipe.Decl {
-		if len(decl.Ident) == 0 {
-			continue
-		}
-		env.vars[decl.Ident[0]] = narrowBinding(prov)
-	}
-}
-
-// evalPipe evaluates a pipeline and returns the provenance of its
-// result. A bare root or issue value counts as a use only in
-// [modeValue]; passing it into a later command counts in either mode,
-// because the receiving command reads it as a whole value.
-func (w *blockedByWalker) evalPipe(pipe *parse.PipeNode, env *blockedByEnv, mode evalMode) provenance {
+// evalPipe evaluates a pipeline for uses and returns its result's
+// taint. A tainted value counts as a use only in [modeValue];
+// passing it into a later command counts in either mode, because the
+// receiving command reads it as a whole value.
+func (w *blockedByWalker) evalPipe(pipe *parse.PipeNode, env blockedByEnv, mode evalMode) taintKind {
 	if pipe == nil {
-		return provUnknown
+		return taintUnknown
 	}
-	result := provUnknown
+	result := taintUnknown
 	for i, cmd := range pipe.Cmds {
 		if i == 0 {
 			cmdMode := mode
@@ -304,128 +481,112 @@ func (w *blockedByWalker) evalPipe(pipe *parse.PipeNode, env *blockedByEnv, mode
 			result = w.evalCommand(cmd, env, cmdMode, nil)
 			continue
 		}
-		result = w.evalCommand(cmd, env, modeValue, &result)
+		v := result
+		result = w.evalCommand(cmd, env, modeValue, &v)
 	}
 	return result
 }
 
-// evalCommand evaluates one command. pipelineInput, when set, is the
-// provenance the previous command's result arrives with as the last
-// argument of this command.
-func (w *blockedByWalker) evalCommand(cmd *parse.CommandNode, env *blockedByEnv, mode evalMode, pipelineInput *provenance) provenance {
+func (w *blockedByWalker) evalCommand(cmd *parse.CommandNode, env blockedByEnv, mode evalMode, input *taintKind) taintKind {
 	if cmd == nil || len(cmd.Args) == 0 {
 		w.uses = true
-		return provUnknown
+		return taintUnknown
 	}
-	if pipelineInput != nil && *pipelineInput&(provRoot|provIssue) != 0 {
+	if input != nil && input.tainted() {
 		w.uses = true
 	}
 	if ident, ok := cmd.Args[0].(*parse.IdentifierNode); ok {
 		if ident.Ident == "index" {
-			return w.evalIndex(cmd.Args[1:], env)
+			return w.evalIndex(cmd.Args[1:], env, input)
 		}
+		kinds := make([]taintKind, 0, len(cmd.Args)-1)
 		for _, arg := range cmd.Args[1:] {
-			w.evalExpr(arg, env, modeValue)
+			kinds = append(kinds, w.evalExpr(arg, env, modeValue))
 		}
-		return provUnknown
+		return funcResultKind(kinds, input)
 	}
 	result := w.evalExpr(cmd.Args[0], env, mode)
-	for _, arg := range cmd.Args[1:] {
-		w.evalExpr(arg, env, modeValue)
-	}
-	if len(cmd.Args) > 1 {
-		return provUnknown
+	if len(cmd.Args) > 1 || input != nil {
+		kinds := make([]taintKind, 0, len(cmd.Args))
+		kinds = append(kinds, result)
+		for _, arg := range cmd.Args[1:] {
+			kinds = append(kinds, w.evalExpr(arg, env, modeValue))
+		}
+		return funcResultKind(kinds, input)
 	}
 	return result
 }
 
-// evalIndex evaluates an index call. Indexing a root or issue base is
-// a use unless the keys provably select one specific field other
-// than the blocker list.
-func (w *blockedByWalker) evalIndex(args []parse.Node, env *blockedByEnv) provenance {
+// evalIndex evaluates an index call for uses. Indexing a root or
+// issue base is a use unless the keys provably select one specific
+// field other than the blocker list.
+func (w *blockedByWalker) evalIndex(args []parse.Node, env blockedByEnv, input *taintKind) taintKind {
 	if len(args) == 0 {
 		w.uses = true
-		return provUnknown
+		return taintAny
 	}
 	base := w.evalExpr(args[0], env, modeBind)
-	keys := make([]string, 0, len(args)-1)
-	literal := make([]bool, 0, len(args)-1)
 	for _, arg := range args[1:] {
 		w.evalExpr(arg, env, modeValue)
-		if s, ok := stringLiteral(arg); ok {
-			keys = append(keys, s)
-			literal = append(literal, true)
-		} else {
-			keys = append(keys, "")
-			literal = append(literal, false)
-		}
 	}
-	// Resolve each member of a may-be base set on its own and union
-	// the results; the call is a use when it is one under any member.
-	var result provenance
-	hit := false
-	for _, single := range []provenance{provRoot, provIssue, provOther, provUnknown} {
-		if base&single == 0 {
-			continue
-		}
-		one, oneHit := evalIndexOne(single, keys, literal)
-		result |= one
-		hit = hit || oneHit
-	}
-	if base == 0 {
-		w.uses = true
-		return provUnknown
+	keys, literal := literalKeys(args[1:])
+	kind, hit := indexKind(base, keys, literal)
+	if input != nil && input.tainted() {
+		kind = taintAny
 	}
 	if hit {
 		w.uses = true
 	}
-	return result
+	return kind
 }
 
-// evalIndexOne applies the index rules to one singleton base
-// provenance. The second result reports whether the call is a use.
-func evalIndexOne(base provenance, keys []string, literal []bool) (provenance, bool) {
+// indexKind applies the index rules to one base taint. The second
+// result reports whether the call is a use.
+func indexKind(base taintKind, keys []string, literal []bool) (taintKind, bool) {
 	switch base {
-	case provOther:
-		return provOther, false
-	case provIssue:
+	case taintNone, taintBlocked:
+		return taintNone, false
+	case taintAny:
+		return taintAny, true
+	case taintUnknown:
+		return taintUnknown, true
+	case taintIssue:
 		if len(keys) == 1 && literal[0] {
 			if keys[0] == "blocked_by" {
-				return provOther, true
+				return taintBlocked, true
 			}
-			return provOther, false
+			return taintNone, false
 		}
 		if len(keys) > 1 && literal[0] && keys[0] != "blocked_by" {
-			return provOther, false
+			return taintNone, false
 		}
 		if len(keys) > 0 && literal[0] && keys[0] == "blocked_by" {
-			return provOther, true
+			return taintBlocked, true
 		}
-		return provUnknown, true
-	case provRoot:
+		return taintAny, true
+	case taintRoot:
 		if len(keys) == 0 {
-			return provUnknown, true
+			return taintAny, true
 		}
 		if !literal[0] {
-			return provUnknown, true
+			return taintAny, true
 		}
 		if keys[0] != "issue" {
-			return provOther, false
+			return taintNone, false
 		}
 		if len(keys) == 1 {
 			// Selecting the whole issue map uses it.
-			return provIssue, true
+			return taintIssue, true
 		}
 		if !literal[1] {
-			return provUnknown, true
+			return taintAny, true
 		}
 		if keys[1] == "blocked_by" {
-			return provOther, true
+			return taintBlocked, true
 		}
-		return provOther, false
+		return taintNone, false
 	default:
-		// Indexing an unknown base cannot be proven specific.
-		return provUnknown, true
+		return taintAny, true
 	}
 }
 
@@ -440,50 +601,49 @@ func stringLiteral(node parse.Node) (string, bool) {
 	return strings.Trim(s.Text, "\"`"), true
 }
 
-// evalExpr evaluates one argument expression and returns its
-// provenance. In [modeValue] a bare root or issue result is a whole
-// value use; a field chain that reaches the blocker list is a use in
-// either mode.
-func (w *blockedByWalker) evalExpr(node parse.Node, env *blockedByEnv, mode evalMode) provenance {
+// evalExpr evaluates one argument expression for uses and returns
+// its taint. In [modeValue] a tainted result is a whole value use;
+// a field chain that reaches the blocker list is a use in either
+// mode.
+func (w *blockedByWalker) evalExpr(node parse.Node, env blockedByEnv, mode evalMode) taintKind {
 	switch n := node.(type) {
 	case *parse.DotNode:
 		w.wholeValue(env.dot, mode)
 		return env.dot
 	case *parse.VariableNode:
-		base := env.lookup(variableName(n))
-		prov, hit := applyFieldChain(base, n.Ident[1:])
+		kind, hit := chainKind(w.lookupVar(variableName(n), env.dollar), n.Ident[1:])
 		if hit {
 			w.uses = true
 		}
-		w.wholeValue(prov, mode)
-		return prov
+		w.wholeValue(kind, mode)
+		return kind
 	case *parse.FieldNode:
-		prov, hit := applyFieldChain(env.dot, n.Ident)
+		kind, hit := chainKind(env.dot, n.Ident)
 		if hit {
 			w.uses = true
 		}
-		w.wholeValue(prov, mode)
-		return prov
+		w.wholeValue(kind, mode)
+		return kind
 	case *parse.ChainNode:
 		base := w.evalExpr(n.Node, env, modeBind)
-		prov, hit := applyFieldChain(base, n.Field)
+		kind, hit := chainKind(base, n.Field)
 		if hit {
 			w.uses = true
 		}
-		w.wholeValue(prov, mode)
-		return prov
+		w.wholeValue(kind, mode)
+		return kind
 	case *parse.PipeNode:
 		return w.evalPipe(n, env, mode)
 	case *parse.StringNode, *parse.NumberNode, *parse.BoolNode, *parse.NilNode:
-		return provOther
+		return taintNone
 	default:
 		w.uses = true
-		return provUnknown
+		return taintAny
 	}
 }
 
-func (w *blockedByWalker) wholeValue(prov provenance, mode evalMode) {
-	if mode == modeValue && prov&(provRoot|provIssue) != 0 {
+func (w *blockedByWalker) wholeValue(kind taintKind, mode evalMode) {
+	if mode == modeValue && kind.tainted() {
 		w.uses = true
 	}
 }
@@ -493,56 +653,4 @@ func variableName(n *parse.VariableNode) string {
 		return ""
 	}
 	return n.Ident[0]
-}
-
-// applyFieldChain resolves a field chain against the provenance of
-// its base, resolving each member of a may-be set on its own and
-// unioning the results. The second result reports whether the
-// chain reaches the blocker list under any member, or through a
-// member the walker cannot prove specific.
-func applyFieldChain(base provenance, fields []string) (provenance, bool) {
-	if len(fields) == 0 {
-		return base, false
-	}
-	var result provenance
-	hit := false
-	for _, single := range []provenance{provRoot, provIssue, provOther, provUnknown} {
-		if base&single == 0 {
-			continue
-		}
-		one, oneHit := applyFieldChainOne(single, fields)
-		result |= one
-		hit = hit || oneHit
-	}
-	if base == 0 {
-		return provUnknown, true
-	}
-	return result, hit
-}
-
-func applyFieldChainOne(base provenance, fields []string) (provenance, bool) {
-	switch base {
-	case provUnknown:
-		return provUnknown, true
-	case provOther:
-		return provOther, false
-	case provRoot:
-		if fields[0] != "issue" {
-			return provOther, false
-		}
-		if len(fields) == 1 {
-			return provIssue, false
-		}
-		if fields[1] == "blocked_by" {
-			return provOther, true
-		}
-		return provOther, false
-	case provIssue:
-		if fields[0] == "blocked_by" {
-			return provOther, true
-		}
-		return provOther, false
-	default:
-		return provUnknown, true
-	}
 }
