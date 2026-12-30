@@ -3604,7 +3604,8 @@ The `hold` object of a held row and of a between-stages row has these members.
 | -------------- | ----------------- | ----------- |
 | `reason`       | string            | Why the pass held the issue, one of the values below, and the API's OpenAPI description enumerates them. A client MUST tolerate a `reason` its copy of the description does not list, one a newer version serves, and show `reason_text` and `release_text`. |
 | `held_since`   | string            | When a dispatch pass first held the issue, as an RFC 3339 timestamp in UTC. Never `null`. It does not change while later passes keep the issue held, whatever their reasons, nor across a candidate fetch that fails. It is new when a pass that runs the loop does not hold the issue and a later pass does, and after a restart. |
-| `blockers`     | array or `null`   | Non-null exactly for `blocked_by`: every blocker whose state is empty or not terminal, in the order the tracker returned them. Each has `issue_id`, `issue_identifier`, `display_identifier` (omitted when the tracker needs no qualified form), and `state` (omitted when the tracker returned none, masked). |
+| `blockers`     | array or `null`   | Non-null exactly for `blocked_by`: every blocker whose state is empty or not terminal, in the order the tracker returned them. Each has `issue_id`, `issue_identifier`, `display_identifier` (omitted when the tracker needs no qualified form), and `state` (omitted when the tracker returned none, masked). For a hold decided from an open-blocker count it is an empty array, and `blocker_count` carries the count instead. |
+| `blocker_count` | integer or absent | Present for a `blocked_by` hold decided from the tracker's open-blocker count: how many open blockers hold the issue. Absent when the hold was decided from a read blocker list. |
 | `slot`         | object or `null` | Non-null exactly for `agent_slots_full`. `scope` is `global` or `state`; `state` is the issue's tracker state as the pass read it, present exactly for `state` and masked; `used` is the sessions running against the limit; `limit` is the limit. |
 | `resets_at`    | string or `null`  | Non-null exactly for the spend reasons and `usage_limit`: when the holding window or usage limit resets, as an RFC 3339 timestamp in UTC. |
 | `agent_kind`   | string or absent  | Present exactly for `usage_limit`: the agent kind whose new sessions the hold stops. |
@@ -3615,9 +3616,9 @@ The `hold` object of a held row and of a between-stages row has these members.
 
 | `reason`                                                      | The pass held the issue because |
 | ------------------------------------------------------------- | ------------------------------- |
-| `blocked_by`                                                  | A blocker is in a non-terminal state or has none. |
-| `blockers_unresolved`                                         | Reading the blockers failed, or an earlier failure halted blocker reads for the pass. |
-| `blockers_not_read`                                           | The pass reads the blockers of a limited number of issues in turn and did not reach this one. |
+| `blocked_by`                                                  | A blocker is in a non-terminal state or has none, or the tracker's open-blocker count is above zero (then `blocker_count` carries that count and `blockers` is empty). |
+| `blockers_unresolved`                                         | Reading the blockers failed, a rate-limit response stopped blocker reads for the pass at this issue, or the dispatch-time blocker read for prompt rendering failed. |
+| `blockers_not_read`                                           | A rate-limit response stopped blocker reads for the pass before this issue was read, or the pass resumed its reads at a later issue after an earlier stop. |
 | `blockers_incomplete`                                         | The tracker declared the blocker list incomplete. |
 | `agent_slots_full`                                            | The global agent slot limit or the limit of the issue's state is taken. |
 | `ssh_hosts_full`                                              | Every SSH host of the candidate's pool runs as many sessions as its per-host limit allows. With no named pool, later candidates are held too. |

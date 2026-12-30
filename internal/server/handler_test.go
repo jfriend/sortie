@@ -1125,6 +1125,21 @@ func TestEntryResponses_KeysJSON(t *testing.T) {
 			},
 		},
 		{
+			name: "hold by a blocker count serves blocker_count and empty blockers",
+			body: toHoldResponse(&orchestrator.SnapshotHold{
+				Reason: orchestrator.SkipBlockedBy, Since: startedAt,
+				Blockers: []orchestrator.SnapshotBlocker{}, BlockerCount: func() *int { v := 2; return &v }(),
+			}, sentence.Context{}),
+			want: map[string]any{
+				"reason":        "blocked_by",
+				"blockers":      []any{},
+				"blocker_count": float64(2),
+				"slot":          nil,
+				"resets_at":     nil,
+				"reason_text":   "Blocked by 2 open blockers",
+			},
+		},
+		{
 			name: "hold by a state slot limit serves its slot and no blockers or reset",
 			body: toHoldResponse(&orchestrator.SnapshotHold{
 				Reason: orchestrator.SkipAgentSlotsFull, Since: startedAt,

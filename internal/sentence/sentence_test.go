@@ -296,3 +296,45 @@ func TestToolLine(t *testing.T) {
 		})
 	}
 }
+
+func TestHold_CountTexts(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name      string
+		count     int
+		wantShort string
+		wantLong  string
+	}{
+		{
+			name: "singular", count: 1,
+			wantShort: "Blocked by 1 open blocker",
+			wantLong:  "Blocked by 1 open blocker. Sortie dispatches the issue once every blocker is closed.",
+		},
+		{
+			name: "plural", count: 3,
+			wantShort: "Blocked by 3 open blockers",
+			wantLong:  "Blocked by 3 open blockers. Sortie dispatches the issue once every blocker is closed.",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			count := tt.count
+			h := &orchestrator.SnapshotHold{Reason: orchestrator.SkipBlockedBy, Blockers: []orchestrator.SnapshotBlocker{}, BlockerCount: &count}
+			got := Hold(h, Context{})
+			if got.Reason != tt.wantShort {
+				t.Errorf("short = %q, want %q", got.Reason, tt.wantShort)
+			}
+			if got.Release != "Released when every blocker is closed." {
+				t.Errorf("release = %q, want %q", got.Release, "Released when every blocker is closed.")
+			}
+			entry := Entry{Held: &orchestrator.SnapshotHeldEntry{Hold: *h}}
+			if s := For(entry, Context{}); s.Long != tt.wantLong {
+				t.Errorf("long = %q, want %q", s.Long, tt.wantLong)
+			}
+			if s := For(entry, Context{}); s.Short != tt.wantShort {
+				t.Errorf("entry short = %q, want %q", s.Short, tt.wantShort)
+			}
+		})
+	}
+}

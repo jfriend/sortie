@@ -9745,7 +9745,7 @@ func TestHandleTick_EveryAttemptedReadFailedWarning(t *testing.T) {
 		}
 	})
 
-	t.Run("carries the attempted-and-failed count, not the held count, when the budget binds", func(t *testing.T) {
+	t.Run("carries the attempted-and-failed count for every needy candidate", func(t *testing.T) {
 		t.Parallel()
 
 		issues := budgetWindowIssues()
@@ -9765,15 +9765,15 @@ func TestHandleTick_EveryAttemptedReadFailedWarning(t *testing.T) {
 		if strings.Count(got, warnMsg) != 1 {
 			t.Fatalf("WARN count = %d, want 1: %s", strings.Count(got, warnMsg), got)
 		}
-		if !strings.Contains(got, fmt.Sprintf("reads_failed=%d", maxBlockerReadsPerPass)) {
-			t.Errorf("log missing reads_failed=%d (the budget, not the 6 candidates held): %s", maxBlockerReadsPerPass, got)
+		if !strings.Contains(got, "reads_failed=6") {
+			t.Errorf("log missing reads_failed=6 (every needy candidate attempted): %s", got)
 		}
 	})
 
-	t.Run("suppressed when the pass already halted", func(t *testing.T) {
+	t.Run("fires when the only attempted read fails with an authorization error", func(t *testing.T) {
 		t.Parallel()
 
-		deploymentErr := &domain.TrackerError{Kind: domain.ErrTrackerAuth}
+		authErr := &domain.TrackerError{Kind: domain.ErrTrackerAuth, Status: 403}
 		issues := []domain.Issue{
 			{ID: "W-6", Identifier: "W-6", Title: "T", State: "To Do", BlockersUnresolved: true},
 		}
@@ -9781,7 +9781,7 @@ func TestHandleTick_EveryAttemptedReadFailedWarning(t *testing.T) {
 			needsReadFn: func(i domain.Issue) bool { return i.BlockersUnresolved },
 			resolveFn: func(_ context.Context, i domain.Issue) (domain.Issue, error) {
 				i.BlockersUnresolved = true
-				return i, deploymentErr
+				return i, authErr
 			},
 		}
 
@@ -9790,71 +9790,46 @@ func TestHandleTick_EveryAttemptedReadFailedWarning(t *testing.T) {
 		o.state.WorkerWg.Wait()
 
 		got := lb.String()
-		if strings.Contains(got, warnMsg) {
-			t.Errorf("WARN fired on a halted pass, want it suppressed in favor of the pass-level ERROR: %s", got)
+		if strings.Count(got, warnMsg) != 1 {
+			t.Errorf("WARN count = %d, want 1: %s", strings.Count(got, warnMsg), got)
 		}
-		if !strings.Contains(got, "blocker reads halted for this tick") {
-			t.Errorf("log missing the pass-level halt ERROR: %s", got)
+		if strings.Contains(got, "blocker reads stopped for this tick") {
+			t.Errorf("log carries the stop ERROR for a non-rate-limit failure: %s", got)
 		}
 	})
 }
 
-func TestHandleTick_BudgetSkipAndHaltSkipLogRecordsDiffer(t *testing.T) {
+func TestHandleTick_StopSkipLogRecord(t *testing.T) {
 	t.Parallel()
 
-	t.Run("budget-skipped candidate logs the not-read-this-tick record", func(t *testing.T) {
-		t.Parallel()
+	rateErr := &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 429}
+	issues := []domain.Issue{
+		{ID: "HS-1", Identifier: "HS-1", Title: "T", State: "To Do", BlockersUnresolved: true},
+		{ID: "HS-2", Identifier: "HS-2", Title: "T", State: "To Do", BlockersUnresolved: true},
+		{ID: "HS-3", Identifier: "HS-3", Title: "T", State: "To Do", BlockersUnresolved: true},
+	}
+	resolver := &fakeBlockerResolver{
+		needsReadFn: func(i domain.Issue) bool { return i.BlockersUnresolved },
+		resolveFn: func(_ context.Context, i domain.Issue) (domain.Issue, error) {
+			i.BlockersUnresolved = true
+			return i, rateErr
+		},
+	}
 
-		issues := budgetWindowIssues()
-		resolver := &fakeBlockerResolver{
-			needsReadFn: func(i domain.Issue) bool { return i.BlockersUnresolved },
-			resolveFn: func(_ context.Context, i domain.Issue) (domain.Issue, error) {
-				i.BlockersUnresolved = false
-				return i, nil
-			},
-		}
+	o, lb := newBlockerGateOrchestrator(t, issues, resolver, nil)
+	o.handleTick(context.Background())
+	o.state.WorkerWg.Wait()
 
-		o, lb := newBlockerGateOrchestrator(t, issues, resolver, nil)
-		o.handleTick(context.Background())
-		o.state.WorkerWg.Wait()
-
-		got := lb.String()
-		if !strings.Contains(got, "candidate blockers not read this tick, holding issue") {
-			t.Errorf("log missing the budget-skip DEBUG record: %s", got)
-		}
-		if strings.Contains(got, "candidate blockers not read this tick, pass halted") {
-			t.Errorf("log carries the halt-skip DEBUG record on a pass that never halted: %s", got)
-		}
-	})
-
-	t.Run("halt-skipped candidate logs the pass-halted record", func(t *testing.T) {
-		t.Parallel()
-
-		deploymentErr := &domain.TrackerError{Kind: domain.ErrTrackerAuth}
-		issues := []domain.Issue{
-			{ID: "HS-1", Identifier: "HS-1", Title: "T", State: "To Do", BlockersUnresolved: true},
-			{ID: "HS-2", Identifier: "HS-2", Title: "T", State: "To Do", BlockersUnresolved: true},
-		}
-		resolver := &fakeBlockerResolver{
-			needsReadFn: func(i domain.Issue) bool { return i.BlockersUnresolved },
-			resolveFn: func(_ context.Context, i domain.Issue) (domain.Issue, error) {
-				i.BlockersUnresolved = true
-				return i, deploymentErr
-			},
-		}
-
-		o, lb := newBlockerGateOrchestrator(t, issues, resolver, nil)
-		o.handleTick(context.Background())
-		o.state.WorkerWg.Wait()
-
-		got := lb.String()
-		if !strings.Contains(got, "candidate blockers not read this tick, pass halted") {
-			t.Errorf("log missing the halt-skip DEBUG record: %s", got)
-		}
-		if strings.Contains(got, "candidate blockers not read this tick, holding issue") {
-			t.Errorf("log carries the budget-skip DEBUG record on a pass that halted before the budget bound: %s", got)
-		}
-	})
+	got := lb.String()
+	if !strings.Contains(got, "candidate blockers not read this tick, holding issue") {
+		t.Errorf("log missing the not-read DEBUG record: %s", got)
+	}
+	if !strings.Contains(got, "blocker reads stopped for this tick") {
+		t.Errorf("log missing the pass-level stop ERROR: %s", got)
+	}
+	if o.state.BlockerReadResumeID != "HS-2" {
+		t.Errorf("BlockerReadResumeID = %q, want HS-2 (first unread after the stop)", o.state.BlockerReadResumeID)
+	}
 }
 
 func TestHandleTick_BudgetHoldNoticeOnce(t *testing.T) {

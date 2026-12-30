@@ -22,6 +22,10 @@ type flakyBlockerResolver struct {
 
 func (r *flakyBlockerResolver) NeedsRead(domain.Issue) bool { return true }
 
+func (r *flakyBlockerResolver) OpenBlockerCount(domain.Issue) (int, bool, bool) {
+	return 0, false, false
+}
+
 func (r *flakyBlockerResolver) Resolve(_ context.Context, issue domain.Issue) (domain.Issue, error) {
 	if r.reads.Add(1) == 1 {
 		r.onFirstRead()

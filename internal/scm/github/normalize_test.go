@@ -373,54 +373,51 @@ func TestNormalizeIssue_DependenciesSummaryPreFilter(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name               string
-		summary            *githubDependenciesSummary
-		wantBlockersUnres  bool
-		wantBlockedByEmpty bool
+		name              string
+		summary           string
+		wantOpen          *int
+		wantTotal         *int
+		wantBlockersUnres bool
 	}{
-		{
-			name:               "absent summary leaves the flag set",
-			summary:            nil,
-			wantBlockersUnres:  true,
-			wantBlockedByEmpty: true,
-		},
-		{
-			name:               "zero total_blocked_by clears the flag",
-			summary:            &githubDependenciesSummary{BlockedBy: 0, TotalBlockedBy: 0},
-			wantBlockersUnres:  false,
-			wantBlockedByEmpty: true,
-		},
-		{
-			name:               "positive total_blocked_by leaves the flag set",
-			summary:            &githubDependenciesSummary{BlockedBy: 1, TotalBlockedBy: 1},
-			wantBlockersUnres:  true,
-			wantBlockedByEmpty: true,
-		},
-		{
-			name: "the reporter's exact divergence: blocked_by 0, total_blocked_by 2, both closed but configured non-terminal",
-			// GitHub's own blocked_by count answers "how many of my
-			// dependencies does GitHub itself consider still open",
-			// which is not the question the dispatch gate asks: a
-			// blocker GitHub calls closed can still be a configured
-			// non-terminal state. Reading BlockedBy here would wrongly
-			// clear the flag on an issue that in fact has two blockers.
-			summary:            &githubDependenciesSummary{BlockedBy: 0, TotalBlockedBy: 2},
-			wantBlockersUnres:  true,
-			wantBlockedByEmpty: true,
-		},
+		{name: "absent summary leaves the flag set", summary: "", wantBlockersUnres: true},
+		{name: "null summary leaves the flag set", summary: `null`, wantBlockersUnres: true},
+		{name: "zero total clears the flag", summary: `{"blocked_by":0,"total_blocked_by":0}`, wantOpen: new(0), wantTotal: new(0)},
+		{name: "positive counts leave the flag set", summary: `{"blocked_by":1,"total_blocked_by":1}`, wantOpen: new(1), wantTotal: new(1), wantBlockersUnres: true},
+		{name: "open zero with positive total leaves the flag set", summary: `{"blocked_by":0,"total_blocked_by":2}`, wantOpen: new(0), wantTotal: new(2), wantBlockersUnres: true},
+		{name: "absent blocked_by yields unknown open count", summary: `{"total_blocked_by":3}`, wantTotal: new(3), wantBlockersUnres: true},
+		{name: "null blocked_by yields unknown open count", summary: `{"blocked_by":null,"total_blocked_by":3}`, wantTotal: new(3), wantBlockersUnres: true},
+		{name: "string blocked_by yields unknown open count", summary: `{"blocked_by":"2","total_blocked_by":3}`, wantTotal: new(3), wantBlockersUnres: true},
+		{name: "fractional blocked_by yields unknown open count", summary: `{"blocked_by":1.5,"total_blocked_by":3}`, wantTotal: new(3), wantBlockersUnres: true},
+		{name: "negative blocked_by yields unknown open count", summary: `{"blocked_by":-1,"total_blocked_by":3}`, wantTotal: new(3), wantBlockersUnres: true},
+		{name: "out of range blocked_by yields unknown open count", summary: `{"blocked_by":99999999999999999999,"total_blocked_by":3}`, wantTotal: new(3), wantBlockersUnres: true},
+		{name: "invalid total yields unknown total count only", summary: `{"blocked_by":2,"total_blocked_by":"3"}`, wantOpen: new(2), wantBlockersUnres: true},
+		{name: "string summary yields unknown counts", summary: `"nope"`, wantBlockersUnres: true},
+		{name: "number summary yields unknown counts", summary: `42`, wantBlockersUnres: true},
+		{name: "array summary yields unknown counts", summary: `[]`, wantBlockersUnres: true},
+		{name: "known zero total with unknown open count", summary: `{"total_blocked_by":0}`, wantTotal: new(0)},
+		{name: "cross-repository blockers counted in summary counts", summary: `{"blocked_by":2,"total_blocked_by":5}`, wantOpen: new(2), wantTotal: new(5), wantBlockersUnres: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			gi := githubIssue{Number: 1, State: "open", DependenciesSummary: tt.summary}
+			gi := githubIssue{Number: 1, State: "open"}
+			if tt.summary != "" {
+				gi.DependenciesSummary = json.RawMessage(tt.summary)
+			}
 			got := normalizeIssueUnder(gi, nil, nil)
 
 			if got.BlockersUnresolved != tt.wantBlockersUnres {
 				t.Errorf("BlockersUnresolved = %t, want %t", got.BlockersUnresolved, tt.wantBlockersUnres)
 			}
-			if tt.wantBlockedByEmpty && len(got.BlockedBy) != 0 {
+			if (got.OpenBlockerCount == nil) != (tt.wantOpen == nil) || (got.OpenBlockerCount != nil && tt.wantOpen != nil && *got.OpenBlockerCount != *tt.wantOpen) {
+				t.Errorf("OpenBlockerCount = %v, want %v", got.OpenBlockerCount, tt.wantOpen)
+			}
+			if (got.TotalBlockerCount == nil) != (tt.wantTotal == nil) || (got.TotalBlockerCount != nil && tt.wantTotal != nil && *got.TotalBlockerCount != *tt.wantTotal) {
+				t.Errorf("TotalBlockerCount = %v, want %v", got.TotalBlockerCount, tt.wantTotal)
+			}
+			if len(got.BlockedBy) != 0 {
 				t.Errorf("len(BlockedBy) = %d, want 0", len(got.BlockedBy))
 			}
 			if got.BlockedBy == nil {
@@ -430,10 +427,7 @@ func TestNormalizeIssue_DependenciesSummaryPreFilter(t *testing.T) {
 	}
 }
 
-// TestNormalizeIssue_DependenciesSummaryNullDecodesToNil pins that a
-// JSON null for issue_dependencies_summary decodes to a nil pointer,
-// read the same nil-safe way an absent field is.
-func TestNormalizeIssue_DependenciesSummaryNullDecodesToNil(t *testing.T) {
+func TestNormalizeIssue_DependenciesSummaryNullDecodesToUnknown(t *testing.T) {
 	t.Parallel()
 
 	var gi githubIssue
@@ -441,36 +435,56 @@ func TestNormalizeIssue_DependenciesSummaryNullDecodesToNil(t *testing.T) {
 	if err := json.Unmarshal(raw, &gi); err != nil {
 		t.Fatalf("json.Unmarshal: %v", err)
 	}
-	if gi.DependenciesSummary != nil {
-		t.Fatalf("DependenciesSummary = %v, want nil after decoding a JSON null", gi.DependenciesSummary)
-	}
-
 	got := normalizeIssueUnder(gi, nil, nil)
 	if !got.BlockersUnresolved {
 		t.Error("BlockersUnresolved = false, want true: a JSON null summary proves nothing about dependencies")
 	}
+	if got.OpenBlockerCount != nil || got.TotalBlockerCount != nil {
+		t.Errorf("counts = %v, %v, want both unknown", got.OpenBlockerCount, got.TotalBlockerCount)
+	}
 }
 
-// TestNormalizeIssue_PreFilterDecisionEquality pins that for an
-// issue whose summary proves zero dependencies, the pre-filter's
-// cheap answer and an actual per-issue blocker read of the same
-// zero-dependency issue produce the identical dispatch-relevant
-// fields, so turning the pre-filter off would not change the
-// decision, only its cost.
+func TestNormalizeIssue_MalformedSummaryPageStillReturnsEveryCandidate(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`[
+		{"number":1,"state":"open","issue_dependencies_summary":"nope"},
+		{"number":2,"state":"open","issue_dependencies_summary":42},
+		{"number":3,"state":"open","issue_dependencies_summary":[1,2]},
+		{"number":4,"state":"open","issue_dependencies_summary":{"blocked_by":0,"total_blocked_by":0}},
+		{"number":5,"state":"open","issue_dependencies_summary":{"blocked_by":"2","total_blocked_by":1}}
+	]`)
+	var page []githubIssue
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if len(page) != 5 {
+		t.Fatalf("page len = %d, want 5", len(page))
+	}
+	for _, gi := range page {
+		_ = normalizeIssueUnder(gi, nil, nil)
+	}
+	// Valid candidates keep their counts; malformed ones are unknown.
+	fourth := normalizeIssueUnder(page[3], nil, nil)
+	if fourth.OpenBlockerCount == nil || *fourth.OpenBlockerCount != 0 || fourth.TotalBlockerCount == nil || *fourth.TotalBlockerCount != 0 {
+		t.Errorf("fourth counts = %v, %v, want known 0, 0", fourth.OpenBlockerCount, fourth.TotalBlockerCount)
+	}
+	fifth := normalizeIssueUnder(page[4], nil, nil)
+	if fifth.OpenBlockerCount != nil || fifth.TotalBlockerCount == nil || *fifth.TotalBlockerCount != 1 {
+		t.Errorf("fifth counts = %v, %v, want unknown open, known total 1", fifth.OpenBlockerCount, fifth.TotalBlockerCount)
+	}
+}
+
 func TestNormalizeIssue_PreFilterDecisionEquality(t *testing.T) {
 	t.Parallel()
 
 	gi := githubIssue{
 		Number:              1,
 		State:               "open",
-		DependenciesSummary: &githubDependenciesSummary{BlockedBy: 0, TotalBlockedBy: 0},
+		DependenciesSummary: json.RawMessage(`{"blocked_by":0,"total_blocked_by":0}`),
 	}
 	preFiltered := normalizeIssueUnder(gi, nil, nil)
-
-	// The per-issue read path: a dependencies route responding with no
-	// entries, normalized the same way fetchBlockers would.
 	readBlockedBy := normalizeBlockersUnder(nil, nil, nil)
-
 	if preFiltered.BlockersUnresolved {
 		t.Fatal("pre-filtered issue has BlockersUnresolved = true, want false")
 	}

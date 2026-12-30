@@ -1,6 +1,8 @@
 package github
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/url"
 	"strconv"
 	"strings"
@@ -11,32 +13,54 @@ import (
 
 // githubIssue represents a single issue from the GitHub REST API.
 type githubIssue struct {
-	ID                  int64                      `json:"id"`
-	Number              int                        `json:"number"`
-	Title               string                     `json:"title"`
-	Body                *string                    `json:"body"`
-	State               string                     `json:"state"`
-	StateReason         *string                    `json:"state_reason"`
-	HTMLURL             string                     `json:"html_url"`
-	RepositoryURL       string                     `json:"repository_url"`
-	Labels              []githubLabel              `json:"labels"`
-	Assignees           []githubUser               `json:"assignees"`
-	Type                *githubIssueType           `json:"type"`
-	PullRequest         *githubPR                  `json:"pull_request"`
-	DependenciesSummary *githubDependenciesSummary `json:"issue_dependencies_summary"`
-	CreatedAt           string                     `json:"created_at"`
-	UpdatedAt           string                     `json:"updated_at"`
+	ID                  int64            `json:"id"`
+	Number              int              `json:"number"`
+	Title               string           `json:"title"`
+	Body                *string          `json:"body"`
+	State               string           `json:"state"`
+	StateReason         *string          `json:"state_reason"`
+	HTMLURL             string           `json:"html_url"`
+	RepositoryURL       string           `json:"repository_url"`
+	Labels              []githubLabel    `json:"labels"`
+	Assignees           []githubUser     `json:"assignees"`
+	Type                *githubIssueType `json:"type"`
+	PullRequest         *githubPR        `json:"pull_request"`
+	DependenciesSummary json.RawMessage  `json:"issue_dependencies_summary"`
+	CreatedAt           string           `json:"created_at"`
+	UpdatedAt           string           `json:"updated_at"`
 }
 
-// githubDependenciesSummary is GitHub's per-issue dependency count.
-// TotalBlockedBy counts every dependency; BlockedBy counts only those
-// GitHub considers open, which is not the question the dispatch gate
-// asks. A nil pointer means the field is absent or null, both of
-// which mean "unknown" (a pull request co-mingled into the issues
-// route, or a payload that omits the field).
-type githubDependenciesSummary struct {
-	BlockedBy      int `json:"blocked_by"`
-	TotalBlockedBy int `json:"total_blocked_by"`
+// parseBlockerCounts reads the open and total blocker counts from
+// the raw dependency summary. An absent, null or non-object summary
+// yields two unknown counts. Each field parses on its own: absent,
+// null, non-integer, out of range, or negative yields an unknown
+// count for that field only, never an error for the page.
+func parseBlockerCounts(raw json.RawMessage) (open *int, total *int) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return nil, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return nil, nil
+	}
+	return parseCountField(fields["blocked_by"]), parseCountField(fields["total_blocked_by"])
+}
+
+func parseCountField(raw json.RawMessage) *int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var value int64
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return nil
+	}
+	if value < 0 {
+		return nil
+	}
+	count := int(value)
+	return &count
 }
 
 type githubLabel struct {
@@ -94,9 +118,11 @@ func githubLabelNames(labels []githubLabel) []string {
 //
 // BlockersUnresolved is set true by default, because the candidate
 // routes do not carry blockers; it is cleared, leaving BlockedBy
-// empty, only when DependenciesSummary proves the issue has no
-// dependencies at all. Otherwise a caller resolves blockers through
-// the shared resolver or [GitHubAdapter.FetchIssueByID].
+// empty, only when the summary proves the issue has no dependencies
+// at all (a known total count of zero). Otherwise a caller resolves
+// blockers through the shared resolver or
+// [GitHubAdapter.FetchIssueByID]. The summary's open and total
+// counts ride on the issue for the count-based gate.
 //
 // DisplayID is left empty; callers that know the repository
 // owner and name should set it to "owner/repo#N" after normalization.
@@ -119,12 +145,10 @@ func normalizeIssue(gi githubIssue, model *issuekit.LabelStateModel, states issu
 		issueType = gi.Type.Name
 	}
 
+	openCount, totalCount := parseBlockerCounts(gi.DependenciesSummary)
 	// Only a summary proving the issue has no dependencies at all lets a
-	// candidate claim an authoritative blocker list. TotalBlockedBy counts
-	// every dependency; BlockedBy counts only the ones the forge considers
-	// open, which is a different question from whether a blocker sits
-	// outside the configured terminal states, so it cannot stand in here.
-	blockersUnresolved := gi.DependenciesSummary == nil || gi.DependenciesSummary.TotalBlockedBy != 0
+	// candidate claim an authoritative blocker list.
+	blockersUnresolved := totalCount == nil || *totalCount != 0
 
 	return domain.Issue{
 		ID:                 num,
@@ -138,6 +162,8 @@ func normalizeIssue(gi githubIssue, model *issuekit.LabelStateModel, states issu
 		IssueType:          issueType,
 		BlockedBy:          []domain.BlockerRef{},
 		BlockersUnresolved: blockersUnresolved,
+		OpenBlockerCount:   openCount,
+		TotalBlockerCount:  totalCount,
 		CreatedAt:          gi.CreatedAt,
 		UpdatedAt:          gi.UpdatedAt,
 	}

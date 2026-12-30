@@ -3022,6 +3022,9 @@
           "agent_kind": {
             "type": "string"
           },
+          "blocker_count": {
+            "type": "integer"
+          },
           "blockers": {
             "anyOf": [
               {

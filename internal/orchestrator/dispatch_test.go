@@ -1329,7 +1329,21 @@ func TestDispatchIssue_DispatchID(t *testing.T) {
 type fakeBlockerResolver struct {
 	needsReadFn func(domain.Issue) bool
 	resolveFn   func(context.Context, domain.Issue) (domain.Issue, error)
+	countFn     func(domain.Issue) (int, bool, bool)
 	callOrder   []string
+}
+
+func (f *fakeBlockerResolver) OpenBlockerCount(issue domain.Issue) (int, bool, bool) {
+	if f.countFn != nil {
+		return f.countFn(issue)
+	}
+	if issue.OpenBlockerCount != nil {
+		return *issue.OpenBlockerCount, true, true
+	}
+	if issue.TotalBlockerCount != nil {
+		return 0, false, true
+	}
+	return 0, false, false
 }
 
 func (f *fakeBlockerResolver) NeedsRead(issue domain.Issue) bool {
@@ -1540,300 +1554,350 @@ func TestEvaluateCandidate_ParityWithShouldDispatchWithSets(t *testing.T) {
 	}
 }
 
-func TestClassifyBlockerFailureClass(t *testing.T) {
+func TestIsRateLimitStop(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name           string
-		err            error
-		wantDeployment bool
+		name string
+		err  error
+		want bool
 	}{
-		{
-			name:           "ErrNoBlockerReader is deployment class",
-			err:            domain.ErrNoBlockerReader,
-			wantDeployment: true,
-		},
-		{
-			name:           "auth error is deployment class",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerAuth},
-			wantDeployment: true,
-		},
-		{
-			name:           "not found error is deployment class",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerNotFound, Status: 404},
-			wantDeployment: true,
-		},
-		{
-			name:           "payload error is deployment class",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerPayload},
-			wantDeployment: true,
-		},
-		{
-			name:           "api error with status 403 is deployment class",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 403},
-			wantDeployment: true,
-		},
-		{
-			name:           "api error with status 429 is deployment class",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 429},
-			wantDeployment: true,
-		},
-		{
-			name:           "api error with status 423 is deployment class",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 423},
-			wantDeployment: true,
-		},
-		{
-			name:           "api error with status 405 is deployment class",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 405},
-			wantDeployment: true,
-		},
-		{
-			name:           "api error with status 410 is deployment class",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 410},
-			wantDeployment: true,
-		},
-		{
-			name:           "api error with status 500 stays transient",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 500},
-			wantDeployment: false,
-		},
-		{
-			name:           "transport error stays transient",
-			err:            &domain.TrackerError{Kind: domain.ErrTrackerTransport},
-			wantDeployment: false,
-		},
-		{
-			name:           "cancelled context stays transient",
-			err:            context.Canceled,
-			wantDeployment: false,
-		},
+		{name: "429 is a stop", err: &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 429}, want: true},
+		{name: "429 with any kind is a stop", err: &domain.TrackerError{Kind: domain.ErrTrackerTransport, Status: 429}, want: true},
+		{name: "403 API is a stop", err: &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 403}, want: true},
+		{name: "403 auth is not a stop", err: &domain.TrackerError{Kind: domain.ErrTrackerAuth, Status: 403}},
+		{name: "404 is not a stop", err: &domain.TrackerError{Kind: domain.ErrTrackerNotFound, Status: 404}},
+		{name: "500 is not a stop", err: &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 500}},
+		{name: "transport is not a stop", err: &domain.TrackerError{Kind: domain.ErrTrackerTransport}},
+		{name: "no reader is not a stop", err: domain.ErrNoBlockerReader},
+		{name: "cancelled context is not a stop", err: context.Canceled},
+		{name: "nil is not a stop", err: nil},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
-			got := classifyBlockerFailureClass(tt.err)
-			if got != tt.wantDeployment {
-				t.Errorf("classifyBlockerFailureClass(%v) = %t, want %t", tt.err, got, tt.wantDeployment)
+			if got := isRateLimitStop(tt.err); got != tt.want {
+				t.Errorf("isRateLimitStop(%v) = %t, want %t", tt.err, got, tt.want)
 			}
 		})
 	}
 }
 
-// TestEvaluateCandidate_HaltLatch pins that once a deployment-class
-// failure halts a pass, every later candidate needing a read is held
-// with zero further resolver calls, and the halting error is recorded
-// only against the candidate whose own read produced it.
-func TestEvaluateCandidate_HaltLatch(t *testing.T) {
-	t.Parallel()
-
-	active := []string{"To Do"}
-	terminal := []string{"Done"}
-	activeSet := stateSet(active)
-	terminalSet := stateSet(terminal)
-
-	deploymentErr := &domain.TrackerError{Kind: domain.ErrTrackerAuth}
-
-	s := NewState(1000, 10, 0, nil, AgentTotals{})
-	pass := &TickResolution{}
-
-	resolver := &fakeBlockerResolver{
-		needsReadFn: func(domain.Issue) bool { return true },
-		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
-			issue.BlockersUnresolved = true
-			return issue, deploymentErr
-		},
-	}
-
-	first := domain.Issue{ID: "1", Identifier: "X-1", Title: "T", State: "To Do", BlockersUnresolved: true}
-	second := domain.Issue{ID: "2", Identifier: "X-2", Title: "T", State: "To Do", BlockersUnresolved: true}
-	third := domain.Issue{ID: "3", Identifier: "X-3", Title: "T", State: "To Do", BlockersUnresolved: true}
-
-	got1 := EvaluateCandidate(context.Background(), first, s, activeSet, terminalSet, resolver, pass)
-	if got1.Reason != SkipBlockersUnresolved || !errors.Is(got1.Err, deploymentErr) {
-		t.Fatalf("first candidate decision = %+v, want reason %q carrying the halting error", got1, SkipBlockersUnresolved)
-	}
-	if !pass.halted {
-		t.Fatal("pass.halted = false after a deployment-class failure, want true")
-	}
-
-	got2 := EvaluateCandidate(context.Background(), second, s, activeSet, terminalSet, resolver, pass)
-	got3 := EvaluateCandidate(context.Background(), third, s, activeSet, terminalSet, resolver, pass)
-
-	if len(resolver.callOrder) != 1 {
-		t.Errorf("resolver calls after halt = %d, want 1 (only the candidate that halted the pass)", len(resolver.callOrder))
-	}
-	if got2.Reason != SkipBlockersUnresolved || got2.Err != nil {
-		t.Errorf("halt-skipped candidate decision = %+v, want reason %q with no per-issue error", got2, SkipBlockersUnresolved)
-	}
-	if got3.Reason != SkipBlockersUnresolved || got3.Err != nil {
-		t.Errorf("halt-skipped candidate decision = %+v, want reason %q with no per-issue error", got3, SkipBlockersUnresolved)
-	}
-	if pass.heldUnread != 2 {
-		t.Errorf("pass.heldUnread = %d, want 2", pass.heldUnread)
-	}
-}
-
-// TestEvaluateCandidate_TransientFailureDoesNotHalt pins that a
-// transient-class failure holds only the candidate it happened to,
-// and the pass keeps reading later candidates.
-func TestEvaluateCandidate_TransientFailureDoesNotHalt(t *testing.T) {
-	t.Parallel()
-
-	active := []string{"To Do"}
-	terminal := []string{"Done"}
-	activeSet := stateSet(active)
-	terminalSet := stateSet(terminal)
-
-	transientErr := &domain.TrackerError{Kind: domain.ErrTrackerTransport}
-
-	s := NewState(1000, 10, 0, nil, AgentTotals{})
-	pass := &TickResolution{}
-
-	resolver := &fakeBlockerResolver{
-		needsReadFn: func(domain.Issue) bool { return true },
-		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
-			issue.BlockersUnresolved = true
-			return issue, transientErr
-		},
-	}
-
-	first := domain.Issue{ID: "1", Identifier: "X-1", Title: "T", State: "To Do", BlockersUnresolved: true}
-	second := domain.Issue{ID: "2", Identifier: "X-2", Title: "T", State: "To Do", BlockersUnresolved: true}
-
-	EvaluateCandidate(context.Background(), first, s, activeSet, terminalSet, resolver, pass)
-	if pass.halted {
-		t.Fatal("pass.halted = true after a transient-class failure, want false")
-	}
-
-	EvaluateCandidate(context.Background(), second, s, activeSet, terminalSet, resolver, pass)
-	if len(resolver.callOrder) != 2 {
-		t.Errorf("resolver calls = %d, want 2 (transient failure does not halt the pass)", len(resolver.callOrder))
-	}
-}
-
-// budgetWindowIssueCount is the fixed number of needy candidates
-// budgetWindowIssues returns: more than maxBlockerReadsPerPass, so the
-// read budget binds in every test that uses this fixture.
-const budgetWindowIssueCount = 6
-
-// budgetWindowIssues returns budgetWindowIssueCount needy candidates
-// that stay eligible and needy across as many passes as the caller
-// drives: nothing in the table claims, runs, or exhausts them, so only
-// a read outcome changes their state.
-func budgetWindowIssues() []domain.Issue {
-	issues := make([]domain.Issue, budgetWindowIssueCount)
+func needyIssues(count int, prefix string) []domain.Issue {
+	issues := make([]domain.Issue, count)
 	for i := range issues {
-		id := fmt.Sprintf("N-%d", i+1)
+		id := fmt.Sprintf("%s-%d", prefix, i+1)
 		issues[i] = domain.Issue{ID: id, Identifier: id, Title: "T", State: "To Do", BlockersUnresolved: true}
 	}
 	return issues
 }
 
-// advanceBlockerReadOffset delegates to the production rule so these
-// tests cannot pass against a stale copy of it.
-func advanceBlockerReadOffset(pass *TickResolution) int {
-	return nextBlockerReadOffset(pass)
+func budgetWindowIssues() []domain.Issue { return needyIssues(6, "N") }
+
+func countResolver(resolveFn func(context.Context, domain.Issue) (domain.Issue, error)) *fakeBlockerResolver {
+	return &fakeBlockerResolver{
+		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
+		resolveFn:   resolveFn,
+		countFn: func(issue domain.Issue) (int, bool, bool) {
+			if issue.OpenBlockerCount != nil {
+				return *issue.OpenBlockerCount, true, true
+			}
+			return 0, false, true
+		},
+	}
 }
 
-// TestEvaluateCandidate_ReadBudgetWindow pins the read-budget window
-// over a fixture with more needy candidates than maxBlockerReadsPerPass:
-// each pass reads exactly the budget, holds the remainder as
-// blockers_not_read, and the offset rotation reaches every needy
-// candidate within the starvation bound.
-func TestEvaluateCandidate_ReadBudgetWindow(t *testing.T) {
+func TestEvaluateCandidate_CountDecisions(t *testing.T) {
 	t.Parallel()
 
-	active := []string{"To Do"}
-	terminal := []string{"Done"}
-	activeSet := stateSet(active)
-	terminalSet := stateSet(terminal)
-	transientErr := &domain.TrackerError{Kind: domain.ErrTrackerTransport}
+	activeSet := stateSet([]string{"To Do"})
+	terminalSet := stateSet([]string{"Done"})
+	authErr := &domain.TrackerError{Kind: domain.ErrTrackerAuth, Status: 403}
+	rateErr := &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 429}
+	notFoundErr := &domain.TrackerError{Kind: domain.ErrTrackerNotFound, Status: 404}
 
-	const needyCount = 6
-	issues := budgetWindowIssues()
+	base := func() domain.Issue {
+		return domain.Issue{ID: "1", Identifier: "X-1", Title: "T", State: "To Do", BlockersUnresolved: true}
+	}
+
+	t.Run("known zero open count dispatches with no read even when total is positive", func(t *testing.T) {
+		t.Parallel()
+		issue := base()
+		issue.OpenBlockerCount = new(0)
+		issue.TotalBlockerCount = new(2)
+		resolver := countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) { return issue, nil })
+		got := EvaluateCandidate(context.Background(), issue, NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, &TickResolution{})
+		if !got.Dispatch {
+			t.Fatalf("decision = %+v, want dispatch", got)
+		}
+		if len(resolver.callOrder) != 0 {
+			t.Errorf("resolver calls = %d, want 0", len(resolver.callOrder))
+		}
+	})
+
+	t.Run("known positive open count holds blocked_by carrying the count", func(t *testing.T) {
+		t.Parallel()
+		issue := base()
+		issue.OpenBlockerCount = new(3)
+		issue.TotalBlockerCount = new(5)
+		resolver := countResolver(nil)
+		got := EvaluateCandidate(context.Background(), issue, NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, &TickResolution{})
+		if got.Dispatch || got.Reason != SkipBlockedBy {
+			t.Fatalf("decision = %+v, want blocked_by hold", got)
+		}
+		if got.BlockerCount == nil || *got.BlockerCount != 3 {
+			t.Errorf("BlockerCount = %v, want 3", got.BlockerCount)
+		}
+		if got.TotalBlockerCount == nil || *got.TotalBlockerCount != 5 {
+			t.Errorf("TotalBlockerCount = %v, want 5", got.TotalBlockerCount)
+		}
+		if len(resolver.callOrder) != 0 {
+			t.Errorf("resolver calls = %d, want 0", len(resolver.callOrder))
+		}
+	})
+
+	t.Run("known zero total with unknown open count dispatches with no read", func(t *testing.T) {
+		t.Parallel()
+		issue := base()
+		issue.TotalBlockerCount = new(0)
+		resolver := countResolver(nil)
+		got := EvaluateCandidate(context.Background(), issue, NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, &TickResolution{})
+		if !got.Dispatch {
+			t.Fatalf("decision = %+v, want dispatch", got)
+		}
+		if len(resolver.callOrder) != 0 {
+			t.Errorf("resolver calls = %d, want 0", len(resolver.callOrder))
+		}
+	})
+
+	t.Run("unknown count fallback resolves empty and dispatches", func(t *testing.T) {
+		t.Parallel()
+		resolver := countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = false
+			issue.BlockedBy = []domain.BlockerRef{}
+			return issue, nil
+		})
+		got := EvaluateCandidate(context.Background(), base(), NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, &TickResolution{})
+		if !got.Dispatch {
+			t.Fatalf("decision = %+v, want dispatch", got)
+		}
+		if len(resolver.callOrder) != 1 {
+			t.Errorf("resolver calls = %d, want 1 fallback read", len(resolver.callOrder))
+		}
+	})
+
+	t.Run("unknown count fallback resolves an open blocker and holds by list", func(t *testing.T) {
+		t.Parallel()
+		resolver := countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = false
+			issue.BlockedBy = []domain.BlockerRef{{ID: "b", State: "To Do"}}
+			return issue, nil
+		})
+		got := EvaluateCandidate(context.Background(), base(), NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, &TickResolution{})
+		if got.Dispatch || got.Reason != SkipBlockedBy || got.BlockerCount != nil {
+			t.Fatalf("decision = %+v, want list-decided blocked_by with no count", got)
+		}
+	})
+
+	t.Run("unknown count fallback 404 holds incomplete", func(t *testing.T) {
+		t.Parallel()
+		resolver := countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = true
+			return issue, notFoundErr
+		})
+		got := EvaluateCandidate(context.Background(), base(), NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, &TickResolution{})
+		if got.Reason != SkipBlockersIncomplete || !errors.Is(got.Err, notFoundErr) {
+			t.Fatalf("decision = %+v, want blockers_incomplete carrying the error", got)
+		}
+	})
+
+	t.Run("unknown count fallback authorization 403 holds incomplete and does not stop", func(t *testing.T) {
+		t.Parallel()
+		resolver := countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = true
+			return issue, authErr
+		})
+		pass := &TickResolution{}
+		got := EvaluateCandidate(context.Background(), base(), NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, pass)
+		if got.Reason != SkipBlockersIncomplete {
+			t.Fatalf("decision = %+v, want blockers_incomplete", got)
+		}
+		if pass.stopped {
+			t.Error("pass.stopped = true after an authorization 403, want false")
+		}
+	})
+
+	t.Run("unknown count fallback rate limit holds unresolved and stops the pass", func(t *testing.T) {
+		t.Parallel()
+		resolver := countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = true
+			return issue, rateErr
+		})
+		pass := &TickResolution{}
+		got := EvaluateCandidate(context.Background(), base(), NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, pass)
+		if got.Reason != SkipBlockersUnresolved {
+			t.Fatalf("decision = %+v, want blockers_unresolved", got)
+		}
+		if !pass.stopped {
+			t.Error("pass.stopped = false after a rate-limit fallback failure, want true")
+		}
+	})
+}
+
+func TestEvaluateCandidate_NonRateLimitFailureAtPositionNHoldsOnlyItsCandidate(t *testing.T) {
+	t.Parallel()
+
+	activeSet := stateSet([]string{"To Do"})
+	terminalSet := stateSet([]string{"Done"})
+	authErr := &domain.TrackerError{Kind: domain.ErrTrackerAuth, Status: 403}
+
+	const total = 36
+	issues := needyIssues(total, "R")
+	failID := issues[29].ID
 
 	resolver := &fakeBlockerResolver{
 		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
 		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
-			issue.BlockersUnresolved = true
-			return issue, transientErr
+			if issue.ID == failID {
+				issue.BlockersUnresolved = true
+				return issue, authErr
+			}
+			issue.BlockersUnresolved = false
+			issue.BlockedBy = []domain.BlockerRef{}
+			return issue, nil
 		},
 	}
 
-	s := NewState(1000, 10, 0, nil, AgentTotals{})
-	offset := 0
-
-	wantPasses := (needyCount + maxBlockerReadsPerPass - 1) / maxBlockerReadsPerPass
-	var perPassReads [][]string
-	var perPassNotRead []int
-
-	for passNum := range wantPasses {
-		pass := &TickResolution{offset: offset}
-		before := len(resolver.callOrder)
-		notRead := 0
-
-		for _, issue := range issues {
-			decision := EvaluateCandidate(context.Background(), issue, s, activeSet, terminalSet, resolver, pass)
-			if decision.Reason == SkipBlockersNotRead {
-				notRead++
-			}
+	pass := &TickResolution{}
+	dispatched := 0
+	var failReason SkipReason
+	for _, issue := range issues {
+		decision := EvaluateCandidate(context.Background(), issue, NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, pass)
+		if issue.ID == failID {
+			failReason = decision.Reason
 		}
-
-		perPassReads = append(perPassReads, resolver.callOrder[before:])
-		perPassNotRead = append(perPassNotRead, notRead)
-		offset = advanceBlockerReadOffset(pass)
-
-		if passNum < wantPasses-1 {
-			if pass.reads != maxBlockerReadsPerPass {
-				t.Fatalf("pass %d: reads = %d, want the full budget %d (not yet the last pass)", passNum, pass.reads, maxBlockerReadsPerPass)
-			}
+		if decision.Dispatch {
+			dispatched++
 		}
 	}
-
-	if len(perPassReads[0]) != maxBlockerReadsPerPass {
-		t.Errorf("pass 0 reads = %d, want %d", len(perPassReads[0]), maxBlockerReadsPerPass)
+	if failReason != SkipBlockersUnresolved {
+		t.Errorf("failing candidate reason = %q, want %q", failReason, SkipBlockersUnresolved)
 	}
-	if perPassNotRead[0] != needyCount-maxBlockerReadsPerPass {
-		t.Errorf("pass 0 blockers_not_read count = %d, want %d", perPassNotRead[0], needyCount-maxBlockerReadsPerPass)
+	if dispatched != total-1 {
+		t.Errorf("dispatched = %d, want %d (every candidate but the failing one)", dispatched, total-1)
 	}
-
-	totalReads := 0
-	for _, reads := range perPassReads {
-		totalReads += len(reads)
+	if len(resolver.callOrder) != total {
+		t.Errorf("resolver calls = %d, want %d (every needy candidate read in one pass)", len(resolver.callOrder), total)
 	}
-	if totalReads != needyCount {
-		t.Errorf("total reads across %d passes = %d, want %d (every needy candidate read within the starvation bound)", wantPasses, totalReads, needyCount)
-	}
-
-	// The candidates a read was attempted on, across every pass in order,
-	// are the first pass's four followed by the second pass's two: the
-	// rotation covers the whole population without repeating anyone early.
-	var gotOrder []string
-	for _, reads := range perPassReads {
-		gotOrder = append(gotOrder, reads...)
-	}
-	wantOrder := []string{"N-1", "N-2", "N-3", "N-4", "N-5", "N-6"}
-	if !equalStringSlice(gotOrder, wantOrder) {
-		t.Errorf("read order across passes = %v, want %v", gotOrder, wantOrder)
+	if pass.stopped {
+		t.Error("pass.stopped = true after a non-rate-limit 403, want false")
 	}
 }
 
-// TestEvaluateCandidate_OffsetResetsOnCapacityBreak pins that the
-// offset-advance rule resets to zero on a pass that ends by walking
-// only part of the list (a capacity break), not only on a pass that
-// completes its walk without exhausting the budget.
-func TestEvaluateCandidate_OffsetResetsOnCapacityBreak(t *testing.T) {
+func TestEvaluateCandidate_RateLimitStopAndFairResume(t *testing.T) {
 	t.Parallel()
 
-	active := []string{"To Do"}
-	terminal := []string{"Done"}
-	activeSet := stateSet(active)
-	terminalSet := stateSet(terminal)
+	activeSet := stateSet([]string{"To Do"})
+	terminalSet := stateSet([]string{"Done"})
+	rateErr := &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 429}
 
-	issues := budgetWindowIssues()
+	issues := needyIssues(5, "S")
+	resolver := &fakeBlockerResolver{
+		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
+		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			if issue.ID == "S-2" {
+				issue.BlockersUnresolved = true
+				return issue, rateErr
+			}
+			issue.BlockersUnresolved = false
+			issue.BlockedBy = []domain.BlockerRef{}
+			return issue, nil
+		},
+	}
+	s := NewState(1000, 10, 0, nil, AgentTotals{})
+
+	pass := &TickResolution{}
+	reasons := map[string]SkipReason{}
+	for _, issue := range issues {
+		decision := EvaluateCandidate(context.Background(), issue, s, activeSet, terminalSet, resolver, pass)
+		reasons[issue.ID] = decision.Reason
+		if decision.Dispatch {
+			reasons[issue.ID] = SkipNone
+		}
+	}
+	if reasons["S-1"] != SkipNone || reasons["S-2"] != SkipBlockersUnresolved {
+		t.Errorf("reasons S-1=%q S-2=%q, want dispatch and blockers_unresolved", reasons["S-1"], reasons["S-2"])
+	}
+	for _, id := range []string{"S-3", "S-4", "S-5"} {
+		if reasons[id] != SkipBlockersNotRead {
+			t.Errorf("reason %s = %q, want blockers_not_read", id, reasons[id])
+		}
+	}
+	if got := nextBlockerResumeID(pass); got != "S-3" {
+		t.Errorf("next resume = %q, want S-3", got)
+	}
+	if len(resolver.callOrder) != 2 {
+		t.Errorf("resolver calls = %v, want [S-1 S-2]", resolver.callOrder)
+	}
+
+	// The next pass resumes at the third candidate; earlier ones are not read.
+	resolverOk := &fakeBlockerResolver{
+		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
+		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = false
+			issue.BlockedBy = []domain.BlockerRef{}
+			return issue, nil
+		},
+	}
+	pass2 := &TickResolution{resumeID: "S-3"}
+	for _, issue := range issues {
+		EvaluateCandidate(context.Background(), issue, s, activeSet, terminalSet, resolverOk, pass2)
+	}
+	if !equalStringSlice(resolverOk.callOrder, []string{"S-3", "S-4", "S-5"}) {
+		t.Errorf("pass 2 reads = %v, want [S-3 S-4 S-5]", resolverOk.callOrder)
+	}
+	if got := nextBlockerResumeID(pass2); got != "" {
+		t.Errorf("resume after a clean pass = %q, want empty", got)
+	}
+}
+
+func TestEvaluateCandidate_RateLimitStopOnLastNeedyClearsResume(t *testing.T) {
+	t.Parallel()
+
+	activeSet := stateSet([]string{"To Do"})
+	terminalSet := stateSet([]string{"Done"})
+	rateErr := &domain.TrackerError{Kind: domain.ErrTrackerAPI, Status: 403}
+
+	issues := needyIssues(2, "L")
+	resolver := &fakeBlockerResolver{
+		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
+		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			if issue.ID == "L-2" {
+				issue.BlockersUnresolved = true
+				return issue, rateErr
+			}
+			issue.BlockersUnresolved = false
+			return issue, nil
+		},
+	}
+	pass := &TickResolution{}
+	for _, issue := range issues {
+		EvaluateCandidate(context.Background(), issue, NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, pass)
+	}
+	if !pass.stopped {
+		t.Fatal("pass.stopped = false, want true")
+	}
+	if got := nextBlockerResumeID(pass); got != "" {
+		t.Errorf("next resume = %q, want empty when the stopped candidate was last", got)
+	}
+}
+
+func TestEvaluateCandidate_ResumeAbsentFromNeedySetIsIgnored(t *testing.T) {
+	t.Parallel()
+
+	activeSet := stateSet([]string{"To Do"})
+	terminalSet := stateSet([]string{"Done"})
+	issues := needyIssues(3, "A")
 	resolver := &fakeBlockerResolver{
 		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
 		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
@@ -1841,156 +1905,119 @@ func TestEvaluateCandidate_OffsetResetsOnCapacityBreak(t *testing.T) {
 			return issue, nil
 		},
 	}
+	pass := &TickResolution{resumeID: "gone", needyIDs: map[string]struct{}{"A-1": {}, "A-2": {}, "A-3": {}}}
+	for _, issue := range issues {
+		if decision := EvaluateCandidate(context.Background(), issue, NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, pass); !decision.Dispatch {
+			t.Errorf("candidate %s not dispatched: %+v", issue.ID, decision)
+		}
+	}
+	if len(resolver.callOrder) != 3 {
+		t.Errorf("resolver calls = %v, want all three read", resolver.callOrder)
+	}
+}
 
+func TestEvaluateCandidate_CapacityBreakDoesNotChangeNextPassReads(t *testing.T) {
+	t.Parallel()
+
+	activeSet := stateSet([]string{"To Do"})
+	terminalSet := stateSet([]string{"Done"})
+	issues := needyIssues(6, "C")
+	resolver := &fakeBlockerResolver{
+		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
+		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = false
+			return issue, nil
+		},
+	}
 	s := NewState(1000, 10, 0, nil, AgentTotals{})
-	pass := &TickResolution{offset: 0}
 
-	// A capacity break stops the walk after two candidates, well under
-	// the read budget.
+	// A capacity break walks only part of the list.
+	pass := &TickResolution{}
 	for _, issue := range issues[:2] {
 		EvaluateCandidate(context.Background(), issue, s, activeSet, terminalSet, resolver, pass)
 	}
-
-	if pass.reads != 2 {
-		t.Fatalf("pass.reads = %d, want 2 before checking the reset rule", pass.reads)
-	}
-	if got := advanceBlockerReadOffset(pass); got != 0 {
-		t.Errorf("offset after a capacity break with %d reads (below budget) = %d, want 0", pass.reads, got)
-	}
-}
-
-// TestEvaluateCandidate_DispatchedOrderPreservingSubsequence pins that
-// a budget-bounded pass's dispatched issues form an order-preserving
-// subsequence of what an equivalent budget-lifted resolution (the same
-// candidates fully read across enough passes) would have dispatched.
-// Whole-sequence equality is not asserted: it is not satisfiable once
-// the budget binds.
-func TestEvaluateCandidate_DispatchedOrderPreservingSubsequence(t *testing.T) {
-	t.Parallel()
-
-	active := []string{"To Do"}
-	terminal := []string{"Done"}
-	activeSet := stateSet(active)
-	terminalSet := stateSet(terminal)
-
-	issues := budgetWindowIssues()
-	resolveOK := func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
-		issue.BlockersUnresolved = false
-		return issue, nil
+	if got := nextBlockerResumeID(pass); got != "" {
+		t.Fatalf("resume after a capacity-break pass = %q, want empty", got)
 	}
 
-	// Budget-bounded run: one pass, offset 0.
-	boundedResolver := &fakeBlockerResolver{
-		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
-		resolveFn:   resolveOK,
-	}
-	boundedState := NewState(1000, 10, 0, nil, AgentTotals{})
-	boundedPass := &TickResolution{offset: 0}
-	var boundedDispatched []string
+	before := len(resolver.callOrder)
+	pass2 := &TickResolution{resumeID: nextBlockerResumeID(pass)}
 	for _, issue := range issues {
-		decision := EvaluateCandidate(context.Background(), issue, boundedState, activeSet, terminalSet, boundedResolver, boundedPass)
-		if decision.Dispatch {
-			boundedDispatched = append(boundedDispatched, issue.ID)
-		}
+		EvaluateCandidate(context.Background(), issue, s, activeSet, terminalSet, resolver, pass2)
 	}
-
-	// Budget-lifted run: enough passes over an independent state to
-	// read every needy candidate at least once.
-	liftedResolver := &fakeBlockerResolver{
-		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
-		resolveFn:   resolveOK,
-	}
-	liftedState := NewState(1000, 10, 0, nil, AgentTotals{})
-	var liftedDispatched []string
-	offset := 0
-	wantPasses := (len(issues) + maxBlockerReadsPerPass - 1) / maxBlockerReadsPerPass
-	for range wantPasses {
-		pass := &TickResolution{offset: offset}
-		for _, issue := range issues {
-			decision := EvaluateCandidate(context.Background(), issue, liftedState, activeSet, terminalSet, liftedResolver, pass)
-			if decision.Dispatch {
-				liftedDispatched = append(liftedDispatched, issue.ID)
-			}
-		}
-		offset = advanceBlockerReadOffset(pass)
-	}
-
-	if len(boundedDispatched) == 0 {
-		t.Fatal("bounded run dispatched nothing; the test fixture does not exercise the budget")
-	}
-	if len(boundedDispatched) >= len(liftedDispatched) {
-		t.Fatalf("bounded dispatched %v, lifted dispatched %v: the budget must strictly reduce what one pass dispatches for this assertion to have teeth",
-			boundedDispatched, liftedDispatched)
-	}
-	if !isOrderPreservingSubsequence(boundedDispatched, liftedDispatched) {
-		t.Errorf("bounded dispatched %v is not an order-preserving subsequence of lifted dispatched %v", boundedDispatched, liftedDispatched)
+	if got := resolver.callOrder[before:]; !equalStringSlice(got, []string{"C-1", "C-2", "C-3", "C-4", "C-5", "C-6"}) {
+		t.Errorf("next-pass reads = %v, want every candidate read", got)
 	}
 }
 
-// isOrderPreservingSubsequence reports whether sub appears in full,
-// in order, within full (not necessarily contiguous).
-func isOrderPreservingSubsequence(sub, full []string) bool {
-	i := 0
-	for _, v := range full {
-		if i < len(sub) && sub[i] == v {
-			i++
-		}
-	}
-	return i == len(sub)
-}
-
-// TestEvaluateCandidate_BudgetSpentWithoutBinding pins the case where a
-// pass spends its whole read budget on the last needy candidates and
-// denies none: the budget did not bind, so no candidate is waiting for
-// a later pass and the window must not step over anything. Advancing
-// here would make the next pass skip exactly those candidates, so the
-// two passes would alternate between reading everything and reading
-// nothing.
-func TestEvaluateCandidate_BudgetSpentWithoutBinding(t *testing.T) {
+func TestEvaluateCandidate_AllThirtyCandidatesEvaluatedInOnePass(t *testing.T) {
 	t.Parallel()
 
 	activeSet := stateSet([]string{"To Do"})
 	terminalSet := stateSet([]string{"Done"})
 
-	issues := make([]domain.Issue, maxBlockerReadsPerPass)
+	issues := make([]domain.Issue, 32)
 	for i := range issues {
-		id := fmt.Sprintf("E-%d", i+1)
-		issues[i] = domain.Issue{ID: id, Identifier: id, Title: "T", State: "To Do", BlockersUnresolved: true}
+		id := fmt.Sprintf("G-%d", i+1)
+		issue := domain.Issue{ID: id, Identifier: id, Title: "T", State: "To Do", BlockersUnresolved: true}
+		if i%2 == 0 {
+			issue.OpenBlockerCount = new(0)
+			issue.TotalBlockerCount = new(1)
+		} else {
+			issue.OpenBlockerCount = new(2)
+			issue.TotalBlockerCount = new(2)
+		}
+		issues[i] = issue
 	}
 
-	resolver := &fakeBlockerResolver{
-		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
-		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
-			issue.BlockersUnresolved = false
-			issue.BlockedBy = nil
-			return issue, nil
-		},
+	resolver := countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) { return issue, nil })
+	pass := &TickResolution{}
+	dispatched, held := 0, 0
+	for _, issue := range issues {
+		decision := EvaluateCandidate(context.Background(), issue, NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, pass)
+		if decision.Dispatch {
+			dispatched++
+		} else if decision.Reason == SkipBlockedBy && decision.BlockerCount != nil {
+			held++
+		}
 	}
+	if dispatched != 16 || held != 16 {
+		t.Errorf("dispatched=%d held=%d, want 16 and 16", dispatched, held)
+	}
+	if len(resolver.callOrder) != 0 {
+		t.Errorf("resolver calls = %d, want 0 for known counts", len(resolver.callOrder))
+	}
+}
 
-	s := NewState(1000, 10, 0, nil, AgentTotals{})
-	offset := 0
+func TestShouldDispatch_CountRuleParity(t *testing.T) {
+	t.Parallel()
 
-	for passNum := range 2 {
-		pass := &TickResolution{offset: offset}
-		before := len(resolver.callOrder)
-		dispatched := 0
+	activeSet := stateSet([]string{"To Do"})
+	terminalSet := stateSet([]string{"Done"})
 
-		for _, issue := range issues {
-			if EvaluateCandidate(context.Background(), issue, s, activeSet, terminalSet, resolver, pass).Dispatch {
-				dispatched++
+	cases := []struct {
+		name  string
+		issue domain.Issue
+		want  bool
+	}{
+		{name: "open zero with positive total dispatches", issue: domain.Issue{ID: "1", Identifier: "X-1", Title: "T", State: "To Do", BlockersUnresolved: true, OpenBlockerCount: new(0), TotalBlockerCount: new(2)}, want: true},
+		{name: "open positive holds", issue: domain.Issue{ID: "2", Identifier: "X-2", Title: "T", State: "To Do", BlockersUnresolved: true, OpenBlockerCount: new(1), TotalBlockerCount: new(1)}, want: false},
+		{name: "zero total with unknown open dispatches", issue: domain.Issue{ID: "3", Identifier: "X-3", Title: "T", State: "To Do", BlockersUnresolved: true, TotalBlockerCount: new(0)}, want: true},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := NewState(1000, 10, 0, nil, AgentTotals{})
+			if got := ShouldDispatchWithSets(tt.issue, s, activeSet, terminalSet); got != tt.want {
+				t.Errorf("ShouldDispatchWithSets = %t, want %t", got, tt.want)
 			}
-		}
-
-		if got := len(resolver.callOrder) - before; got != maxBlockerReadsPerPass {
-			t.Errorf("pass %d: read %d candidates, want %d", passNum+1, got, maxBlockerReadsPerPass)
-		}
-		if dispatched != len(issues) {
-			t.Errorf("pass %d: dispatched %d, want %d", passNum+1, dispatched, len(issues))
-		}
-
-		offset = advanceBlockerReadOffset(pass)
-		if offset != 0 {
-			t.Errorf("pass %d: next offset = %d, want 0 because no candidate was denied a read", passNum+1, offset)
-		}
+			if got := ShouldDispatch(tt.issue, s, []string{"To Do"}, []string{"Done"}); got != tt.want {
+				t.Errorf("ShouldDispatch = %t, want %t", got, tt.want)
+			}
+			decision := EvaluateCandidate(context.Background(), tt.issue, s, activeSet, terminalSet, countResolver(nil), &TickResolution{})
+			if decision.Dispatch != tt.want {
+				t.Errorf("EvaluateCandidate(count-based).Dispatch = %t, want %t", decision.Dispatch, tt.want)
+			}
+		})
 	}
 }
