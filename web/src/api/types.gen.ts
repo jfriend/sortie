@@ -104,6 +104,13 @@ export interface AttentionItemResponse {
   evidence: AttentionEvidenceResponse;
 }
 
+export interface BlockerDetailsResponse {
+  status: "loaded" | "not_applicable" | "unavailable";
+  blockers?: HoldBlockerResponse[];
+  fetched_at?: string;
+  error_kind?: string;
+}
+
 export interface BudgetExhaustedResponse {
   issue_id: string;
   issue_identifier: string;
@@ -381,6 +388,8 @@ export interface IssueDetailResponse {
   parked: ParkedEntryResponse | null;
   pending_reactions: PendingReactionResponse[] | null;
   between_stages: StageHopResponse | null;
+  hold?: HoldResponse;
+  blocker_details?: BlockerDetailsResponse;
   recent_events: RunEventResponse[] | null;
   last_error: string | null;
   tracked: Record<string, unknown> | null;

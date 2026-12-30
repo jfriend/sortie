@@ -119,11 +119,12 @@ type jsonField struct {
 }
 
 var contractEnums = map[reflect.Type]map[string][]string{
-	reflect.TypeFor[holdResponse]():        {"reason": holdReasonValues()},
-	reflect.TypeFor[questionResponse]():    {"status": []string{"pending", "answered", "expired", "cancelled"}},
-	reflect.TypeFor[usageWindowResponse](): {"status": usageWindowStatusValues()},
-	reflect.TypeFor[runstats.Spend]():      {"period": spendPeriodValues()},
-	reflect.TypeFor[runstats.SpanReport](): {"period": spendPeriodValues()},
+	reflect.TypeFor[holdResponse]():           {"reason": holdReasonValues()},
+	reflect.TypeFor[blockerDetailsResponse](): {"status": {"loaded", "not_applicable", "unavailable"}},
+	reflect.TypeFor[questionResponse]():       {"status": []string{"pending", "answered", "expired", "cancelled"}},
+	reflect.TypeFor[usageWindowResponse]():    {"status": usageWindowStatusValues()},
+	reflect.TypeFor[runstats.Spend]():         {"period": spendPeriodValues()},
+	reflect.TypeFor[runstats.SpanReport]():    {"period": spendPeriodValues()},
 }
 
 var contractNeverNull = map[reflect.Type][]string{

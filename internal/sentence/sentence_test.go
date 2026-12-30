@@ -297,6 +297,24 @@ func TestToolLine(t *testing.T) {
 	}
 }
 
+func TestHold_NamesWinOverCount(t *testing.T) {
+	t.Parallel()
+
+	count := 3
+	h := &orchestrator.SnapshotHold{
+		Reason:       orchestrator.SkipBlockedBy,
+		Blockers:     []orchestrator.SnapshotBlocker{{Identifier: "X-1", State: "To Do"}},
+		BlockerCount: &count,
+	}
+	got := Hold(h, Context{})
+	if got.Reason != "Blocked by X-1 (To Do)" {
+		t.Errorf("short = %q, want the list-based text naming the blocker", got.Reason)
+	}
+	if got.Release != "Released when the blocker reaches a terminal state." {
+		t.Errorf("release = %q, want the list-based clears text", got.Release)
+	}
+}
+
 func TestHold_CountTexts(t *testing.T) {
 	t.Parallel()
 

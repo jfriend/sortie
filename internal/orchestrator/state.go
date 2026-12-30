@@ -1850,8 +1850,10 @@ type SnapshotHold struct {
 	// blocked_by hold, nil when unknown.
 	BlockerCount *int `json:"blocker_count,omitempty"`
 
-	// totalBlockerCount rides along unserialised for later layers.
-	totalBlockerCount *int
+	// TotalBlockerCount is the total-blocker count of the same hold. It is
+	// never serialised: later layers read it to key work by the counts a
+	// hold was decided from, while the wire serves only BlockerCount.
+	TotalBlockerCount *int `json:"-"`
 }
 
 // SnapshotHeldEntry is a read-only view of one held candidate. IssueTitle,
