@@ -381,7 +381,7 @@ var apiRoutes = []apiRoute{
 		pattern:     "/api/v1/{identifier}",
 		tag:         tagState,
 		summary:     "Issue detail",
-		description: "Returns runtime and debug details of one issue and its run history. `{identifier}` is the issue identifier, such as `MT-649`, not the internal issue ID. An issue that is no longer active is answered from run history.",
+		description: "Returns runtime and debug details of one issue and its run history. `{identifier}` is the issue identifier, such as `MT-649`, not the internal issue ID. An issue that is no longer active is answered from run history, and an issue the latest dispatch pass held is answered as held. For a held issue blocked by other issues, the response reads that one issue's blockers on request and serves them under `blocker_details`, cached for 60 seconds; no other route reads them.",
 		method:      http.MethodGet,
 		responses: slices.Concat(
 			jsonResponses(reflect.TypeFor[issueDetailResponse](), http.StatusOK),

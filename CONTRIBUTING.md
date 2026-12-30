@@ -48,7 +48,7 @@ make ui-build      # writes internal/server/ui/dist
 make ui-lint       # Oxlint and the TypeScript check
 make ui-fmt        # Oxfmt, rewrites files
 make ui-fmt-check  # fails on any formatting difference
-make ui-check      # lint, format check, and the build output check
+make ui-check      # lint, format check, unit tests, and the build output check
 ```
 
 The response types of the JSON API reach the application through generated files: `web/src/api/types.gen.ts` and `docs/openapi.json`, the OpenAPI description of the API. A change to a JSON response type fails `go test ./internal/server` until the files are regenerated with `go test ./internal/server -run TestAPIContract -update`. The same test fails when the mux and the route table in `internal/server/api_routes_test.go` (`apiRoutes`) disagree, and CI runs oasdiff on `docs/openapi.json`. The command needs no Node, and no generated file is edited by hand.

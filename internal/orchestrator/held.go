@@ -231,7 +231,7 @@ func snapshotHold(e *HeldEntry) SnapshotHold {
 		ModelOnly:         e.ModelOnly,
 		Model:             e.Model,
 		BlockerCount:      cloneCount(e.BlockerCount),
-		totalBlockerCount: cloneCount(e.TotalBlockerCount),
+		TotalBlockerCount: cloneCount(e.TotalBlockerCount),
 	}
 	if e.Reason == SkipBlockedBy {
 		hold.Blockers = make([]SnapshotBlocker, 0, len(e.Blockers))

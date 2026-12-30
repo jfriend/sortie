@@ -13,6 +13,7 @@ const (
 	statusParked           = "parked"
 	statusPendingReactions = "pending_reactions"
 	statusBetweenStages    = "between_stages"
+	statusHeld             = "held"
 )
 
 // activeIssueResponse is the JSON wire format for one active issue on
@@ -47,6 +48,7 @@ type issueRows struct {
 	parked  *parkedEntryResponse
 	pending []pendingReactionResponse // in served order
 	between *stageHopResponse
+	held    *heldIssueResponse
 }
 
 // status returns the per-issue status the rows decide, or "" when they hold none.
@@ -64,6 +66,8 @@ func (r issueRows) status() string {
 		return statusPendingReactions
 	case r.between != nil:
 		return statusBetweenStages
+	case r.held != nil:
+		return statusHeld
 	}
 	return ""
 }

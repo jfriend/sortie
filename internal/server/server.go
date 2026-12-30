@@ -513,7 +513,19 @@ type Params struct {
 	// MaskErrorFn masks an error text before GET /api/v1/prices serves it.
 	// When nil, the route serves no error text.
 	MaskErrorFn func(string) string
+
+	// BlockersFn reads one issue's blockers for the lazy blocker details of
+	// GET /api/v1/{identifier}. When nil, the route reports those details as
+	// not applicable and reads nothing.
+	BlockersFn BlockersFunc
 }
+
+// BlockersFunc reads the blockers of the issue with the given tracker ID,
+// for arrival in tracker order, unfiltered: the caller drops the blockers
+// in a terminal state. It reports a failure as a [*domain.TrackerError] or
+// another error; the caller serves every failure as unavailable details in
+// a 200 response.
+type BlockersFunc func(ctx context.Context, issueID string) ([]domain.BlockerRef, error)
 
 // Server is the embedded HTTP server for the JSON API, the dashboard
 // application's assets, and metrics endpoints. Construct via [New]. Safe for concurrent use
@@ -554,6 +566,8 @@ type Server struct {
 	priceDownloads     *pricing.Downloader
 	workflowLoadFn     func() (time.Time, error)
 	maskErrorFn        func(string) string
+	blockersFn         BlockersFunc
+	blockerDetails     *blockerDetailCache
 
 	changes *changeFeed
 	timing  streamTiming
@@ -614,6 +628,8 @@ func New(params Params) *Server {
 		priceDownloads:     params.PriceDownloads,
 		workflowLoadFn:     params.WorkflowLoadFn,
 		maskErrorFn:        params.MaskErrorFn,
+		blockersFn:         params.BlockersFn,
+		blockerDetails:     newBlockerDetailCache(),
 		changes:            newChangeFeed(),
 		timing: streamTiming{
 			heartbeat:      15 * time.Second,
