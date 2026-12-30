@@ -72,12 +72,16 @@ type blockerReadCall struct {
 // blockerDetailCache serves the blocker reads lazy blocker details make:
 // one read per cache key fills the entry the next requests reuse until it
 // expires, and requests that arrive while a read runs share that read
-// instead of starting their own. Failures fill nothing.
+// instead of starting their own. Failures fill nothing. Expired entries
+// are swept opportunistically, at most once per TTL window, so entries
+// for issues no longer requested do not accumulate, and filling an entry
+// drops any superseded entry the same issue holds under other counts.
 type blockerDetailCache struct {
-	mu       sync.Mutex
-	entries  map[blockerCacheKey]blockerCacheEntry
-	inFlight map[blockerCacheKey]*blockerReadCall
-	now      func() time.Time
+	mu        sync.Mutex
+	entries   map[blockerCacheKey]blockerCacheEntry
+	inFlight  map[blockerCacheKey]*blockerReadCall
+	now       func() time.Time
+	lastSweep time.Time
 }
 
 func newBlockerDetailCache() *blockerDetailCache {
@@ -98,8 +102,10 @@ func (c *blockerDetailCache) read(
 	fetch func(context.Context) ([]holdBlockerResponse, error),
 ) ([]holdBlockerResponse, time.Time, error) {
 	c.mu.Lock()
+	now := c.now()
+	c.sweepLocked(now)
 	if entry, ok := c.entries[key]; ok {
-		if c.now().Before(entry.fetchedAt.Add(blockerDetailsTTL)) {
+		if now.Before(entry.fetchedAt.Add(blockerDetailsTTL)) {
 			c.mu.Unlock()
 			return entry.blockers, entry.fetchedAt, nil
 		}
@@ -122,7 +128,10 @@ func (c *blockerDetailCache) read(
 
 	c.mu.Lock()
 	if err == nil {
-		call.blockers, call.fetchedAt = blockers, c.now()
+		now := c.now()
+		c.sweepLocked(now)
+		c.dropSupersededLocked(key)
+		call.blockers, call.fetchedAt = blockers, now
 		c.entries[key] = blockerCacheEntry{blockers: blockers, fetchedAt: call.fetchedAt}
 	} else {
 		call.err = err
@@ -131,6 +140,33 @@ func (c *blockerDetailCache) read(
 	close(call.done)
 	c.mu.Unlock()
 	return call.blockers, call.fetchedAt, call.err
+}
+
+// sweepLocked deletes every expired entry, at most once per TTL window
+// so the sweep itself stays cheap on the request path. Entries whose
+// issue is never requested again still leave here. The caller holds mu.
+func (c *blockerDetailCache) sweepLocked(now time.Time) {
+	if !c.lastSweep.IsZero() && now.Before(c.lastSweep.Add(blockerDetailsTTL)) {
+		return
+	}
+	c.lastSweep = now
+	for key, entry := range c.entries {
+		if !now.Before(entry.fetchedAt.Add(blockerDetailsTTL)) {
+			delete(c.entries, key)
+		}
+	}
+}
+
+// dropSupersededLocked deletes the entries the key's issue holds under
+// other counts: a count change leaves the entry it supersedes behind
+// nowhere, and returning to the old counts reads afresh. The caller
+// holds mu.
+func (c *blockerDetailCache) dropSupersededLocked(key blockerCacheKey) {
+	for other := range c.entries {
+		if other.issueID == key.issueID && other != key {
+			delete(c.entries, other)
+		}
+	}
 }
 
 // effectiveHold returns the hold that decides the issue's blocker details:

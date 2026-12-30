@@ -380,18 +380,120 @@ func TestIssueDetail_BlockerDetailsCountChangeRefetches(t *testing.T) {
 	if reader.count() != 4 {
 		t.Fatalf("reader calls = %d, want 4: nil counts cache once, then refetch when counts appear", reader.count())
 	}
+	// Filling under other counts dropped the superseded entry, so
+	// returning to the earlier counts reads afresh instead of serving it.
 	holder.set(orchestrator.RuntimeSnapshotResult{GeneratedAt: heldSince,
 		Held: []orchestrator.SnapshotHeldEntry{heldEntry(orchestrator.SkipBlockedBy, &changedOpen, &changedTotal)}})
 	getRawDetail(t, ts, "/api/v1/MT-900")
-	if reader.count() != 4 {
-		t.Fatalf("reader calls = %d, want 4: the earlier counts still hold their fresh entry", reader.count())
+	if reader.count() != 5 {
+		t.Fatalf("reader calls = %d, want 5: the superseded entry was dropped when the counts changed", reader.count())
 	}
 	newOpen := 7
 	holder.set(orchestrator.RuntimeSnapshotResult{GeneratedAt: heldSince,
 		Held: []orchestrator.SnapshotHeldEntry{heldEntry(orchestrator.SkipBlockedBy, &newOpen, &changedTotal)}})
 	getRawDetail(t, ts, "/api/v1/MT-900")
-	if reader.count() != 5 {
-		t.Fatalf("reader calls = %d, want 5 after counts change to new values", reader.count())
+	if reader.count() != 6 {
+		t.Fatalf("reader calls = %d, want 6 after counts change to new values", reader.count())
+	}
+}
+
+func TestBlockerDetailCache_SweepsExpiredEntries(t *testing.T) {
+	t.Parallel()
+
+	clock := &clockHolder{now: heldSince}
+	cache := newBlockerDetailCache()
+	cache.now = clock.Now
+	calls := 0
+	fetch := func(context.Context) ([]holdBlockerResponse, error) {
+		calls++
+		return []holdBlockerResponse{{IssueID: "b-1", IssueIdentifier: "MT-901"}}, nil
+	}
+	keyA := blockerCacheKey{issueID: "id-a", open: 1, openKnown: true, total: 1, totalKnown: true}
+	keyB := blockerCacheKey{issueID: "id-b", open: 1, openKnown: true, total: 1, totalKnown: true}
+	ctx := context.Background()
+
+	if _, _, err := cache.read(ctx, keyA, fetch); err != nil {
+		t.Fatalf("read A: %v", err)
+	}
+	// Inside the TTL window another read does not sweep A: it is fresh.
+	clock.Add(30 * time.Second)
+	if _, _, err := cache.read(ctx, keyB, fetch); err != nil {
+		t.Fatalf("read B: %v", err)
+	}
+	cache.mu.Lock()
+	_, aHeld := cache.entries[keyA]
+	_, bHeld := cache.entries[keyB]
+	cache.mu.Unlock()
+	if !bHeld {
+		t.Fatal("entry B missing inside its TTL window, want retained")
+	}
+	if !aHeld {
+		t.Fatal("entry A swept inside its TTL window, want retained")
+	}
+
+	// Past A's TTL, a read for B alone sweeps A even though A is never
+	// requested again, while B's fresher entry survives and serves.
+	clock.Add(31 * time.Second)
+	if _, _, err := cache.read(ctx, keyB, fetch); err != nil {
+		t.Fatalf("read B after TTL: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("fetch calls = %d, want 2: B served from its fresh entry", calls)
+	}
+	cache.mu.Lock()
+	_, aLeft := cache.entries[keyA]
+	_, bLeft := cache.entries[keyB]
+	cache.mu.Unlock()
+	if aLeft {
+		t.Error("entry A still cached after its TTL, want swept without being requested")
+	}
+	if !bLeft {
+		t.Error("entry B missing after its own TTL window started, want retained")
+	}
+}
+
+func TestBlockerDetailCache_CountChangeDropsSupersededEntry(t *testing.T) {
+	t.Parallel()
+
+	clock := &clockHolder{now: heldSince}
+	cache := newBlockerDetailCache()
+	cache.now = clock.Now
+	calls := 0
+	fetch := func(context.Context) ([]holdBlockerResponse, error) {
+		calls++
+		return []holdBlockerResponse{{IssueID: "b-1", IssueIdentifier: "MT-901"}}, nil
+	}
+	keyFirst := blockerCacheKey{issueID: "id-a", open: 1, openKnown: true, total: 2, totalKnown: true}
+	keySecond := blockerCacheKey{issueID: "id-a", open: 2, openKnown: true, total: 2, totalKnown: true}
+	keyOther := blockerCacheKey{issueID: "id-b", open: 1, openKnown: true, total: 1, totalKnown: true}
+	ctx := context.Background()
+
+	for _, key := range []blockerCacheKey{keyFirst, keyOther, keySecond} {
+		if _, _, err := cache.read(ctx, key, fetch); err != nil {
+			t.Fatalf("read %v: %v", key.issueID, err)
+		}
+	}
+	cache.mu.Lock()
+	_, firstLeft := cache.entries[keyFirst]
+	_, secondLeft := cache.entries[keySecond]
+	_, otherLeft := cache.entries[keyOther]
+	cache.mu.Unlock()
+	if firstLeft {
+		t.Error("superseded entry for id-a still cached after the counts changed, want dropped")
+	}
+	if !secondLeft {
+		t.Error("entry under the new counts missing, want retained")
+	}
+	if !otherLeft {
+		t.Error("entry for another issue dropped alongside, want retained")
+	}
+
+	// Returning to the old counts reads afresh: nothing stale serves.
+	if _, _, err := cache.read(ctx, keyFirst, fetch); err != nil {
+		t.Fatalf("read first counts again: %v", err)
+	}
+	if calls != 4 {
+		t.Fatalf("fetch calls = %d, want 4: the old-count entry did not survive the count change", calls)
 	}
 }
 
