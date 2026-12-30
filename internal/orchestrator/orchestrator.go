@@ -1948,10 +1948,12 @@ func (o *Orchestrator) recordCandidateHold(decision CandidateDecision, pass *Tic
 			log.Warn("candidate blockers unresolved, holding issue",
 				slog.Any("error", decision.Err),
 			)
-		} else {
+		} else if pass != nil && pass.stopErr != nil {
 			log.Debug("candidate blockers not read this tick, reads stopped",
 				slog.String("error_kind", blockerErrorKind(pass.stopErr)),
 			)
+		} else {
+			log.Debug("candidate blockers not read this tick, reads stopped")
 		}
 	case SkipBlockersNotRead:
 		log.Debug("candidate blockers not read this tick, holding issue",

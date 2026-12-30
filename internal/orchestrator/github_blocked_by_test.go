@@ -513,7 +513,10 @@ func TestGitHubBlockedBy_DispatchReadUsesPromptTemplate(t *testing.T) {
 		srv := fake.start(t)
 		defer srv.Close()
 
-		o, _, _ := newGitHubBlockedByOrchestratorWithTemplate(t, srv, blockedByTemplate)
+		o, logs, _ := newGitHubBlockedByOrchestratorWithTemplate(t, srv, blockedByTemplate)
+		spy := &spyMetrics{}
+		o.metrics = spy
+		o.once = newOnceState()
 		o.handleTick(context.Background())
 		o.state.WorkerWg.Wait()
 
@@ -526,6 +529,30 @@ func TestGitHubBlockedBy_DispatchReadUsesPromptTemplate(t *testing.T) {
 		}
 		if entry := o.state.Running["2"]; entry == nil {
 			t.Fatal("later ready candidate was not dispatched in the same pass")
+		}
+		// The failed candidate's host is released; only the dispatched
+		// candidate holds an assignment.
+		pool := o.poolFor("")
+		if _, acquired := pool.assignments["1"]; acquired {
+			t.Error("host assignment for the failed candidate was not released")
+		}
+		if got := pool.Used(); got != 1 {
+			t.Errorf("pool Used() = %d, want 1 (only the dispatched candidate)", got)
+		}
+		// The hold goes through the declined-decision path: the
+		// candidate hold metric, the tick's blockers_unresolved count,
+		// and the once-mode deferral to a later tick.
+		spy.mu.Lock()
+		holds := append([]string(nil), spy.candidateHolds...)
+		spy.mu.Unlock()
+		if len(holds) != 1 || holds[0] != string(SkipBlockersUnresolved) {
+			t.Errorf("IncCandidateHolds reasons = %v, want one blockers_unresolved", holds)
+		}
+		if !strings.Contains(logs.String(), "blockers_unresolved=1") {
+			t.Errorf("tick summary missing blockers_unresolved=1:\n%s", logs.String())
+		}
+		if kind, deferred := o.once.deferred["1"]; !deferred || kind != deferTick {
+			t.Errorf("once deferred[1] = %v, %t, want a deferTick deferral", kind, deferred)
 		}
 	})
 }

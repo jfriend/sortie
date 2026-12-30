@@ -3,6 +3,7 @@ package github
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -56,7 +57,7 @@ func parseCountField(raw json.RawMessage) *int {
 	if err := json.Unmarshal(trimmed, &value); err != nil {
 		return nil
 	}
-	if value < 0 {
+	if value < 0 || value > math.MaxInt {
 		return nil
 	}
 	count := int(value)

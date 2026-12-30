@@ -1916,6 +1916,32 @@ func TestEvaluateCandidate_ResumeAbsentFromNeedySetIsIgnored(t *testing.T) {
 	}
 }
 
+func TestEvaluateCandidate_ResumeIgnoredWhenNeedySetUnknown(t *testing.T) {
+	t.Parallel()
+
+	activeSet := stateSet([]string{"To Do"})
+	terminalSet := stateSet([]string{"Done"})
+	issues := needyIssues(3, "B")
+	resolver := &fakeBlockerResolver{
+		needsReadFn: func(issue domain.Issue) bool { return issue.BlockersUnresolved },
+		resolveFn: func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = false
+			return issue, nil
+		},
+	}
+	// No needy set recorded: a resume ID that matches no candidate in
+	// this pass is ignored instead of skipping every read.
+	pass := &TickResolution{resumeID: "gone"}
+	for _, issue := range issues {
+		if decision := EvaluateCandidate(context.Background(), issue, NewState(1000, 10, 0, nil, AgentTotals{}), activeSet, terminalSet, resolver, pass); !decision.Dispatch {
+			t.Errorf("candidate %s not dispatched: %+v", issue.ID, decision)
+		}
+	}
+	if len(resolver.callOrder) != 3 {
+		t.Errorf("resolver calls = %v, want all three read", resolver.callOrder)
+	}
+}
+
 func TestEvaluateCandidate_CapacityBreakDoesNotChangeNextPassReads(t *testing.T) {
 	t.Parallel()
 
