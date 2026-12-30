@@ -43,7 +43,14 @@ type githubBlockerServer struct {
 	blockedByCalls  atomic.Int32
 	blockedByIDs    []string
 	blockedByMu     sync.Mutex
+	onBlockedBy     func(id string)
 	labelWrites     atomic.Int32
+}
+
+func (s *githubBlockerServer) setOnBlockedBy(fn func(id string)) {
+	s.blockedByMu.Lock()
+	defer s.blockedByMu.Unlock()
+	s.onBlockedBy = fn
 }
 
 func (s *githubBlockerServer) start(t *testing.T) *httptest.Server {
@@ -62,7 +69,11 @@ func (s *githubBlockerServer) start(t *testing.T) *httptest.Server {
 			id := strings.TrimSuffix(strings.TrimPrefix(path, "/repos/owner/repo/issues/"), "/dependencies/blocked_by")
 			s.blockedByMu.Lock()
 			s.blockedByIDs = append(s.blockedByIDs, id)
+			hook := s.onBlockedBy
 			s.blockedByMu.Unlock()
+			if hook != nil {
+				hook(id)
+			}
 			if status, ok := s.blockedByStatus[id]; ok {
 				w.WriteHeader(status)
 				return
@@ -785,6 +796,315 @@ func TestGitHubBlockedBy_RetryLaneReadsBlockersOnce(t *testing.T) {
 		mu.Unlock()
 		if !strings.Contains(rendered, "Blockers: 5") {
 			t.Errorf("rendered prompt = %q, want blocker 5 from the re-read", rendered)
+		}
+	})
+}
+
+func enableLogBlockerDetails(t *testing.T, o *Orchestrator) {
+	t.Helper()
+	wm := o.workflowManager.(*stubWorkflowManager)
+	cfg := wm.Config()
+	cfg.Tracker.LogBlockerDetails = true
+	wm.setConfig(cfg)
+}
+
+func blockedByReadIDs(fake *githubBlockerServer) []string {
+	fake.blockedByMu.Lock()
+	defer fake.blockedByMu.Unlock()
+	return append([]string(nil), fake.blockedByIDs...)
+}
+
+func TestGitHubBlockedBy_LogBlockerDetails(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fills held blockers before publication, logs each and suppresses the count debug line", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{githubIssueJSONCounts(1, "backlog", 2, 2)},
+			blockedBy: map[string]string{
+				"1": `[` + githubBlockerJSON(5, "closed", "done") + `,` + githubBlockerJSON(6, "open", "in-progress") + `,` + githubBlockerJSON(7, "open", "backlog") + `]`,
+			},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, logs, _ := newGitHubBlockedByOrchestrator(t, srv)
+		spy := &spyMetrics{}
+		o.metrics = spy
+		enableLogBlockerDetails(t, o)
+
+		var publishedDuringRead atomic.Bool
+		fake.setOnBlockedBy(func(id string) {
+			if _, held := o.state.Held[id]; held {
+				publishedDuringRead.Store(true)
+			}
+		})
+
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		if publishedDuringRead.Load() {
+			t.Error("the held entry was published while its diagnostics read was running, want the fill to land before state.Held is replaced")
+		}
+		held := o.state.Held["1"]
+		if held == nil || held.Reason != SkipBlockedBy {
+			t.Fatalf("Held[1] = %+v, want blocked_by", held)
+		}
+		if len(held.Blockers) != 2 || held.Blockers[0].Identifier != "6" || held.Blockers[1].Identifier != "7" {
+			t.Errorf("Held[1].Blockers = %+v, want the non-terminal blockers 6 and 7", held.Blockers)
+		}
+		if held.BlockerCount == nil || *held.BlockerCount != 2 {
+			t.Errorf("Held[1].BlockerCount = %v, want 2", held.BlockerCount)
+		}
+		snap := RuntimeSnapshot(o.state, time.Now())
+		if len(snap.Held) != 1 || len(snap.Held[0].Hold.Blockers) != 2 {
+			t.Fatalf("snapshot held = %+v, want one row with the two filled blockers", snap.Held)
+		}
+		if snap.Held[0].Hold.BlockerCount == nil || *snap.Held[0].Hold.BlockerCount != 2 {
+			t.Errorf("snapshot blocker_count = %v, want 2", snap.Held[0].Hold.BlockerCount)
+		}
+		if ids := blockedByReadIDs(fake); len(ids) != 1 || ids[0] != "1" {
+			t.Errorf("blocked_by read ids = %v, want [1]", ids)
+		}
+		out := logs.String()
+		if strings.Contains(out, "blocker_count=") {
+			t.Errorf("count-only Debug line was not suppressed at recording time:\n%s", out)
+		}
+		if !strings.Contains(out, "blocker_identifier=6") || !strings.Contains(out, "blocker_identifier=7") {
+			t.Errorf("logs missing one Debug line per filled blocker:\n%s", out)
+		}
+		if strings.Contains(out, "blocker_identifier=5") {
+			t.Errorf("logs name the terminal blocker 5, want only non-terminal names:\n%s", out)
+		}
+		spy.mu.Lock()
+		holds := append([]string(nil), spy.candidateHolds...)
+		spy.mu.Unlock()
+		if len(holds) != 1 || holds[0] != string(SkipBlockedBy) {
+			t.Errorf("IncCandidateHolds reasons = %v, want one blocked_by despite the suppressed Debug line", holds)
+		}
+	})
+
+	t.Run("capacity-held candidates are not read", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{
+				githubIssueJSONCounts(1, "backlog", 1, 1),
+				githubIssueJSONCounts(2, "backlog", 0, 0),
+				githubIssueJSONCounts(3, "backlog", 1, 1),
+			},
+			blockedBy: map[string]string{
+				"1": `[` + githubBlockerJSON(6, "open", "in-progress") + `]`,
+				"3": `[` + githubBlockerJSON(8, "open", "in-progress") + `]`,
+			},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+		o.workflowManager.(*stubWorkflowManager).config.Agent.MaxConcurrentAgents = 1
+		enableLogBlockerDetails(t, o)
+
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		if ids := blockedByReadIDs(fake); len(ids) != 1 || ids[0] != "1" {
+			t.Errorf("blocked_by read ids = %v, want only [1]: the capacity-held candidate 3 must not be read", ids)
+		}
+		held := o.state.Held["1"]
+		if held == nil || len(held.Blockers) != 1 || held.Blockers[0].Identifier != "6" {
+			t.Errorf("Held[1] = %+v, want blocked_by filled with blocker 6", held)
+		}
+		if held3 := o.state.Held["3"]; held3 == nil || held3.Reason != SkipAgentSlotsFull {
+			t.Errorf("Held[3] = %+v, want agent_slots_full", held3)
+		}
+		if o.state.Running["2"] == nil {
+			t.Fatal("ready candidate 2 was not dispatched to fill the single slot")
+		}
+	})
+
+	t.Run("failed read leaves the count-only hold and does not affect other issues", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{
+				githubIssueJSONCounts(1, "backlog", 1, 1),
+				githubIssueJSONCounts(2, "backlog", 1, 1),
+			},
+			blockedBy: map[string]string{
+				"2": `[` + githubBlockerJSON(6, "open", "in-progress") + `]`,
+			},
+			blockedByStatus: map[string]int{"1": http.StatusInternalServerError},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, logs, _ := newGitHubBlockedByOrchestrator(t, srv)
+		enableLogBlockerDetails(t, o)
+
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		held1 := o.state.Held["1"]
+		if held1 == nil || held1.Reason != SkipBlockedBy {
+			t.Fatalf("Held[1] = %+v, want blocked_by kept after the failed read", held1)
+		}
+		if held1.Blockers == nil || len(held1.Blockers) != 0 {
+			t.Errorf("Held[1].Blockers = %+v, want the unchanged empty count-only list", held1.Blockers)
+		}
+		if held1.BlockerCount == nil || *held1.BlockerCount != 1 {
+			t.Errorf("Held[1].BlockerCount = %v, want 1", held1.BlockerCount)
+		}
+		held2 := o.state.Held["2"]
+		if held2 == nil || len(held2.Blockers) != 1 || held2.Blockers[0].Identifier != "6" {
+			t.Errorf("Held[2] = %+v, want blocked_by filled with blocker 6", held2)
+		}
+		if ids := blockedByReadIDs(fake); len(ids) != 2 || ids[0] != "1" || ids[1] != "2" {
+			t.Errorf("blocked_by read ids = %v, want serial [1 2]", ids)
+		}
+		out := logs.String()
+		if got := strings.Count(out, "blocker diagnostics read failed"); got != 1 {
+			t.Errorf("diagnostics Warn lines = %d, want 1:\n%s", got, out)
+		}
+		if strings.Contains(out, "blocker_count=") {
+			t.Errorf("the suppressed count Debug line was emitted retroactively:\n%s", out)
+		}
+	})
+
+	t.Run("rate-limit stop ends the phase", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{
+				githubIssueJSONCounts(1, "backlog", 1, 1),
+				githubIssueJSONCounts(2, "backlog", 1, 1),
+			},
+			blockedBy: map[string]string{
+				"2": `[` + githubBlockerJSON(6, "open", "in-progress") + `]`,
+			},
+			blockedByStatus: map[string]int{"1": http.StatusTooManyRequests},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+		enableLogBlockerDetails(t, o)
+
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		if ids := blockedByReadIDs(fake); len(ids) != 1 || ids[0] != "1" {
+			t.Errorf("blocked_by read ids = %v, want only [1]: a rate-limit stop ends the phase", ids)
+		}
+		for _, id := range []string{"1", "2"} {
+			held := o.state.Held[id]
+			if held == nil || held.Reason != SkipBlockedBy || len(held.Blockers) != 0 {
+				t.Errorf("Held[%s] = %+v, want a count-only blocked_by hold", id, held)
+			}
+		}
+	})
+
+	t.Run("cancelled tick stops the phase", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{
+				githubIssueJSONCounts(1, "backlog", 1, 1),
+				githubIssueJSONCounts(2, "backlog", 1, 1),
+			},
+			blockedBy: map[string]string{
+				"1": `[` + githubBlockerJSON(6, "open", "in-progress") + `]`,
+				"2": `[` + githubBlockerJSON(7, "open", "in-progress") + `]`,
+			},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+		enableLogBlockerDetails(t, o)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fake.setOnBlockedBy(func(string) { cancel() })
+
+		o.handleTick(ctx)
+		o.state.WorkerWg.Wait()
+
+		if ids := blockedByReadIDs(fake); len(ids) != 1 || ids[0] != "1" {
+			t.Errorf("blocked_by read ids = %v, want only [1]: a cancelled tick stops the phase", ids)
+		}
+	})
+
+	t.Run("all-terminal read keeps the count-only hold", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{githubIssueJSONCounts(1, "backlog", 1, 1)},
+			blockedBy: map[string]string{
+				"1": `[` + githubBlockerJSON(5, "closed", "done") + `]`,
+			},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, logs, _ := newGitHubBlockedByOrchestrator(t, srv)
+		enableLogBlockerDetails(t, o)
+
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		if got := fake.blockedByCalls.Load(); got != 1 {
+			t.Errorf("blocked_by calls = %d, want 1 diagnostics read", got)
+		}
+		held := o.state.Held["1"]
+		if held == nil || held.Reason != SkipBlockedBy {
+			t.Fatalf("Held[1] = %+v, want blocked_by", held)
+		}
+		if held.Blockers == nil || len(held.Blockers) != 0 {
+			t.Errorf("Held[1].Blockers = %+v, want an empty list after the all-terminal read", held.Blockers)
+		}
+		if held.BlockerCount == nil || *held.BlockerCount != 1 {
+			t.Errorf("Held[1].BlockerCount = %v, want 1 kept", held.BlockerCount)
+		}
+		if strings.Contains(logs.String(), "blocker_identifier=") {
+			t.Errorf("logs name a terminal blocker:\n%s", logs.String())
+		}
+	})
+
+	t.Run("reload applies the switch on the next poll", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{githubIssueJSONCounts(1, "backlog", 1, 1)},
+			blockedBy: map[string]string{
+				"1": `[` + githubBlockerJSON(6, "open", "in-progress") + `]`,
+			},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+		if got := fake.blockedByCalls.Load(); got != 0 {
+			t.Fatalf("blocked_by calls with the switch off = %d, want 0", got)
+		}
+		if held := o.state.Held["1"]; held == nil || len(held.Blockers) != 0 {
+			t.Fatalf("Held[1] with the switch off = %+v, want a count-only hold", held)
+		}
+
+		enableLogBlockerDetails(t, o)
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		if got := fake.blockedByCalls.Load(); got != 1 {
+			t.Fatalf("blocked_by calls after the reload flipped the switch = %d, want 1", got)
+		}
+		held := o.state.Held["1"]
+		if held == nil || len(held.Blockers) != 1 || held.Blockers[0].Identifier != "6" {
+			t.Errorf("Held[1] after the reload = %+v, want blocked_by filled with blocker 6", held)
 		}
 	})
 }

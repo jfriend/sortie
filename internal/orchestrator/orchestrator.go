@@ -1512,6 +1512,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	saturatedPools := map[string]struct{}{}
 	var heldByBlockers, blockersUnresolvedHeld, blockersNotReadHeld, blockersIncompleteHeld int
 	var readFailures int
+	var diagnosticsCandidates []domain.Issue
 	for i, issue := range input {
 		if GlobalAvailableSlots(o.state.MaxConcurrentAgents, len(o.state.Running)) == 0 {
 			held.holdEligible(input[i:], o.state, activeSet, terminalSet, HeldEntry{
@@ -1561,10 +1562,13 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 				readFailures++
 			}
 			held.holdDecision(decision, terminalSet)
-			o.recordCandidateHold(decision, pass, terminalSet)
+			o.recordCandidateHold(decision, pass, terminalSet, cfg.Tracker.LogBlockerDetails)
 			switch decision.Reason {
 			case SkipBlockedBy:
 				heldByBlockers++
+				if decision.BlockerCount != nil {
+					diagnosticsCandidates = append(diagnosticsCandidates, decision.Issue)
+				}
 			case SkipBlockersUnresolved:
 				blockersUnresolvedHeld++
 			case SkipBlockersNotRead:
@@ -1877,6 +1881,9 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	o.once.endPoll(false)
 
 	o.state.BlockerReadResumeID = nextBlockerResumeID(pass)
+	if cfg.Tracker.LogBlockerDetails {
+		o.fillBlockerDiagnostics(ctx, held, diagnosticsCandidates, terminalSet)
+	}
 	o.state.Held = held.entries()
 
 	switch {
@@ -1922,7 +1929,7 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 // blocker, the only reasons that log, and increments [IncCandidateHolds] for
 // every reason except [SkipIneligible], which produces neither record nor
 // counter.
-func (o *Orchestrator) recordCandidateHold(decision CandidateDecision, pass *TickResolution, terminalSet map[string]struct{}) {
+func (o *Orchestrator) recordCandidateHold(decision CandidateDecision, pass *TickResolution, terminalSet map[string]struct{}, logBlockerDetails bool) {
 	if decision.Reason == SkipIneligible {
 		return
 	}
@@ -1933,9 +1940,11 @@ func (o *Orchestrator) recordCandidateHold(decision CandidateDecision, pass *Tic
 	switch decision.Reason {
 	case SkipBlockedBy:
 		if decision.BlockerCount != nil {
-			log.Debug("candidate held by blocker",
-				slog.Int("blocker_count", *decision.BlockerCount),
-			)
+			if !logBlockerDetails {
+				log.Debug("candidate held by blocker",
+					slog.Int("blocker_count", *decision.BlockerCount),
+				)
+			}
 		} else {
 			blocker := firstNonTerminalBlocker(issue.BlockedBy, terminalSet)
 			log.Debug("candidate held by blocker",
@@ -2004,7 +2013,55 @@ func (o *Orchestrator) resolveIssueBlockersForDispatch(ctx context.Context, issu
 func (o *Orchestrator) holdDispatchBlockerFailure(held *heldPass, pass *TickResolution, terminalSet map[string]struct{}, issue domain.Issue, readErr error) {
 	decision := CandidateDecision{Reason: SkipBlockersUnresolved, Issue: issue, Err: readErr}
 	held.holdDecision(decision, terminalSet)
-	o.recordCandidateHold(decision, pass, terminalSet)
+	o.recordCandidateHold(decision, pass, terminalSet, false)
+}
+
+// fillBlockerDiagnostics reads blocker names for the pass's count-decided
+// blocked_by holds and stores the non-terminal ones on their held entries.
+// It runs on the tick goroutine before the held map is published, so
+// snapshot readers never observe a half-filled entry. Reads are serial;
+// a rate-limit stop or a cancelled tick ends the phase, and a failed
+// read leaves its entry count-only. It never changes a dispatch decision.
+func (o *Orchestrator) fillBlockerDiagnostics(ctx context.Context, held *heldPass, candidates []domain.Issue, terminalSet map[string]struct{}) {
+	if o.blockerResolver == nil {
+		return
+	}
+	for _, issue := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		entry := held.next[issue.ID]
+		if entry == nil || entry.Reason != SkipBlockedBy || entry.BlockerCount == nil {
+			continue
+		}
+		log := logging.WithIssue(o.logger, issue.ID, issue.Identifier)
+		readIssue := issue
+		readIssue.BlockersUnresolved = true
+		resolved, err := o.blockerResolver.Resolve(ctx, readIssue)
+		if err == nil && resolved.BlockersUnresolved {
+			err = domain.ErrNoBlockerReader
+		}
+		if err != nil {
+			log.Warn("blocker diagnostics read failed, keeping count-only hold",
+				slog.Any("error", err),
+			)
+			if ctx.Err() != nil || isRateLimitStop(err) {
+				return
+			}
+			continue
+		}
+		filled := nonTerminalBlockers(resolved.BlockedBy, terminalSet)
+		if filled == nil {
+			filled = []domain.BlockerRef{}
+		}
+		entry.Blockers = filled
+		for _, blocker := range filled {
+			log.Debug("candidate held by blocker",
+				slog.String("blocker_identifier", blocker.Identifier),
+				slog.String("blocker_state", blocker.State),
+			)
+		}
+	}
 }
 
 // makeWorkerFn returns a [WorkerFunc] closure running [RunWorkerAttempt]

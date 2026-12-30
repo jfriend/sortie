@@ -326,10 +326,18 @@ func TestTrackerConfigMapCompleteness(t *testing.T) {
 		if !field.IsExported() {
 			continue
 		}
+		if field.Name == "LogBlockerDetails" {
+			// Orchestrator-only diagnostics switch: the tracker adapter
+			// never receives this key.
+			continue
+		}
 		key := toSnakeCase(field.Name)
 		if _, ok := m[key]; !ok {
 			t.Errorf("trackerConfigMap missing key %q for field %s", key, field.Name)
 		}
+	}
+	if _, ok := m["log_blocker_details"]; ok {
+		t.Error("trackerConfigMap carries log_blocker_details, want the adapter never to receive it")
 	}
 }
 
