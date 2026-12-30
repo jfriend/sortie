@@ -20,8 +20,13 @@ import (
 	_ "github.com/sortie-ai/sortie/internal/scm/github"
 )
 
-func githubIssueJSON(number int, label string) string {
-	return fmt.Sprintf(`{"id":%d,"number":%d,"title":"Issue %d","body":null,"state":"open","html_url":"https://github.com/owner/repo/issues/%d","repository_url":"https://api.github.com/repos/owner/repo","labels":[{"name":%q}],"assignees":[],"type":null,"pull_request":null,"issue_dependencies_summary":{"blocked_by":1,"total_blocked_by":1},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`,
+func githubIssueJSONCounts(number int, label string, blockedBy, totalBlockedBy int) string {
+	return fmt.Sprintf(`{"id":%d,"number":%d,"title":"Issue %d","body":null,"state":"open","html_url":"https://github.com/owner/repo/issues/%d","repository_url":"https://api.github.com/repos/owner/repo","labels":[{"name":%q}],"assignees":[],"type":null,"pull_request":null,"issue_dependencies_summary":{"blocked_by":%d,"total_blocked_by":%d},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`,
+		number*100, number, number, number, label, blockedBy, totalBlockedBy)
+}
+
+func githubIssueJSONNoSummary(number int, label string) string {
+	return fmt.Sprintf(`{"id":%d,"number":%d,"title":"Issue %d","body":null,"state":"open","html_url":"https://github.com/owner/repo/issues/%d","repository_url":"https://api.github.com/repos/owner/repo","labels":[{"name":%q}],"assignees":[],"type":null,"pull_request":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`,
 		number*100, number, number, number, label)
 }
 
@@ -162,7 +167,7 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 		t.Parallel()
 
 		fake := &githubBlockerServer{
-			issues:    []string{githubIssueJSON(1, "backlog")},
+			issues:    []string{githubIssueJSONCounts(1, "backlog", 0, 2)},
 			blockedBy: map[string]string{"1": `[]`},
 		}
 		srv := fake.start(t)
@@ -187,7 +192,7 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 		t.Parallel()
 
 		fake := &githubBlockerServer{
-			issues:    []string{githubIssueJSON(1, "backlog")},
+			issues:    []string{githubIssueJSONCounts(1, "backlog", 0, 1)},
 			blockedBy: map[string]string{"1": `[` + githubBlockerJSON(5, "closed", "done") + `]`},
 		}
 		srv := fake.start(t)
@@ -206,7 +211,7 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 		t.Parallel()
 
 		fake := &githubBlockerServer{
-			issues: []string{githubIssueJSON(1, "backlog")},
+			issues: []string{githubIssueJSONCounts(1, "backlog", 1, 2)},
 			blockedBy: map[string]string{
 				"1": `[` + githubBlockerJSON(5, "closed", "done") + `,` + githubBlockerJSON(6, "open", "in-progress") + `]`,
 			},
@@ -228,16 +233,25 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 		if held == nil || held.Reason != SkipBlockedBy {
 			t.Fatalf("Held[1] = %+v, want blocked_by", held)
 		}
-		if len(held.Blockers) != 1 || held.Blockers[0].Identifier != "6" {
-			t.Errorf("Held[1].Blockers = %+v, want open blocker 6", held.Blockers)
+		if len(held.Blockers) != 0 {
+			t.Errorf("Held[1].Blockers = %+v, want empty for a count-decided hold", held.Blockers)
+		}
+		if held.BlockerCount == nil || *held.BlockerCount != 1 {
+			t.Errorf("Held[1].BlockerCount = %v, want 1", held.BlockerCount)
+		}
+		if fake.blockedByCalls.Load() != 0 {
+			t.Errorf("blocked_by calls = %d, want 0: the count decides the hold", fake.blockedByCalls.Load())
 		}
 
 		snap := RuntimeSnapshot(o.state, time.Now())
 		if len(snap.Held) != 1 || snap.Held[0].Hold.Reason != SkipBlockedBy {
 			t.Fatalf("snapshot held = %+v, want one blocked_by row", snap.Held)
 		}
-		if len(snap.Held[0].Hold.Blockers) != 1 || snap.Held[0].Hold.Blockers[0].Identifier != "6" {
-			t.Errorf("snapshot blockers = %+v, want issue 6", snap.Held[0].Hold.Blockers)
+		if len(snap.Held[0].Hold.Blockers) != 0 {
+			t.Errorf("snapshot blockers = %+v, want empty for a count-decided hold", snap.Held[0].Hold.Blockers)
+		}
+		if snap.Held[0].Hold.BlockerCount == nil || *snap.Held[0].Hold.BlockerCount != 1 {
+			t.Errorf("snapshot blocker_count = %v, want 1", snap.Held[0].Hold.BlockerCount)
 		}
 		if !strings.Contains(logs.String(), "candidate held by blocker") {
 			t.Errorf("logs missing hold record:\n%s", logs.String())
@@ -251,7 +265,7 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 		t.Parallel()
 
 		fake := &githubBlockerServer{
-			issues:          []string{githubIssueJSON(1, "backlog")},
+			issues:          []string{githubIssueJSONNoSummary(1, "backlog")},
 			blockedByStatus: map[string]int{"1": http.StatusInternalServerError},
 		}
 		srv := fake.start(t)
@@ -265,10 +279,10 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 			t.Fatal("issue whose blockers could not be verified was dispatched")
 		}
 		held := o.state.Held["1"]
-		if held == nil || held.Reason != SkipBlockersUnresolved {
-			t.Fatalf("Held[1] = %+v, want blockers_unresolved", held)
+		if held == nil || held.Reason != SkipBlockersIncomplete {
+			t.Fatalf("Held[1] = %+v, want blockers_incomplete for a failed fallback read", held)
 		}
-		if !strings.Contains(logs.String(), "candidate blockers unresolved, holding issue") {
+		if !strings.Contains(logs.String(), "candidate blocker list incomplete, holding issue") {
 			t.Errorf("logs missing unresolved hold:\n%s", logs.String())
 		}
 	})
@@ -277,7 +291,7 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 		t.Parallel()
 
 		fake := &githubBlockerServer{
-			issues:          []string{githubIssueJSON(1, "backlog")},
+			issues:          []string{githubIssueJSONNoSummary(1, "backlog")},
 			blockedByStatus: map[string]int{"1": http.StatusGone},
 		}
 		srv := fake.start(t)
@@ -291,8 +305,8 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 			t.Fatal("issue with a 410 blocked_by read was dispatched")
 		}
 		held := o.state.Held["1"]
-		if held == nil || held.Reason != SkipBlockersUnresolved {
-			t.Fatalf("Held[1] = %+v, want blockers_unresolved after 410", held)
+		if held == nil || held.Reason != SkipBlockersIncomplete {
+			t.Fatalf("Held[1] = %+v, want blockers_incomplete after a 410 fallback read", held)
 		}
 	})
 
@@ -301,9 +315,9 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 
 		fake := &githubBlockerServer{
 			issues: []string{
-				githubIssueJSON(1, "backlog"),
-				githubIssueJSON(2, "backlog"),
-				githubIssueJSON(4, "done"),
+				githubIssueJSONCounts(1, "backlog", 0, 0),
+				githubIssueJSONNoSummary(2, "backlog"),
+				githubIssueJSONCounts(4, "done", 0, 0),
 			},
 			blockedBy: map[string]string{
 				"1": `[]`,
@@ -354,4 +368,123 @@ func TestGitHubBlockedBy_DispatchGate(t *testing.T) {
 			t.Errorf("inactive issue 4 appeared in Held: %+v", o.state.Held["4"])
 		}
 	})
+}
+
+func TestGitHubBlockedBy_InterimDispatchRead(t *testing.T) {
+	t.Parallel()
+
+	t.Run("total zero dispatches with no read and an empty list", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{githubIssueJSONCounts(1, "backlog", 0, 0)},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		entry := o.state.Running["1"]
+		if entry == nil {
+			t.Fatal("issue with total_blocked_by 0 was not dispatched")
+		}
+		if entry.Issue.BlockersUnresolved {
+			t.Error("dispatched issue still reads unresolved, want resolved empty list")
+		}
+		if fake.blockedByCalls.Load() != 0 {
+			t.Errorf("blocked_by calls = %d, want 0 for total 0", fake.blockedByCalls.Load())
+		}
+	})
+
+	t.Run("total positive dispatches with the resolved list for the prompt", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{githubIssueJSONCounts(1, "backlog", 0, 1)},
+			blockedBy: map[string]string{
+				"1": `[` + githubBlockerJSON(5, "closed", "done") + `]`,
+			},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		entry := o.state.Running["1"]
+		if entry == nil {
+			t.Fatal("issue with open count 0 was not dispatched")
+		}
+		if len(entry.Issue.BlockedBy) != 1 || entry.Issue.BlockedBy[0].Identifier != "5" {
+			t.Errorf("dispatched issue BlockedBy = %+v, want the resolved list with blocker 5", entry.Issue.BlockedBy)
+		}
+		if fake.blockedByCalls.Load() != 1 {
+			t.Errorf("blocked_by calls = %d, want 1 interim dispatch read", fake.blockedByCalls.Load())
+		}
+	})
+
+	t.Run("dispatch read failure holds only that candidate and later candidates dispatch", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &githubBlockerServer{
+			issues: []string{
+				githubIssueJSONCounts(1, "backlog", 0, 2),
+				githubIssueJSONCounts(2, "backlog", 0, 0),
+			},
+			blockedByStatus: map[string]int{"1": http.StatusForbidden},
+		}
+		srv := fake.start(t)
+		defer srv.Close()
+
+		o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+		o.handleTick(context.Background())
+		o.state.WorkerWg.Wait()
+
+		if entry := o.state.Running["1"]; entry != nil {
+			t.Fatal("issue whose dispatch-time read failed was dispatched")
+		}
+		held := o.state.Held["1"]
+		if held == nil || held.Reason != SkipBlockersUnresolved {
+			t.Fatalf("Held[1] = %+v, want blockers_unresolved", held)
+		}
+		if entry := o.state.Running["2"]; entry == nil {
+			t.Fatal("later ready candidate was not dispatched in the same pass")
+		}
+	})
+}
+
+func TestGitHubBlockedBy_PositionThirtyFallbackFailureDoesNotStarveLaterCandidates(t *testing.T) {
+	t.Parallel()
+
+	issues := make([]string, 0, 36)
+	for n := 1; n <= 36; n++ {
+		issues = append(issues, fmt.Sprintf(`{"id":%d,"number":%d,"title":"Issue %d","body":null,"state":"open","html_url":"https://github.com/owner/repo/issues/%d","repository_url":"https://api.github.com/repos/owner/repo","labels":[{"name":"backlog"}],"assignees":[],"type":null,"pull_request":null,"created_at":"2026-01-01T00:00:%02dZ","updated_at":"2026-01-01T00:00:00Z"}`, n*100, n, n, n, n))
+	}
+	fake := &githubBlockerServer{
+		issues:          issues,
+		blockedByStatus: map[string]int{"30": http.StatusForbidden},
+	}
+	srv := fake.start(t)
+	defer srv.Close()
+
+	o, _, _ := newGitHubBlockedByOrchestrator(t, srv)
+	o.workflowManager.(*stubWorkflowManager).config.Agent.MaxConcurrentAgents = 50
+	o.handleTick(context.Background())
+	o.state.WorkerWg.Wait()
+
+	if held := o.state.Held["30"]; held == nil || held.Reason != SkipBlockersIncomplete {
+		t.Fatalf("Held[30] = %+v, want blockers_incomplete for the failed fallback read", held)
+	}
+	for n := 1; n <= 36; n++ {
+		id := fmt.Sprintf("%d", n)
+		if n == 30 {
+			continue
+		}
+		if _, ok := o.state.Running[id]; !ok {
+			t.Errorf("candidate %s behind the failing position was not dispatched in the same pass", id)
+		}
+	}
 }

@@ -449,6 +449,16 @@ type dryRunFakeResolver struct {
 	calls       []string
 }
 
+func (f *dryRunFakeResolver) OpenBlockerCount(issue domain.Issue) (int, bool, bool) {
+	if issue.OpenBlockerCount != nil {
+		return *issue.OpenBlockerCount, true, true
+	}
+	if issue.TotalBlockerCount != nil {
+		return 0, false, true
+	}
+	return 0, false, false
+}
+
 func (f *dryRunFakeResolver) NeedsRead(issue domain.Issue) bool {
 	if f.needsReadFn == nil {
 		return false
@@ -601,10 +611,10 @@ func TestRunDryRun_CapacityFullMakesNoBlockerRead(t *testing.T) {
 	}
 }
 
-// TestRunDryRun_ReadBudgetPerCycle pins that a single dry-run cycle
-// issues at most the per-pass blocker-read budget, holding the
-// rest as blockers_not_read.
-func TestRunDryRun_ReadBudgetPerCycle(t *testing.T) {
+// TestRunDryRun_ReadsEveryNeedyCandidateInOneCycle pins that a
+// single dry-run cycle reads every needy candidate, with no
+// per-pass budget holding the rest back.
+func TestRunDryRun_ReadsEveryNeedyCandidateInOneCycle(t *testing.T) {
 	t.Parallel()
 
 	const needyCount = 6
@@ -630,11 +640,11 @@ func TestRunDryRun_ReadBudgetPerCycle(t *testing.T) {
 		t.Fatalf("runDryRun = %d, want 0", code)
 	}
 
-	if len(resolver.calls) == 0 || len(resolver.calls) >= needyCount {
-		t.Fatalf("resolver calls = %d, want a positive count below %d (the budget must bind for this fixture)", len(resolver.calls), needyCount)
+	if len(resolver.calls) != needyCount {
+		t.Fatalf("resolver calls = %d, want %d (every needy candidate read in one cycle)", len(resolver.calls), needyCount)
 	}
-	if got := strings.Count(stderr.String(), "skip_reason=blockers_not_read"); got != needyCount-len(resolver.calls) {
-		t.Errorf("blockers_not_read count = %d, want %d", got, needyCount-len(resolver.calls))
+	if got := strings.Count(stderr.String(), "skip_reason=blockers_not_read"); got != 0 {
+		t.Errorf("blockers_not_read count = %d, want 0", got)
 	}
 }
 
@@ -795,4 +805,32 @@ Do {{ .issue.title }}.
 		}
 		assertNoDatabaseFile(t, bare)
 	})
+}
+
+func TestRunDryRun_CountBasedDecisionsNoReads(t *testing.T) {
+	t.Parallel()
+
+	open := func(v int) *int { return &v }
+	tracker := &dryRunFakeTracker{issues: []domain.Issue{
+		{ID: "1", Identifier: "X-1", Title: "T", State: "To Do", BlockersUnresolved: true, OpenBlockerCount: open(0), TotalBlockerCount: open(2)},
+		{ID: "2", Identifier: "X-2", Title: "T", State: "To Do", BlockersUnresolved: true, OpenBlockerCount: open(2), TotalBlockerCount: open(2)},
+	}}
+	resolver := &dryRunFakeResolver{}
+
+	var stderr bytes.Buffer
+	logger := discardStdoutLogger(&stderr)
+	code := runDryRun(context.Background(), dryRunTestConfig(10), logger, tracker, resolver, nil)
+	if code != 0 {
+		t.Fatalf("runDryRun = %d, want 0", code)
+	}
+	got := stderr.String()
+	if !strings.Contains(got, "issue_id=1") || !strings.Contains(got, "would_dispatch=true") {
+		t.Errorf("dry-run missing dispatch for the open-zero candidate:\n%s", got)
+	}
+	if !strings.Contains(got, "skip_reason=blocked_by") {
+		t.Errorf("dry-run missing blocked_by for the open-positive candidate:\n%s", got)
+	}
+	if len(resolver.calls) != 0 {
+		t.Errorf("resolver calls = %v, want none for known counts", resolver.calls)
+	}
 }

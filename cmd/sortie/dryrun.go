@@ -18,10 +18,9 @@ import (
 // defers closing the tracker adapter.
 //
 // resolver may be nil, in which case no candidate's blockers are
-// resolved. A single dry-run cycle spends at most
-// orchestrator's per-pass blocker-read budget, evaluated against one
-// [orchestrator.TickResolution] constructed at offset zero for the
-// whole cycle.
+// resolved. A single dry-run cycle evaluates against one fresh
+// [orchestrator.TickResolution] for the whole cycle, so known
+// open-blocker counts decide with no blocker reads.
 func runDryRun(ctx context.Context, cfg config.ServiceConfig, logger *slog.Logger, trackerAdapter domain.TrackerAdapter, resolver orchestrator.BlockerResolver, scope *orchestrator.IssueScope) int {
 	wc := orchestrator.ParseWorkerConfig(cfg.ExtensionSection("worker"), cfg.ExtensionEnvRefPaths("worker"))
 	hostPool := orchestrator.NewHostPool(wc.SSHHosts, wc.MaxPerHost)

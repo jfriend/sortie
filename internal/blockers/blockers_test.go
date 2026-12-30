@@ -338,3 +338,39 @@ func TestResolver_ResolveDoesNotMutateArgument(t *testing.T) {
 		t.Error("Resolve mutated the caller's issue value in place")
 	}
 }
+
+type countFakeAdapter struct {
+	fakeBlockerReaderAdapter
+}
+
+func (countFakeAdapter) UsesBlockerCounts() bool { return true }
+
+func TestResolver_OpenBlockerCount(t *testing.T) {
+	t.Parallel()
+
+	open := 3
+	issue := unresolvedIssue()
+	issue.OpenBlockerCount = &open
+
+	r := NewResolver(&countFakeAdapter{}, registry.BlockersPerIssue, nil)
+	count, known, applies := r.OpenBlockerCount(issue)
+	if !applies || !known || count != 3 {
+		t.Errorf("count adapter: OpenBlockerCount = %d, %t, %t, want 3, true, true", count, known, applies)
+	}
+
+	r2 := NewResolver(&fakeBlockerReaderAdapter{}, registry.BlockersPerIssue, nil)
+	if _, _, applies := r2.OpenBlockerCount(issue); applies {
+		t.Error("non-count adapter: applies = true, want false")
+	}
+
+	r3 := NewResolver(&countFakeAdapter{}, registry.BlockersPerIssue, nil)
+	unknownIssue := unresolvedIssue()
+	if count, known, applies := r3.OpenBlockerCount(unknownIssue); !applies || known || count != 0 {
+		t.Errorf("count adapter unknown count: = %d, %t, %t, want 0, false, true", count, known, applies)
+	}
+
+	var nilResolver *Resolver
+	if _, _, applies := nilResolver.OpenBlockerCount(issue); applies {
+		t.Error("nil resolver: applies = true, want false")
+	}
+}

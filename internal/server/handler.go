@@ -275,16 +275,17 @@ type holdSlotResponse struct {
 // client MUST tolerate a Reason it does not know and show the served texts.
 // Used by GET /api/v1/state and GET /api/v1/{identifier}.
 type holdResponse struct {
-	Reason      string                `json:"reason"`
-	HeldSince   time.Time             `json:"held_since"`
-	Blockers    []holdBlockerResponse `json:"blockers"`
-	Slot        *holdSlotResponse     `json:"slot"`
-	ResetsAt    *time.Time            `json:"resets_at"`
-	AgentKind   string                `json:"agent_kind,omitempty"`
-	ModelOnly   bool                  `json:"model_only,omitempty"`
-	Model       string                `json:"model,omitempty"`
-	ReasonText  string                `json:"reason_text"`
-	ReleaseText string                `json:"release_text"`
+	Reason       string                `json:"reason"`
+	HeldSince    time.Time             `json:"held_since"`
+	Blockers     []holdBlockerResponse `json:"blockers"`
+	BlockerCount *int                  `json:"blocker_count,omitempty"`
+	Slot         *holdSlotResponse     `json:"slot"`
+	ResetsAt     *time.Time            `json:"resets_at"`
+	AgentKind    string                `json:"agent_kind,omitempty"`
+	ModelOnly    bool                  `json:"model_only,omitempty"`
+	Model        string                `json:"model,omitempty"`
+	ReasonText   string                `json:"reason_text"`
+	ReleaseText  string                `json:"release_text"`
 }
 
 // agentUsageWindowsResponse is the JSON wire format for one agent kind's
@@ -873,6 +874,10 @@ func toHoldResponse(h *orchestrator.SnapshotHold, words sentence.Context) *holdR
 		AgentKind: h.AgentKind,
 		ModelOnly: h.ModelOnly,
 		Model:     h.Model,
+	}
+	if h.BlockerCount != nil {
+		count := *h.BlockerCount
+		resp.BlockerCount = &count
 	}
 	if h.Blockers != nil {
 		resp.Blockers = make([]holdBlockerResponse, 0, len(h.Blockers))

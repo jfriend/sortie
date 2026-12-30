@@ -37,17 +37,19 @@ type SlotHold struct {
 // [SkipWIPLimit] only, ResetsAt for the spend reasons and [SkipUsageLimit]
 // only, and AgentKind, ModelOnly, and Model for [SkipUsageLimit] only.
 type HeldEntry struct {
-	Identifier string
-	DisplayID  string
-	Identity   IssueIdentity // unmasked
-	Since      time.Time     // UTC; the first pass that held the issue without a break
-	Reason     SkipReason
-	Blockers   []domain.BlockerRef
-	Slot       *SlotHold
-	ResetsAt   time.Time
-	AgentKind  string
-	ModelOnly  bool
-	Model      string
+	Identifier        string
+	DisplayID         string
+	Identity          IssueIdentity // unmasked
+	Since             time.Time     // UTC; the first pass that held the issue without a break
+	Reason            SkipReason
+	Blockers          []domain.BlockerRef
+	BlockerCount      *int
+	TotalBlockerCount *int
+	Slot              *SlotHold
+	ResetsAt          time.Time
+	AgentKind         string
+	ModelOnly         bool
+	Model             string
 }
 
 // heldPass collects the holds of one dispatch pass. Like [TickResolution] it
@@ -115,6 +117,10 @@ func (p *heldPass) holdDecision(decision CandidateDecision, terminalSet map[stri
 	switch {
 	case decision.Reason == SkipIneligible || decision.Reason == SkipNone:
 		return
+	case decision.Reason == SkipBlockedBy && decision.BlockerCount != nil:
+		entry.BlockerCount = cloneCount(decision.BlockerCount)
+		entry.TotalBlockerCount = cloneCount(decision.TotalBlockerCount)
+		entry.Blockers = []domain.BlockerRef{}
 	case decision.Reason == SkipBlockedBy:
 		entry.Blockers = nonTerminalBlockers(decision.Issue.BlockedBy, terminalSet)
 	case isSpendCeilingReason(decision.Reason) && p.spend != nil:
@@ -218,12 +224,14 @@ func snapshotHeld(state *State) []SnapshotHeldEntry {
 // [SkipWIPLimit].
 func snapshotHold(e *HeldEntry) SnapshotHold {
 	hold := SnapshotHold{
-		Reason:    e.Reason,
-		Since:     e.Since,
-		ResetsAt:  e.ResetsAt,
-		AgentKind: e.AgentKind,
-		ModelOnly: e.ModelOnly,
-		Model:     e.Model,
+		Reason:            e.Reason,
+		Since:             e.Since,
+		ResetsAt:          e.ResetsAt,
+		AgentKind:         e.AgentKind,
+		ModelOnly:         e.ModelOnly,
+		Model:             e.Model,
+		BlockerCount:      cloneCount(e.BlockerCount),
+		totalBlockerCount: cloneCount(e.TotalBlockerCount),
 	}
 	if e.Reason == SkipBlockedBy {
 		hold.Blockers = make([]SnapshotBlocker, 0, len(e.Blockers))

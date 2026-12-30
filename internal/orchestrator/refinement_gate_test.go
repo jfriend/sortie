@@ -1272,3 +1272,60 @@ func TestTargetBranchHoldLoggedOncePerChange(t *testing.T) {
 		t.Fatalf("hold log lines after the declaration changed = %d, want 2\nlogs:\n%s", n, logs.String())
 	}
 }
+
+func TestPlanRefinement_DispatchBlockerRead(t *testing.T) {
+	t.Parallel()
+
+	countIssue := func(env *gateEnv) domain.Issue {
+		issue := *env.issue
+		issue.BlockersUnresolved = true
+		open, total := 0, 2
+		issue.OpenBlockerCount = &open
+		issue.TotalBlockerCount = &total
+		return issue
+	}
+
+	t.Run("session failure writes no started record and surfaces the error", func(t *testing.T) {
+		t.Parallel()
+
+		env := newGateEnv(t, armedGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
+		readErr := &domain.TrackerError{Kind: domain.ErrTrackerNotFound, Status: 404}
+		env.o.blockerResolver = countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = true
+			return issue, readErr
+		})
+		cfg := env.o.workflowManager.Config()
+		plan := env.o.planRefinement(context.Background(), countIssue(env), DispatchResolution{RuleName: "dsh", AgentKind: "mock"}, cfg, env.o.logger)
+		if plan.Action != refineHold {
+			t.Fatalf("plan action = %v, want refineHold", plan.Action)
+		}
+		if plan.BlockerReadErr == nil {
+			t.Fatal("plan.BlockerReadErr = nil, want the read failure")
+		}
+		if rec, found := env.record(); found && rec.Status == storage.RefinementStarted {
+			t.Errorf("record status = %q, want no started record after a failed dispatch read", rec.Status)
+		}
+	})
+
+	t.Run("session success carries the resolved issue on the plan", func(t *testing.T) {
+		t.Parallel()
+
+		env := newGateEnv(t, armedGate(), &scriptScorer{verdicts: []readiness.Verdict{readiness.VerdictNotReady}})
+		env.o.blockerResolver = countResolver(func(_ context.Context, issue domain.Issue) (domain.Issue, error) {
+			issue.BlockersUnresolved = false
+			issue.BlockedBy = []domain.BlockerRef{{ID: "b", Identifier: "b", State: "Done"}}
+			return issue, nil
+		})
+		cfg := env.o.workflowManager.Config()
+		plan := env.o.planRefinement(context.Background(), countIssue(env), DispatchResolution{RuleName: "dsh", AgentKind: "mock"}, cfg, env.o.logger)
+		if plan.Action != refineSession {
+			t.Fatalf("plan action = %v, want refineSession (BlockerReadErr=%v)", plan.Action, plan.BlockerReadErr)
+		}
+		if len(plan.Issue.BlockedBy) != 1 {
+			t.Errorf("plan.Issue.BlockedBy = %+v, want the resolved list", plan.Issue.BlockedBy)
+		}
+		if rec, found := env.record(); !found || rec.Status != storage.RefinementStarted {
+			t.Errorf("record = %+v found=%t, want a started record after a successful read", rec, found)
+		}
+	})
+}

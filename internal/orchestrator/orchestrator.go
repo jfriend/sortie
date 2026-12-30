@@ -1480,7 +1480,18 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 
 	// Break only on exhausted global capacity; skip individual issues whose
 	// per-state limit is full so other states can still dispatch.
-	pass := &TickResolution{offset: o.state.BlockerReadOffset}
+	pass := &TickResolution{resumeID: o.state.BlockerReadResumeID}
+	if pass.resumeID != "" {
+		pass.needyIDs = make(map[string]struct{})
+		for _, candidate := range input {
+			if passesEligibilityGates(candidate, o.state, activeSet, terminalSet) && blockerNeedsRead(o.blockerResolver, candidate) {
+				pass.needyIDs[candidate.ID] = struct{}{}
+			}
+		}
+		if _, present := pass.needyIDs[pass.resumeID]; !present {
+			pass.resumeID = ""
+		}
+	}
 	passStart := time.Now().UTC()
 	usageGrace := time.Duration(cfg.Polling.IntervalMS) * time.Millisecond
 	var usageHold func(domain.Issue) *HeldEntry
@@ -1716,6 +1727,30 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		// recognized here, before the claim makes the issue Sortie's own.
 		endOutsideHandoff(ctx, o.state, o.store, o.trackerAdapter, issue.ID, issue.State, cfg.Tracker.HandoffState, cfg.Tracker.TerminalStates, o.logger)
 		plan := o.planRefinement(dispatchCtx, issue, resolution, cfg, issueLog)
+		if plan.BlockerReadErr != nil {
+			pool.ReleaseHost(issue.ID)
+			failedIssue := plan.Issue
+			if failedIssue.ID == "" {
+				failedIssue = issue
+			}
+			o.holdDispatchBlockerFailure(held, pass, terminalSet, failedIssue, plan.BlockerReadErr)
+			blockersUnresolvedHeld++
+			readFailures++
+			o.once.declined(failedIssue, SkipBlockersUnresolved)
+			continue
+		}
+		if plan.Action == refineLane || plan.Action == refineNone {
+			resolvedIssue, readErr := o.resolveIssueBlockersForDispatch(ctx, issue)
+			if readErr != nil {
+				pool.ReleaseHost(issue.ID)
+				o.holdDispatchBlockerFailure(held, pass, terminalSet, resolvedIssue, readErr)
+				blockersUnresolvedHeld++
+				readFailures++
+				o.once.declined(resolvedIssue, SkipBlockersUnresolved)
+				continue
+			}
+			issue = resolvedIssue
+		}
 		switch plan.Action {
 		case refineHold:
 			pool.ReleaseHost(issue.ID)
@@ -1739,6 +1774,9 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 		default:
 			dispatchCtx = plan.wrap(dispatchCtx)
 			if plan.Action == refineSession {
+				if plan.Issue.ID != "" {
+					issue = plan.Issue
+				}
 				resolution.AgentKind = plan.AgentKind
 				resolution.TemplateID = plan.TemplateID
 				adapter = plan.Adapter
@@ -1825,14 +1863,14 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	}
 	o.once.endPoll(false)
 
-	o.state.BlockerReadOffset = nextBlockerReadOffset(pass)
+	o.state.BlockerReadResumeID = nextBlockerResumeID(pass)
 	o.state.Held = held.entries()
 
 	switch {
-	case pass.halted:
-		o.logger.Error("blocker reads halted for this tick",
-			slog.String("error_kind", blockerErrorKind(pass.haltErr)),
-			slog.Int("http_status", blockerErrorStatus(pass.haltErr)),
+	case pass.stopped:
+		o.logger.Error("blocker reads stopped for this tick",
+			slog.String("error_kind", blockerErrorKind(pass.stopErr)),
+			slog.Int("http_status", blockerErrorStatus(pass.stopErr)),
 			slog.String("operation", "fetch_blockers"),
 			slog.Int("held_unread", pass.heldUnread),
 		)
@@ -1881,19 +1919,25 @@ func (o *Orchestrator) recordCandidateHold(decision CandidateDecision, pass *Tic
 
 	switch decision.Reason {
 	case SkipBlockedBy:
-		blocker := firstNonTerminalBlocker(issue.BlockedBy, terminalSet)
-		log.Debug("candidate held by blocker",
-			slog.String("blocker_identifier", blocker.Identifier),
-			slog.String("blocker_state", blocker.State),
-		)
+		if decision.BlockerCount != nil {
+			log.Debug("candidate held by blocker",
+				slog.Int("blocker_count", *decision.BlockerCount),
+			)
+		} else {
+			blocker := firstNonTerminalBlocker(issue.BlockedBy, terminalSet)
+			log.Debug("candidate held by blocker",
+				slog.String("blocker_identifier", blocker.Identifier),
+				slog.String("blocker_state", blocker.State),
+			)
+		}
 	case SkipBlockersUnresolved:
 		if decision.Err != nil {
 			log.Warn("candidate blockers unresolved, holding issue",
 				slog.Any("error", decision.Err),
 			)
 		} else {
-			log.Debug("candidate blockers not read this tick, pass halted",
-				slog.String("error_kind", blockerErrorKind(pass.haltErr)),
+			log.Debug("candidate blockers not read this tick, reads stopped",
+				slog.String("error_kind", blockerErrorKind(pass.stopErr)),
 			)
 		}
 	case SkipBlockersNotRead:
@@ -1905,6 +1949,41 @@ func (o *Orchestrator) recordCandidateHold(decision CandidateDecision, pass *Tic
 	}
 
 	o.metrics.IncCandidateHolds(string(decision.Reason))
+}
+
+// resolveIssueBlockersForDispatch reads a count-based candidate's
+// blocker list once for prompt rendering when the list is not
+// already resolved and the total count is above zero or unknown. A
+// known total of zero renders the empty list with no read.
+func (o *Orchestrator) resolveIssueBlockersForDispatch(ctx context.Context, issue domain.Issue) (domain.Issue, error) {
+	if o.blockerResolver == nil {
+		return issue, nil
+	}
+	if _, _, applies := o.blockerResolver.OpenBlockerCount(issue); !applies {
+		return issue, nil
+	}
+	if !issue.BlockersUnresolved {
+		return issue, nil
+	}
+	if issue.TotalBlockerCount != nil && *issue.TotalBlockerCount == 0 {
+		return issue, nil
+	}
+	resolved, err := o.blockerResolver.Resolve(ctx, issue)
+	if err != nil {
+		return resolved, err
+	}
+	if resolved.BlockersUnresolved {
+		return resolved, domain.ErrNoBlockerReader
+	}
+	return resolved, nil
+}
+
+// holdDispatchBlockerFailure records a dispatch-time blocker read
+// failure as a blockers_unresolved hold through the declined path.
+func (o *Orchestrator) holdDispatchBlockerFailure(held *heldPass, pass *TickResolution, terminalSet map[string]struct{}, issue domain.Issue, readErr error) {
+	decision := CandidateDecision{Reason: SkipBlockersUnresolved, Issue: issue, Err: readErr}
+	held.holdDecision(decision, terminalSet)
+	o.recordCandidateHold(decision, pass, terminalSet)
 }
 
 // makeWorkerFn returns a [WorkerFunc] closure running [RunWorkerAttempt]

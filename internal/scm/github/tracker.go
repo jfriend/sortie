@@ -52,6 +52,7 @@ var (
 	_ domain.CommentAuthorAccessReader = (*GitHubAdapter)(nil)
 	_ domain.ProjectLinker             = (*GitHubAdapter)(nil)
 	_ domain.BlockerReader             = (*GitHubAdapter)(nil)
+	_ domain.BlockerCountSource        = (*GitHubAdapter)(nil)
 	_ domain.QueryFilterUpdater        = (*GitHubAdapter)(nil)
 )
 
@@ -192,6 +193,10 @@ func (a *GitHubAdapter) currentQueryFilter() string {
 	}
 	return ""
 }
+
+// UsesBlockerCounts reports that candidate payloads carry the
+// open-blocker count the gate decides from.
+func (a *GitHubAdapter) UsesBlockerCounts() bool { return true }
 
 // ProjectURL returns the web address of the configured repository.
 func (a *GitHubAdapter) ProjectURL() string {

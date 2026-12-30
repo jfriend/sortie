@@ -275,12 +275,19 @@ func resolveTargetBranchPlan(gate config.ReadinessGate, issue domain.Issue) targ
 
 // refinePlan is the gate's decision for one issue that is about to dispatch.
 type refinePlan struct {
-	Action     refineAction
-	AgentKind  string
-	TemplateID string
-	Adapter    domain.AgentAdapter
-	Settings   AttemptSettings
-	Override   *dispatchOverride
+	Action refineAction
+	// Issue is the issue as the plan resolved it, blocker list
+	// included when a dispatch-time read ran. Empty for plans that
+	// did not resolve one.
+	Issue domain.Issue
+	// BlockerReadErr is the dispatch-time blocker read failure, when
+	// one stopped this dispatch before it started.
+	BlockerReadErr error
+	AgentKind      string
+	TemplateID     string
+	Adapter        domain.AgentAdapter
+	Settings       AttemptSettings
+	Override       *dispatchOverride
 	// Provider and BillingMode are the stage's configured telemetry
 	// labels, frozen onto the entry at dispatch.
 	Provider    string
@@ -600,6 +607,11 @@ func (o *Orchestrator) planStageDispatch(ctx context.Context, issue domain.Issue
 		templateID = specEvalTemplateID
 	}
 	readinessCtx := buildReadinessContext(report, rec, stage, resolvedTargetBranchOrConfigured(cfg, issue))
+	resolvedIssue, readErr := o.resolveIssueBlockersForDispatch(ctx, issue)
+	if readErr != nil {
+		return refinePlan{Action: refineHold, Issue: resolvedIssue, BlockerReadErr: readErr}
+	}
+	issue = resolvedIssue
 	rec.IssueID = issue.ID
 	rec.Status = storage.RefinementStarted
 	rec.CurrentStage = stage.Name
@@ -636,6 +648,7 @@ func (o *Orchestrator) planStageDispatch(ctx context.Context, issue domain.Issue
 	)
 	return refinePlan{
 		Action:      refineSession,
+		Issue:       issue,
 		AgentKind:   kind,
 		Provider:    provider,
 		BillingMode: billingMode,
