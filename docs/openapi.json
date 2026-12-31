@@ -1343,7 +1343,7 @@
           "State"
         ],
         "summary": "Issue detail",
-        "description": "Returns runtime and debug details of one issue and its run history. `{identifier}` is the issue identifier, such as `MT-649`, not the internal issue ID. An issue that is no longer active is answered from run history.",
+        "description": "Returns runtime and debug details of one issue and its run history. `{identifier}` is the issue identifier, such as `MT-649`, not the internal issue ID. An issue that is no longer active is answered from run history, and an issue the latest dispatch pass held is answered as held. For a held issue blocked by other issues, the response reads that one issue's blockers on request and serves them under `blocker_details`, cached for 60 seconds; no other route reads them.",
         "parameters": [
           {
             "in": "path",
@@ -1841,6 +1841,35 @@
           "clears_text",
           "action",
           "evidence"
+        ],
+        "type": "object"
+      },
+      "BlockerDetailsResponse": {
+        "properties": {
+          "blockers": {
+            "items": {
+              "$ref": "#/components/schemas/HoldBlockerResponse"
+            },
+            "type": "array"
+          },
+          "error_kind": {
+            "type": "string"
+          },
+          "fetched_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "loaded",
+              "not_applicable",
+              "unavailable"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
         ],
         "type": "object"
       },
@@ -3022,6 +3051,9 @@
           "agent_kind": {
             "type": "string"
           },
+          "blocker_count": {
+            "type": "integer"
+          },
           "blockers": {
             "anyOf": [
               {
@@ -3179,6 +3211,9 @@
               }
             ]
           },
+          "blocker_details": {
+            "$ref": "#/components/schemas/BlockerDetailsResponse"
+          },
           "budget_exhausted": {
             "anyOf": [
               {
@@ -3204,6 +3239,9 @@
                 "type": "null"
               }
             ]
+          },
+          "hold": {
+            "$ref": "#/components/schemas/HoldResponse"
           },
           "issue": {
             "$ref": "#/components/schemas/IssueResponse"

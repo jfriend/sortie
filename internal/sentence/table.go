@@ -386,6 +386,11 @@ var table = map[string]parts{
 		long:   "Blocked by {{series .Blockers}}. Sortie dispatches the issue once " + blockersTerminal + ".",
 		clears: "Released when " + blockersTerminal + ".",
 	},
+	"hold_blocked_by_count": {
+		short:  "Blocked by {{plural .BlockerCount \"open blocker\" \"open blockers\"}}",
+		long:   "Blocked by {{plural .BlockerCount \"open blocker\" \"open blockers\"}}. Sortie dispatches the issue once every blocker is closed.",
+		clears: "Released when every blocker is closed.",
+	},
 	"hold_blockers_unresolved": {
 		short:  "Blockers not read: a tracker request failed",
 		long:   "Sortie could not read the issue's blockers because a tracker request failed, and it dispatches no issue whose blockers it has not read. A later poll reads them again.",
@@ -393,7 +398,7 @@ var table = map[string]parts{
 	},
 	"hold_blockers_not_read": {
 		short:  "Blockers not read on this poll",
-		long:   "Each poll reads the blockers of a limited number of issues, taking them in turn, and this poll did not read the issue's. A later poll reads them.",
+		long:   "Sortie reads blockers for issue after issue on a poll, but a tracker rate limit stopped this poll before it read the issue's. A later poll reads them.",
 		clears: "Released when a later poll reads its blockers and finds none open.",
 	},
 	"hold_blockers_incomplete": {

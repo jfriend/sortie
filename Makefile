@@ -207,6 +207,10 @@ ui-fmt: ## Format the dashboard sources
 ui-fmt-check: ## Show dashboard formatting drift without rewriting any file
 	cd web && $(NPM) run fmt:check
 
+.PHONY: ui-test
+ui-test: ## Run the dashboard unit tests
+	cd web && $(NPM) test
+
 .PHONY: ui-build-check
 ui-build-check: ui-build ## Verify the committed dashboard output matches a fresh build
 	@entries=$$(git status --porcelain --untracked-files=all -- internal/server/ui/dist); \
@@ -217,7 +221,7 @@ ui-build-check: ui-build ## Verify the committed dashboard output matches a fres
 	fi
 
 .PHONY: ui-check
-ui-check: ui-lint ui-fmt-check ui-build-check ## Run the dashboard gates: lint, format check, output drift
+ui-check: ui-lint ui-fmt-check ui-test ui-build-check ## Run the dashboard gates: lint, format check, unit tests, output drift
 
 ##@ Qualify module
 

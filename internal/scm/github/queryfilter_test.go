@@ -7,7 +7,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+
+	"github.com/sortie-ai/sortie/internal/domain"
 )
 
 // recordedSearch captures one candidate fetch's route choice and, for
@@ -248,5 +251,76 @@ func TestSetQueryFilter_MultiPageMidFetchKeepsSnapshot(t *testing.T) {
 		if !strings.Contains(q, "label:bbb") || strings.Contains(q, "label:aaa") {
 			t.Errorf("next fetch page %d q = %q, want label:bbb only", i+1, q)
 		}
+	}
+}
+
+func TestFetchCandidates_CountsOnBothRoutesNoBlockerReads(t *testing.T) {
+	t.Parallel()
+
+	issuesPage := []byte(`[
+		{"id":1,"number":1,"title":"Issue 1","body":null,"state":"open","html_url":"https://github.com/owner/repo/issues/1","labels":[{"name":"backlog"}],"assignees":[],"issue_dependencies_summary":{"blocked_by":0,"total_blocked_by":2},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},
+		{"id":2,"number":2,"title":"Issue 2","body":null,"state":"open","html_url":"https://github.com/owner/repo/issues/2","labels":[{"name":"backlog"}],"assignees":[],"issue_dependencies_summary":{"blocked_by":3,"total_blocked_by":4},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},
+		{"id":3,"number":3,"title":"Issue 3","body":null,"state":"open","html_url":"https://github.com/owner/repo/issues/3","labels":[{"name":"backlog"}],"assignees":[],"issue_dependencies_summary":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}
+	]`)
+	searchPage := []byte(`{"total_count":3,"incomplete_results":false,"items":` + string(issuesPage) + `}`)
+
+	var blockerCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveLabelCatalog(w, r) {
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/dependencies/blocked_by") {
+			blockerCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		if r.URL.Path == "/search/issues" {
+			_, _ = w.Write(searchPage)
+			return
+		}
+		_, _ = w.Write(issuesPage)
+	}))
+	defer srv.Close()
+
+	check := func(step string, issues []domain.Issue) {
+		t.Helper()
+		if len(issues) != 3 {
+			t.Fatalf("%s: got %d candidates, want 3", step, len(issues))
+		}
+		byNumber := map[string]domain.Issue{}
+		for _, issue := range issues {
+			byNumber[issue.Identifier] = issue
+		}
+		if got := byNumber["1"]; got.OpenBlockerCount == nil || *got.OpenBlockerCount != 0 || got.TotalBlockerCount == nil || *got.TotalBlockerCount != 2 {
+			t.Errorf("%s: issue 1 counts = %v, %v, want 0, 2", step, got.OpenBlockerCount, got.TotalBlockerCount)
+		}
+		if got := byNumber["2"]; got.OpenBlockerCount == nil || *got.OpenBlockerCount != 3 || got.TotalBlockerCount == nil || *got.TotalBlockerCount != 4 {
+			t.Errorf("%s: issue 2 counts = %v, %v, want 3, 4", step, got.OpenBlockerCount, got.TotalBlockerCount)
+		}
+		if got := byNumber["3"]; got.OpenBlockerCount != nil || got.TotalBlockerCount != nil {
+			t.Errorf("%s: issue 3 counts = %v, %v, want both unknown", step, got.OpenBlockerCount, got.TotalBlockerCount)
+		}
+	}
+
+	a := mustAdapter(t, validConfig(srv.URL))
+	issues, err := a.FetchCandidateIssues(context.Background())
+	if err != nil {
+		t.Fatalf("issues route: %v", err)
+	}
+	check("issues route", issues)
+
+	cfg := validConfig(srv.URL)
+	cfg["query_filter"] = "label:backlog"
+	a2 := mustAdapter(t, cfg)
+	issues, err = a2.FetchCandidateIssues(context.Background())
+	if err != nil {
+		t.Fatalf("search route: %v", err)
+	}
+	check("search route", issues)
+
+	if got := blockerCalls.Load(); got != 0 {
+		t.Errorf("blocked_by requests during candidate fetch = %d, want 0", got)
 	}
 }

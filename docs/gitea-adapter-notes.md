@@ -26,6 +26,8 @@ Gitea serves no GraphQL. The REST surface is the whole contract, so anything the
 
 **Mergeability is one boolean.** There is no state string and no tri-state "still computing". The mapping is therefore lossy on purpose: a draft is blocked, a mergeable non-draft is clean, everything else is unknown. A merge conflict and an in-progress recheck are indistinguishable and both land on unknown, which the auto-merge state machine re-enqueues instead of treating as a hard conflict. Do not try to recover a richer signal from this field.
 
+**Blockers are decided by per-issue reads.** Gitea candidate payloads carry no dependency summary and no open-blocker count, so this adapter is never count-based: every needy candidate's blockers are read one issue at a time in the dispatch pass, with no per-pass budget and no pass halt. A failed read that is not a rate-limit response holds only that issue. A rate-limit response (HTTP 429, or HTTP 403 classified as an API error) stops further blocker reads for the rest of the tick; the issue whose read hit the limit is held as `blockers_unresolved`, later unread needy issues as `blockers_not_read`, and the next pass resumes its reads at the first unread candidate. Do not add a synthetic count field to candidate issues to look like the GitHub adapter: there is nothing on the wire to count. The diagnostics switch `tracker.log_blocker_details` has no effect here, because these reads already return names.
+
 ## Label traps
 
 These are the reason the label plumbing looks more elaborate than it should.

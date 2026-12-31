@@ -266,6 +266,15 @@ type BlockerReader interface {
 	FetchIssueBlockers(ctx context.Context, issueID string) ([]BlockerRef, error)
 }
 
+// BlockerCountSource is the optional capability a tracker adapter
+// implements when its candidate payloads carry a trustworthy count
+// of open blockers, so the gate can decide from the count alone.
+type BlockerCountSource interface {
+	// UsesBlockerCounts reports whether the adapter's candidate
+	// payloads carry open-blocker counts.
+	UsesBlockerCounts() bool
+}
+
 // ErrNoBlockerReader reports that an adapter declared the per-issue
 // blocker source and does not implement [BlockerReader]. Callers
 // treat it as a condition the next attempt will not fix.

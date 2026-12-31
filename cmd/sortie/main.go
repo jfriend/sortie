@@ -1090,7 +1090,12 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 			stages:       func() runstats.Stages { return dispatchStages(br.mgr.Config().Dispatch) },
 			running:      func() []runstats.RunningSession { return runningSessions(o.RunningTurns()) },
 		}
+		var blockersFn server.BlockersFunc
+		if reader, ok := br.trackerAdapter.(domain.BlockerReader); ok {
+			blockersFn = reader.FetchIssueBlockers
+		}
 		srv = server.New(server.Params{
+			BlockersFn:      blockersFn,
 			SnapshotFn:      o.SnapshotFunc(),
 			RefreshFn:       o.RefreshFunc(),
 			RetryNowFn:      o.RetryNowFunc(),

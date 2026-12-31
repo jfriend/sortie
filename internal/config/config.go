@@ -203,20 +203,21 @@ func (c *ServiceConfig) SetExtensionSection(name string, section map[string]any)
 
 // TrackerConfig holds issue tracker connection and query settings.
 type TrackerConfig struct {
-	Kind            string
-	Endpoint        string
-	APIKey          string
-	Project         string
-	ActiveStates    []string
-	TerminalStates  []string
-	QueryFilter     string
-	IssueTypes      []string
-	HandoffState    string
-	HandoffEvidence HandoffEvidencePolicy
-	NoChangeState   string
-	InProgressState string
-	APIVersion      string
-	Comments        TrackerCommentsConfig
+	Kind              string
+	Endpoint          string
+	APIKey            string
+	Project           string
+	ActiveStates      []string
+	TerminalStates    []string
+	QueryFilter       string
+	LogBlockerDetails bool
+	IssueTypes        []string
+	HandoffState      string
+	HandoffEvidence   HandoffEvidencePolicy
+	NoChangeState     string
+	InProgressState   string
+	APIVersion        string
+	Comments          TrackerCommentsConfig
 }
 
 // HandoffEvidencePolicy controls whether the orchestrator requires
@@ -1222,19 +1223,29 @@ func buildTrackerConfig(m map[string]any, envKeys map[string]bool) (TrackerConfi
 		return TrackerConfig{}, &ConfigError{Field: "tracker.kind", Message: fault.Reason()}
 	}
 
+	logBlockerDetails := false
+	if v, ok := m["log_blocker_details"]; ok && v != nil {
+		b, isBool := v.(bool)
+		if !isBool {
+			return TrackerConfig{}, &ConfigError{Field: "tracker.log_blocker_details", Message: fmt.Sprintf("expected bool, got %T", v)}
+		}
+		logBlockerDetails = b
+	}
+
 	return TrackerConfig{
-		Kind:            kind,
-		Endpoint:        endpoint,
-		APIKey:          apiKey,
-		Project:         project,
-		ActiveStates:    extractStringSlice(mapVal(m, "active_states")),
-		TerminalStates:  extractStringSlice(mapVal(m, "terminal_states")),
-		QueryFilter:     queryFilter,
-		IssueTypes:      extractStringSlice(mapVal(m, "issue_types")),
-		HandoffState:    handoffState,
-		NoChangeState:   noChangeState,
-		InProgressState: inProgressState,
-		APIVersion:      apiVersion,
+		Kind:              kind,
+		Endpoint:          endpoint,
+		APIKey:            apiKey,
+		Project:           project,
+		ActiveStates:      extractStringSlice(mapVal(m, "active_states")),
+		TerminalStates:    extractStringSlice(mapVal(m, "terminal_states")),
+		QueryFilter:       queryFilter,
+		LogBlockerDetails: logBlockerDetails,
+		IssueTypes:        extractStringSlice(mapVal(m, "issue_types")),
+		HandoffState:      handoffState,
+		NoChangeState:     noChangeState,
+		InProgressState:   inProgressState,
+		APIVersion:        apiVersion,
 		Comments: TrackerCommentsConfig{
 			OnDispatch:   coerceBool(commentsMap, "on_dispatch"),
 			OnCompletion: coerceBool(commentsMap, "on_completion"),

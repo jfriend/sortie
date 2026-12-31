@@ -81,6 +81,17 @@ type Issue struct {
 	// BlockedBy is authoritative.
 	BlockersUnresolved bool
 
+	// OpenBlockerCount is the number of open blockers the producer
+	// counted without reading the blocker list, or nil when the
+	// count is unknown. It is internal: templates and the MCP tools
+	// never see it.
+	OpenBlockerCount *int
+
+	// TotalBlockerCount is the number of blockers of every kind the
+	// producer counted, or nil when unknown. Internal, like
+	// OpenBlockerCount.
+	TotalBlockerCount *int
+
 	// CreatedAt is an ISO-8601 timestamp. Empty string when absent.
 	CreatedAt string
 

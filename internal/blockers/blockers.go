@@ -15,10 +15,11 @@ import (
 // blocker source its tracker adapter declared. It is safe for
 // concurrent use and holds no per-tick state.
 type Resolver struct {
-	adapter domain.TrackerAdapter
-	source  registry.BlockerSource
-	reader  domain.BlockerReader
-	logger  *slog.Logger
+	adapter    domain.TrackerAdapter
+	source     registry.BlockerSource
+	reader     domain.BlockerReader
+	countBased bool
+	logger     *slog.Logger
 }
 
 // NewResolver returns a Resolver for one tracker adapter and the
@@ -31,12 +32,31 @@ func NewResolver(adapter domain.TrackerAdapter, source registry.BlockerSource, l
 
 	reader, _ := adapter.(domain.BlockerReader)
 
-	return &Resolver{
-		adapter: adapter,
-		source:  source,
-		reader:  reader,
-		logger:  logger,
+	countBased := false
+	if counter, ok := adapter.(domain.BlockerCountSource); ok && counter.UsesBlockerCounts() {
+		countBased = true
 	}
+
+	return &Resolver{
+		adapter:    adapter,
+		source:     source,
+		reader:     reader,
+		countBased: countBased,
+		logger:     logger,
+	}
+}
+
+// OpenBlockerCount reports the open-blocker count issue carries when
+// this resolver's adapter is count-based. applies is false for every
+// other adapter, and known is false when the count is unknown.
+func (r *Resolver) OpenBlockerCount(issue domain.Issue) (count int, known bool, applies bool) {
+	if r == nil || !r.countBased {
+		return 0, false, false
+	}
+	if issue.OpenBlockerCount == nil {
+		return 0, false, true
+	}
+	return *issue.OpenBlockerCount, true, true
 }
 
 // NeedsRead reports whether Resolve would issue a tracker request for

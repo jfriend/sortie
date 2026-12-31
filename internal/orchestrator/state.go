@@ -1641,10 +1641,10 @@ type State struct {
 	// reset when the sweep fires. Runtime-only.
 	SweepTickCounter int
 
-	// BlockerReadOffset is the position, among a tick's needy candidates, at
-	// which the per-pass blocker-read budget resumes. Mutated once per tick
-	// by the event loop. Runtime-only.
-	BlockerReadOffset int
+	// BlockerReadResumeID is the issue ID the next pass starts its
+	// per-issue blocker reads at after a rate-limit stop. Empty means
+	// none. Runtime-only.
+	BlockerReadResumeID string
 
 	// Held maps the ID of each candidate the latest dispatch pass held back
 	// to its hold. Replaced wholesale by a pass that ran the dispatch loop
@@ -1845,6 +1845,15 @@ type SnapshotHold struct {
 	AgentKind string            `json:"agent_kind,omitempty"`
 	ModelOnly bool              `json:"model_only,omitempty"`
 	Model     string            `json:"model,omitempty"`
+
+	// BlockerCount is the open-blocker count of a count-decided
+	// blocked_by hold, nil when unknown.
+	BlockerCount *int `json:"blocker_count,omitempty"`
+
+	// TotalBlockerCount is the total-blocker count of the same hold. It is
+	// never serialised: later layers read it to key work by the counts a
+	// hold was decided from, while the wire serves only BlockerCount.
+	TotalBlockerCount *int `json:"-"`
 }
 
 // SnapshotHeldEntry is a read-only view of one held candidate. IssueTitle,

@@ -14,10 +14,6 @@ import (
 	"github.com/sortie-ai/sortie/internal/storage"
 )
 
-// maxBlockerReadsPerPass bounds how many per-issue blocker reads one
-// dispatch pass may issue.
-const maxBlockerReadsPerPass = 4
-
 // SortForDispatch returns a new slice of issues sorted in dispatch priority
 // order: priority ascending (nil sorts last), created_at oldest first (empty
 // sorts last), identifier lexicographic tiebreaker. The input slice is not
@@ -138,12 +134,29 @@ func ShouldDispatch(issue domain.Issue, state *State, activeStates, terminalStat
 		return false
 	}
 
-	// Any non-terminal blocker blocks dispatch.
-	if isBlockedByNonTerminalSet(issue, terminalSet) {
+	if blocked, decided := countBlocked(issue); decided {
+		if blocked {
+			return false
+		}
+	} else if isBlockedByNonTerminalSet(issue, terminalSet) {
 		return false
 	}
 
 	return true
+}
+
+// countBlocked applies the open-blocker count rule when the issue
+// carries one: a known count decides (0 is dispatchable, above 0 is
+// blocked), and a known total of zero with an unknown open count is
+// dispatchable. decided is false when neither applies.
+func countBlocked(issue domain.Issue) (blocked, decided bool) {
+	if issue.OpenBlockerCount != nil {
+		return *issue.OpenBlockerCount > 0, true
+	}
+	if issue.TotalBlockerCount != nil && *issue.TotalBlockerCount == 0 {
+		return false, true
+	}
+	return false, false
 }
 
 // ShouldDispatchWithSets is the pre-built-set variant of [ShouldDispatch].
@@ -197,8 +210,11 @@ func ShouldDispatchWithSets(issue domain.Issue, state *State, activeSet, termina
 		return false
 	}
 
-	// Any non-terminal blocker blocks dispatch.
-	if isBlockedByNonTerminalSet(issue, terminalSet) {
+	if blocked, decided := countBlocked(issue); decided {
+		if blocked {
+			return false
+		}
+	} else if isBlockedByNonTerminalSet(issue, terminalSet) {
 		return false
 	}
 
@@ -237,19 +253,15 @@ func isBlockedByNonTerminalSet(issue domain.Issue, terminalSet map[string]struct
 	return false
 }
 
-// nextBlockerReadOffset returns the offset the next pass starts from:
-// advanced by the reads this pass spent when the budget denied a needy
-// candidate its read, and reset to zero otherwise. Only a denial leaves
-// a backlog for the window to step to, so a pass that spends its whole
-// budget with nobody left to deny resets, as does one that walked the
-// whole candidate list, broke on capacity, or halted. Resetting is what
-// keeps the window from creeping against a needy sequence that shifts
-// as the fleet fills and drains.
-func nextBlockerReadOffset(pass *TickResolution) int {
-	if pass.budgetExhausted {
-		return pass.offset + pass.reads
+// nextBlockerResumeID returns the resume issue ID the next pass
+// starts its reads from: the first unread needy candidate a stopped
+// pass recorded, or empty when the pass did not stop or the stopped
+// candidate was the last needy one.
+func nextBlockerResumeID(pass *TickResolution) string {
+	if pass == nil || !pass.stopped {
+		return ""
 	}
-	return 0
+	return pass.firstUnreadID
 }
 
 // stateSet builds a set of lowercase state names for O(1) membership testing.
@@ -262,12 +274,10 @@ func stateSet(states []string) map[string]struct{} {
 }
 
 // BlockerResolver is the orchestrator's view of the blocker resolver.
-// NeedsRead lets the caller price a candidate before spending its
-// read budget on one, without the caller learning which blocker
-// source the adapter declared.
 type BlockerResolver interface {
 	NeedsRead(issue domain.Issue) bool
 	Resolve(ctx context.Context, issue domain.Issue) (domain.Issue, error)
+	OpenBlockerCount(issue domain.Issue) (count int, known bool, applies bool)
 }
 
 // SkipReason names why a candidate was not dispatched.
@@ -321,31 +331,33 @@ type CandidateDecision struct {
 	Reason   SkipReason
 	Issue    domain.Issue // the issue as resolved; dispatch uses this value
 	Err      error        // resolution failure, for the caller's log record only
+
+	// BlockerCount and TotalBlockerCount carry the counts of a
+	// count-decided blocked_by hold; nil for every other decision.
+	BlockerCount      *int
+	TotalBlockerCount *int
 }
 
 // TickResolution carries the blocker-resolution state one dispatch
-// pass owns: whether a failure has already halted reads for this
-// pass, the failure that halted them, how many candidates needing a
-// read this pass has visited so far, how many reads it has spent,
-// where in that needy order it began reading, and how many
-// candidates it held without one. Its zero value is ready to use. It
-// is not safe for concurrent use and MUST NOT be shared between
-// passes; one dispatch loop constructs one and discards it when the
-// loop ends.
+// pass owns: whether a rate-limit response has stopped further reads
+// for this pass, the first needy candidate past the stop, and the
+// resume issue ID this pass started its reads from. Its zero value
+// is ready to use. It is not safe for concurrent use and MUST NOT be
+// shared between passes; one dispatch loop constructs one and
+// discards it when the loop ends.
 type TickResolution struct {
-	halted     bool
-	haltErr    error
-	needy      int
-	reads      int
-	offset     int
-	heldUnread int
+	stopped       bool
+	stopErr       error
+	resumeID      string
+	resumeSeen    bool
+	firstUnreadID string
+	heldUnread    int
+	reads         int
 
-	// budgetExhausted records that a needy candidate went unread
-	// because the budget was already spent, which is what makes a
-	// backlog exist for the next pass to step to. Spending the whole
-	// budget on the last needy candidates denies nobody, so it does
-	// not set this.
-	budgetExhausted bool
+	// needyIDs, when set by the dispatch loop, lists the pass's
+	// needy candidates so a resume ID that is not among them is
+	// ignored rather than skipping every read in the pass.
+	needyIDs map[string]struct{}
 }
 
 // passesEligibilityGates applies the seven non-blocker checks
@@ -387,31 +399,16 @@ func passesEligibilityGates(issue domain.Issue, state *State, activeSet, termina
 	return true
 }
 
-// classifyBlockerFailureClass reports whether a blocker-read failure
-// is deployment class, meaning the next tick's read of the same
-// candidate will not fix it, or transient class otherwise. The
-// classification reads the error alone: an adapter kind or a
-// forge-specific value is never inspected.
-func classifyBlockerFailureClass(err error) bool {
-	if errors.Is(err, domain.ErrNoBlockerReader) {
-		return true
-	}
-
+// isRateLimitStop reports whether a blocker-read failure is a
+// rate-limit response: status 429, or status 403 classified as an
+// API error. An authorization 403 is not a stop.
+func isRateLimitStop(err error) bool {
 	trackerErr, ok := errors.AsType[*domain.TrackerError](err)
 	if !ok {
 		return false
 	}
-
-	if !trackerErr.Kind.RetryClassification().Retryable {
-		return true
-	}
-
-	switch trackerErr.Status {
-	case 403, 405, 410, 423, 429:
-		return true
-	default:
-		return false
-	}
+	return trackerErr.Status == 429 ||
+		(trackerErr.Status == 403 && trackerErr.Kind == domain.ErrTrackerAPI)
 }
 
 // blockerErrorKind reports the domain error kind of a blocker-read
@@ -458,11 +455,74 @@ func firstNonTerminalBlocker(blockers []domain.BlockerRef, terminalSet map[strin
 	return domain.BlockerRef{}
 }
 
+// readSkippedReason reports whether the pass may not read this
+// needy candidate: it is before the resume candidate, or a
+// rate-limit stop has already ended reads for the pass. A stop
+// records the first unread needy candidate it reaches.
+func (p *TickResolution) readSkipped(issue domain.Issue) bool {
+	if p == nil {
+		return false
+	}
+	if p.resumeID != "" && !p.resumeSeen {
+		if issue.ID == p.resumeID {
+			p.resumeSeen = true
+		} else if p.needyIDs == nil {
+			// Without the pass's needy set the resume candidate
+			// cannot be located; ignore the resume ID rather than
+			// skipping every read in the pass.
+			p.resumeSeen = true
+		} else if _, present := p.needyIDs[p.resumeID]; !present {
+			p.resumeSeen = true
+		}
+		if !p.resumeSeen {
+			p.heldUnread++
+			return true
+		}
+	}
+	if p.stopped {
+		if p.firstUnreadID == "" {
+			p.firstUnreadID = issue.ID
+		}
+		p.heldUnread++
+		return true
+	}
+	return false
+}
+
+// blockerNeedsRead reports whether the gate would read this
+// candidate's blockers: a fallback read for a count-based candidate
+// with an unknown count, or a per-issue read for any other needy
+// candidate.
+func blockerNeedsRead(resolver BlockerResolver, issue domain.Issue) bool {
+	if resolver == nil {
+		return false
+	}
+	if _, known, applies := resolver.OpenBlockerCount(issue); applies {
+		if known {
+			return false
+		}
+		if issue.TotalBlockerCount != nil && *issue.TotalBlockerCount == 0 {
+			return false
+		}
+		return true
+	}
+	return resolver.NeedsRead(issue)
+}
+
+func cloneCount(count *int) *int {
+	if count == nil {
+		return nil
+	}
+	value := *count
+	return &value
+}
+
 // EvaluateCandidate applies the issue-level dispatch gates to one
-// candidate, resolving its blockers first when, and only when, every
-// cheaper gate has already passed and this pass still has both a
-// read budget and no halting failure. Capacity is the caller's
-// business, as it is today.
+// candidate. A count-based candidate is decided by its open-blocker
+// count when known, with one fallback read when unknown. Every
+// other needy candidate is read serially with no budget; only a
+// rate-limit response stops further reads for the pass. Capacity is
+// the caller's business.
 func EvaluateCandidate(ctx context.Context, issue domain.Issue, state *State,
 	activeSet, terminalSet map[string]struct{}, resolver BlockerResolver,
 	pass *TickResolution,
@@ -470,50 +530,72 @@ func EvaluateCandidate(ctx context.Context, issue domain.Issue, state *State,
 	if !passesEligibilityGates(issue, state, activeSet, terminalSet) {
 		return CandidateDecision{Reason: SkipIneligible, Issue: issue}
 	}
+	if pass == nil {
+		pass = &TickResolution{}
+	}
 
-	var readErr error
-	haltSkipped := false
-	budgetSkipped := false
-
-	if resolver != nil && resolver.NeedsRead(issue) {
-		pass.needy++
-		switch {
-		case pass.halted:
-			haltSkipped = true
-			pass.heldUnread++
-		case pass.reads >= maxBlockerReadsPerPass || pass.needy <= pass.offset:
-			if pass.reads >= maxBlockerReadsPerPass {
-				pass.budgetExhausted = true
+	// Count-based decision, before the list check.
+	if resolver != nil {
+		count, known, applies := resolver.OpenBlockerCount(issue)
+		if applies {
+			switch {
+			case known && count == 0:
+				return CandidateDecision{Dispatch: true, Issue: issue}
+			case known && count > 0:
+				open := count
+				return CandidateDecision{Reason: SkipBlockedBy, Issue: issue, BlockerCount: &open, TotalBlockerCount: cloneCount(issue.TotalBlockerCount)}
 			}
-			budgetSkipped = true
-			pass.heldUnread++
-		default:
-			issue, readErr = resolver.Resolve(ctx, issue)
+			// Unknown count: a known total of zero needs no read.
+			if issue.TotalBlockerCount != nil && *issue.TotalBlockerCount == 0 {
+				return CandidateDecision{Dispatch: true, Issue: issue}
+			}
+			if pass.readSkipped(issue) {
+				return CandidateDecision{Reason: SkipBlockersNotRead, Issue: issue}
+			}
+			resolved, readErr := resolver.Resolve(ctx, issue)
 			pass.reads++
-			if readErr != nil && classifyBlockerFailureClass(readErr) {
-				pass.halted = true
-				pass.haltErr = readErr
+			issue = resolved
+			if readErr != nil {
+				if isRateLimitStop(readErr) {
+					pass.stopped = true
+					pass.stopErr = readErr
+					return CandidateDecision{Reason: SkipBlockersUnresolved, Issue: issue, Err: readErr}
+				}
+				return CandidateDecision{Reason: SkipBlockersIncomplete, Issue: issue, Err: readErr}
 			}
+			if issue.BlockersUnresolved {
+				return CandidateDecision{Reason: SkipBlockersIncomplete, Issue: issue}
+			}
+			if !isBlockedByNonTerminalSet(issue, terminalSet) {
+				return CandidateDecision{Dispatch: true, Issue: issue}
+			}
+			return CandidateDecision{Reason: SkipBlockedBy, Issue: issue}
 		}
 	}
 
-	if readErr == nil && !isBlockedByNonTerminalSet(issue, terminalSet) {
+	var readErr error
+	if resolver != nil && resolver.NeedsRead(issue) {
+		if pass.readSkipped(issue) {
+			return CandidateDecision{Reason: SkipBlockersNotRead, Issue: issue}
+		}
+		issue, readErr = resolver.Resolve(ctx, issue)
+		pass.reads++
+		if readErr != nil {
+			if isRateLimitStop(readErr) {
+				pass.stopped = true
+				pass.stopErr = readErr
+			}
+			return CandidateDecision{Reason: SkipBlockersUnresolved, Issue: issue, Err: readErr}
+		}
+	}
+
+	if !isBlockedByNonTerminalSet(issue, terminalSet) {
 		return CandidateDecision{Dispatch: true, Issue: issue}
 	}
-
-	var reason SkipReason
-	switch {
-	case budgetSkipped:
-		reason = SkipBlockersNotRead
-	case readErr != nil || haltSkipped:
-		reason = SkipBlockersUnresolved
-	case issue.BlockersUnresolved:
-		reason = SkipBlockersIncomplete
-	default:
-		reason = SkipBlockedBy
+	if issue.BlockersUnresolved {
+		return CandidateDecision{Reason: SkipBlockersIncomplete, Issue: issue, Err: readErr}
 	}
-
-	return CandidateDecision{Reason: reason, Issue: issue, Err: readErr}
+	return CandidateDecision{Reason: SkipBlockedBy, Issue: issue, Err: readErr}
 }
 
 // NextAttempt returns the next retry attempt number. A nil input (first

@@ -375,6 +375,12 @@ type WorkerDeps struct {
 	// attempt's start so reloaded values take effect for new attempts.
 	ConfigFunc func() config.ServiceConfig
 
+	// Template, when set, is the prompt template inspected at dispatch
+	// and consulted before PromptTemplateByIDFunc, so a reload between
+	// dispatch and worker start cannot change the rendered prompt.
+	// Nil leaves resolution to PromptTemplateByIDFunc.
+	Template *prompt.Template
+
 	// PromptTemplateByIDFunc returns the parsed template for the given ID;
 	// the empty-string key selects the WORKFLOW.md body template.
 	PromptTemplateByIDFunc func(id string) *prompt.Template
@@ -765,7 +771,10 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	cfg := deps.ConfigFunc()
 	handoffEvidencePolicy := cfg.Tracker.HandoffEvidence.Effective()
 	protectedPaths := cfg.Guardrails.Clone()
-	tmpl := deps.PromptTemplateByIDFunc(deps.TemplateID)
+	tmpl := deps.Template
+	if tmpl == nil {
+		tmpl = deps.PromptTemplateByIDFunc(deps.TemplateID)
+	}
 	attemptInt := normalizeAttempt(attempt)
 	logger := deps.Logger
 	if logger == nil {

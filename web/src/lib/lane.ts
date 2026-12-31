@@ -167,6 +167,9 @@ export function decidingOf(
       const entry = pendingEntryOf(detail.pending_reactions ?? [], active);
       return entry === undefined ? null : { kind: "pending_reactions", entry };
     }
+    case "held":
+      // A held issue stands on no row the lane draws; its served status pair carries it.
+      return null;
     default:
       return null;
   }

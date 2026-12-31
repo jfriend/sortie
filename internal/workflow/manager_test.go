@@ -1241,6 +1241,87 @@ func TestManager_PromptTemplateByID_CanonicalKeyAcrossSymlinks(t *testing.T) {
 	}
 }
 
+func TestManager_PromptTemplateUsesBlockedBy(t *testing.T) {
+	t.Parallel()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(t.TempDir()): %v", err)
+	}
+	promptsDir := filepath.Join(dir, "prompts")
+	if err := os.MkdirAll(promptsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	mustWriteFile(t, filepath.Join(promptsDir, "bug.md"), []byte("bug template {{ .issue.title }}"))
+	mustWriteFile(t, filepath.Join(promptsDir, "default.md"), []byte("default template {{ .issue.blocked_by }}"))
+
+	workflow := func(body string) []byte {
+		return []byte(`---
+polling:
+  interval_ms: 5000
+agent:
+  kind: mock
+dispatch:
+  rules:
+    - name: bug
+      match:
+        labels: ["bug"]
+      template: prompts/bug.md
+  default:
+    template: prompts/default.md
+---
+` + body + "\n")
+	}
+
+	path := filepath.Join(dir, "WORKFLOW.md")
+	mustWriteFile(t, path, workflow("body template {{ .issue.title }}"))
+
+	mgr, err := NewManager(path, testLogger())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	bugID := filepath.Join(promptsDir, "bug.md")
+	defaultID := filepath.Join(promptsDir, "default.md")
+	check := func(step string, wantBody, wantDefault bool) {
+		t.Helper()
+		if got := mgr.PromptTemplate().UsesBlockedBy(); got != wantBody {
+			t.Errorf("%s: body template UsesBlockedBy = %t, want %t", step, got, wantBody)
+		}
+		if got := mgr.PromptTemplateByID("").UsesBlockedBy(); got != wantBody {
+			t.Errorf("%s: PromptTemplateByID(\"\") UsesBlockedBy = %t, want %t", step, got, wantBody)
+		}
+		if got := mgr.PromptTemplateByID(defaultID).UsesBlockedBy(); got != wantDefault {
+			t.Errorf("%s: default template UsesBlockedBy = %t, want %t", step, got, wantDefault)
+		}
+		if tmpl := mgr.PromptTemplateByID(bugID); tmpl == nil || tmpl.UsesBlockedBy() {
+			t.Errorf("%s: per-rule template UsesBlockedBy = %v, want false", step, tmpl)
+		}
+	}
+	check("initial load", false, true)
+
+	// A reload that adds the reference to the body flips its flag.
+	writeWorkflow(t, path, workflow("body template {{ range .issue.blocked_by }}{{ .identifier }}{{ end }}"))
+	if err := mgr.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	check("reload adds reference", true, true)
+
+	// A rejected reload keeps the previous flags.
+	writeWorkflow(t, path, []byte("---\npolling:\n  interval_ms: not-a-number\n---\nbody {{ .issue.title }}\n"))
+	if err := mgr.Reload(); err == nil {
+		t.Fatal("Reload with invalid config succeeded, want error")
+	}
+	check("rejected reload", true, true)
+
+	// A reload that removes the reference flips it back.
+	writeWorkflow(t, path, workflow("body template {{ .issue.title }}"))
+	if err := mgr.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	check("reload removes reference", false, true)
+}
+
 func TestManager_WithAgentKindProbe_AcceptsKnownKind(t *testing.T) {
 	t.Parallel()
 

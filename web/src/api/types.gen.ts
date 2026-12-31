@@ -104,6 +104,13 @@ export interface AttentionItemResponse {
   evidence: AttentionEvidenceResponse;
 }
 
+export interface BlockerDetailsResponse {
+  status: "loaded" | "not_applicable" | "unavailable";
+  blockers?: HoldBlockerResponse[];
+  fetched_at?: string;
+  error_kind?: string;
+}
+
 export interface BudgetExhaustedResponse {
   issue_id: string;
   issue_identifier: string;
@@ -341,6 +348,7 @@ export interface HoldResponse {
   reason: "agent_slots_full" | "wip_limit" | "ssh_hosts_full" | "blockers_not_read" | "blockers_unresolved" | "blockers_incomplete" | "blocked_by" | "daily_spend_ceiling" | "weekly_spend_ceiling" | "monthly_spend_ceiling" | "stage_hop_unconfirmed" | "usage_limit" | "park_comments_unread";
   held_since: string;
   blockers: HoldBlockerResponse[] | null;
+  blocker_count?: number;
   slot: HoldSlotResponse | null;
   resets_at: string | null;
   agent_kind?: string;
@@ -380,6 +388,8 @@ export interface IssueDetailResponse {
   parked: ParkedEntryResponse | null;
   pending_reactions: PendingReactionResponse[] | null;
   between_stages: StageHopResponse | null;
+  hold?: HoldResponse;
+  blocker_details?: BlockerDetailsResponse;
   recent_events: RunEventResponse[] | null;
   last_error: string | null;
   tracked: Record<string, unknown> | null;

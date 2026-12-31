@@ -257,6 +257,19 @@ type holdBlockerResponse struct {
 	State             string `json:"state,omitempty"`
 }
 
+// blockerDetailsResponse is the JSON wire format for the blockers a request
+// for one held issue read on demand. Status is "loaded" when Blockers holds
+// the read, "not_applicable" when no read applies, and "unavailable" when a
+// read was attempted and failed, with ErrorKind naming the failure. FetchedAt
+// is the instant that filled the served list, and the list it arrived with on
+// a cache hit.
+type blockerDetailsResponse struct {
+	Status    string                 `json:"status"`
+	Blockers  *[]holdBlockerResponse `json:"blockers,omitempty"`
+	FetchedAt *time.Time             `json:"fetched_at,omitempty"`
+	ErrorKind string                 `json:"error_kind,omitempty"`
+}
+
 // holdSlotResponse is the JSON wire format for the capacity limit that held a
 // candidate. RuleName is set for a per-rule work-in-progress limit.
 type holdSlotResponse struct {
@@ -275,16 +288,17 @@ type holdSlotResponse struct {
 // client MUST tolerate a Reason it does not know and show the served texts.
 // Used by GET /api/v1/state and GET /api/v1/{identifier}.
 type holdResponse struct {
-	Reason      string                `json:"reason"`
-	HeldSince   time.Time             `json:"held_since"`
-	Blockers    []holdBlockerResponse `json:"blockers"`
-	Slot        *holdSlotResponse     `json:"slot"`
-	ResetsAt    *time.Time            `json:"resets_at"`
-	AgentKind   string                `json:"agent_kind,omitempty"`
-	ModelOnly   bool                  `json:"model_only,omitempty"`
-	Model       string                `json:"model,omitempty"`
-	ReasonText  string                `json:"reason_text"`
-	ReleaseText string                `json:"release_text"`
+	Reason       string                `json:"reason"`
+	HeldSince    time.Time             `json:"held_since"`
+	Blockers     []holdBlockerResponse `json:"blockers"`
+	BlockerCount *int                  `json:"blocker_count,omitempty"`
+	Slot         *holdSlotResponse     `json:"slot"`
+	ResetsAt     *time.Time            `json:"resets_at"`
+	AgentKind    string                `json:"agent_kind,omitempty"`
+	ModelOnly    bool                  `json:"model_only,omitempty"`
+	Model        string                `json:"model,omitempty"`
+	ReasonText   string                `json:"reason_text"`
+	ReleaseText  string                `json:"release_text"`
 }
 
 // agentUsageWindowsResponse is the JSON wire format for one agent kind's
@@ -579,6 +593,8 @@ type issueDetailResponse struct {
 	Parked           *parkedEntryResponse      `json:"parked"`
 	PendingReactions []pendingReactionResponse `json:"pending_reactions"`
 	BetweenStages    *stageHopResponse         `json:"between_stages"`
+	Hold             *holdResponse             `json:"hold,omitempty"`
+	BlockerDetails   *blockerDetailsResponse   `json:"blocker_details,omitempty"`
 	RecentEvents     []runEventResponse        `json:"recent_events"`
 	LastError        *string                   `json:"last_error"`
 	Tracked          map[string]any            `json:"tracked"`
@@ -873,6 +889,10 @@ func toHoldResponse(h *orchestrator.SnapshotHold, words sentence.Context) *holdR
 		AgentKind: h.AgentKind,
 		ModelOnly: h.ModelOnly,
 		Model:     h.Model,
+	}
+	if h.BlockerCount != nil {
+		count := *h.BlockerCount
+		resp.BlockerCount = &count
 	}
 	if h.Blockers != nil {
 		resp.Blockers = make([]holdBlockerResponse, 0, len(h.Blockers))
@@ -1466,6 +1486,13 @@ func (s *Server) handleIssueDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	detail.RecentEvents = recentEvents
 
+	// The lazy blocker read runs only here, after the detail is built: no
+	// other route reads it, and building a detail never does.
+	s.attachBlockerDetails(r.Context(), detail, snap, words)
+
+	if detail.Status == statusHeld {
+		detail.NextOutcomes = []nextOutcomeResponse{}
+	}
 	for _, outcome := range sentence.NextOutcomes(detail.situation, words) {
 		detail.NextOutcomes = append(detail.NextOutcomes, nextOutcomeResponse(outcome))
 	}
@@ -1943,6 +1970,15 @@ func buildIssueDetail(identifier, issueID string, snap orchestrator.RuntimeSnaps
 		}
 	}
 
+	var heldEntry *heldIssueResponse
+	for i := range snap.Held {
+		e := snap.Held[i]
+		if matches(e.Identifier, e.IssueID) {
+			heldEntry = new(toHeldIssueResponse(e, words))
+			break
+		}
+	}
+
 	var pendingRows []orchestrator.SnapshotPendingReaction
 	for _, e := range snap.PendingReactions {
 		if matches(e.Identifier, e.IssueID) {
@@ -1958,6 +1994,7 @@ func buildIssueDetail(identifier, issueID string, snap orchestrator.RuntimeSnaps
 		parked:  parkedEntry,
 		pending: pending,
 		between: hopEntry,
+		held:    heldEntry,
 	}
 	if rows.status() == "" {
 		return nil
@@ -2038,6 +2075,17 @@ func buildIssueDetail(identifier, issueID string, snap orchestrator.RuntimeSnaps
 			Labels:    hopEntry.IssueLabels,
 			State:     hopEntry.State,
 		}
+	case statusHeld:
+		status = statusHeld
+		statusText, statusTextFull = heldEntry.StatusText, heldEntry.StatusTextFull
+		entryIdentifier, entryIssueID = heldEntry.IssueIdentifier, heldEntry.IssueID
+		issue = issueResponse{
+			Title:     heldEntry.IssueTitle,
+			URL:       heldEntry.IssueURL,
+			IssueType: heldEntry.IssueType,
+			Labels:    heldEntry.IssueLabels,
+			State:     heldEntry.State,
+		}
 	default:
 		status = "unknown"
 		entryIdentifier = identifier
@@ -2067,6 +2115,18 @@ func buildIssueDetail(identifier, issueID string, snap orchestrator.RuntimeSnaps
 		lastError = &retryEntry.Error
 	}
 
+	// The top-level hold is the listed held entry's hold when one holds the
+	// issue, else the between-stages hop's hold the hop entry already
+	// carries. The hop entry's own hold member is unchanged either way.
+	var topHold *holdResponse
+	switch {
+	case heldEntry != nil:
+		hold := heldEntry.Hold
+		topHold = &hold
+	case hopEntry != nil:
+		topHold = hopEntry.Hold
+	}
+
 	detail := &issueDetailResponse{
 		IssueIdentifier:  entryIdentifier,
 		IssueID:          entryIssueID,
@@ -2080,6 +2140,7 @@ func buildIssueDetail(identifier, issueID string, snap orchestrator.RuntimeSnaps
 		Parked:           parkedEntry,
 		PendingReactions: pending,
 		BetweenStages:    hopEntry,
+		Hold:             topHold,
 		RecentEvents:     []runEventResponse{},
 		LastError:        lastError,
 		Tracked:          map[string]any{},
